@@ -1,0 +1,10 @@
+# Build output
+/target/
+# Local backups taken while working
+/backup-*/
+# Old copies of the source files left in the project root (the real ones are in src/)
+/*.rs
+# Personal settings (paths of the user's own pictures)
+*.cfg
+# The program install.bat builds
+/PotatoDeck.exe

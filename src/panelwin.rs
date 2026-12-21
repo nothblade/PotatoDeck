@@ -1,0 +1,1588 @@
+//! The "Panel Images" window: for each picture place of the deck (the five INTELLIPAN panels, the right
+//! section, the virtual inputs, the stereo inputs together and each one alone), add pictures, switch
+//! between them, remove one, set how see-through the place is, and move and resize the picture shown.
+//! Opened from the main menu.
+//!
+//! The window is drawn with Direct2D in the deck's own look: the list of places on the left, and on the
+//! right everything for the selected place (preview, buttons, sliders).
+//!
+//! Every change is sent to the owner window at once as `WM_PANEL`: wparam = place (0..COUNT) | action << 8,
+//! lparam = the value. The owner answers with `set_caption`, `set_fit` and `set_picture`.
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
+
+use windows::core::{s, w, Result, HSTRING};
+use windows::Win32::Foundation::{GENERIC_READ, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_PROPERTIES,
+};
+use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeMedianCut,
+    WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::draw::{Gfx, BOLD, CENTER, LEFT, RIGHT};
+use crate::layout::{GREEN, LIT};
+use crate::theme::{FitOf, Theme};
+
+pub const WM_PANEL: u32 = WM_APP + 0x61;
+/// Asks the owner window to open this window (what the menu entry does; also used for testing).
+pub const WM_PANEL_OPEN: u32 = WM_APP + 0x62;
+// Actions. 0 = opacity (lparam 0..100).
+/// A picture was chosen to be added (fetch it with `take_picked`).
+pub const CHOSEN: usize = 1;
+/// Remove the picture shown.
+pub const REMOVE: usize = 2;
+pub const PREVIOUS: usize = 3;
+pub const NEXT: usize = 4;
+/// Move the picture shown: lparam = -100..100, percent of the place's width / height.
+pub const MOVE_X: usize = 5;
+pub const MOVE_Y: usize = 6;
+/// Size of the picture shown: lparam = percent, 100 = it just fills the place.
+pub const SIZE: usize = 7;
+/// Back to the middle and 100%.
+pub const RESET: usize = 8;
+/// This place was selected: the owner answers with what it holds.
+pub const SELECT: usize = 9;
+/// How much of the shown picture's background is cut away: lparam = 0 (none) .. 100.
+pub const CUT: usize = 10;
+/// The background's colour: lparam = 0xRRGGBB, or -1 = the colour of the picture's top left corner.
+pub const KEY: usize = 11;
+
+/// Place BACKGROUND: brightness of the main background picture, lparam = 10..150 (its opacity is action 0).
+pub const BG_BRIGHT: usize = 12;
+/// Place LOOK: thickness of the lines in percent; colour of the outlines / of the text (lparam = 0xRRGGBB);
+/// both colours back to Voicemeeter's; the deck window back to its own size.
+pub const LINES: usize = 13;
+pub const OUTLINES: usize = 14;
+pub const TEXT_COLOUR: usize = 15;
+pub const RESET_COLOURS: usize = 16;
+pub const RESET_SIZE: usize = 17;
+/// Place LOOK: the faders' colour, lparam = 0xRRGGBB.
+pub const FADER: usize = 18;
+/// Place LOOK: the colour of the faders' outline, ring and caption, lparam = 0xRRGGBB.
+pub const FADER_LINE: usize = 19;
+/// Place LOOK: one colour back to its own: lparam = 0 outlines, 1 text, 2 fader fill, 3 fader line.
+pub const RESET_ONE: usize = 20;
+/// Place LOOK: the meters' lit cells and their backing, lparam = 0xRRGGBB.
+pub const METER: usize = 21;
+pub const METER_BACK: usize = 22;
+/// Place LOOK: the "Fader Gain" caption, and the frame of the meters, lparam = 0xRRGGBB.
+pub const FADER_TEXT: usize = 23;
+pub const METER_FRAME: usize = 24;
+/// Place LOOK: switch the strips' meters between Voicemeeter's cells and the plain bars.
+pub const METER_STYLE: usize = 25;
+/// Place LOOK, for the bars: the colour between the marks (lparam = 0xRRGGBB), the opacity of their
+/// background and the brightness of their colours (lparam = percent).
+pub const METER_MID: usize = 26;
+pub const METER_OPACITY: usize = 27;
+pub const METER_BRIGHT: usize = 28;
+/// Place LOOK, for the bars: the colour above the 0 dB mark, lparam = 0xRRGGBB.
+pub const METER_TOP: usize = 29;
+/// Place LOOK: show / hide the header's logo and names.
+pub const BRAND: usize = 30;
+/// Place LOOK: the colour of the panels' handles, lparam = 0xRRGGBB.
+pub const HANDLE: usize = 31;
+/// Place LOOK: the colours of the separator lines, the cassette's outline and its buttons
+/// (lparam = 0xRRGGBB), and show / hide one of the three (lparam = 0, 1, 2).
+pub const SEP: usize = 32;
+pub const TAPE_EDGE: usize = 33;
+pub const TAPE_BTN: usize = 34;
+pub const TOGGLE: usize = 35;
+/// Place LOOK: size of the panels' handles, lparam = 10..400 percent.
+pub const HANDLE_SIZE: usize = 36;
+/// Place LOOK: lit colour n (0..6) is action LIT_FIRST + n, lparam = 0xRRGGBB.
+pub const LIT_FIRST: usize = 37;
+/// Place LOOK: the separator lines' thickness (percent) and opacity (percent).
+pub const SEP_THICK: usize = 43;
+pub const SEP_OPACITY: usize = 44;
+/// Place LOOK: shows or hides a piece of the surround panels, lparam = which (0 corner squares, 1 square frame, 2 outer outline).
+pub const SURROUND: usize = 45;
+/// Place LOOK: the three colours of the buses' mode buttons are actions LIT_MORE..LIT_MORE + 3, lparam = 0xRRGGBB.
+pub const LIT_MORE: usize = 46;
+/// Place LOOK: the colour of the three small marks above each INTELLIPAN panel, lparam = 0xRRGGBB.
+pub const MARKS: usize = 49;
+/// Place LOOK: how fast the meters fall after a peak, lparam = percent (10..400).
+pub const METER_FALL: usize = 50;
+
+pub const SIZE_MIN: isize = 10;
+pub const SIZE_MAX: isize = 400;
+
+/// The picture places, in the order of `Theme::panels`.
+pub const LABELS: [&str; 14] = [
+    "INTELLIPAN panel 1",
+    "INTELLIPAN panel 2",
+    "INTELLIPAN panel 3",
+    "INTELLIPAN panel 4",
+    "INTELLIPAN panel 5",
+    "Right section (Hardware Out)",
+    "Virtual Inputs section",
+    "Stereo Inputs 1-5 (one picture)",
+    "Stereo Input 1 strip",
+    "Stereo Input 2 strip",
+    "Stereo Input 3 strip",
+    "Stereo Input 4 strip",
+    "Stereo Input 5 strip",
+    "Panel handles (the small squares)",
+];
+/// The handles' place: listed with the INTELLIPAN panels.
+const HANDLES: usize = crate::theme::HANDLES;
+pub const COUNT: usize = LABELS.len();
+/// Two more entries of the list, which are not picture places: the main background picture, and the
+/// colours and line thickness of the whole deck.
+pub const BACKGROUND: usize = COUNT;
+pub const LOOK: usize = COUNT + 1;
+pub const TOTAL: usize = COUNT + 2;
+/// The entries from top to bottom.
+/// The five panels are one entry of the list, and so are the five strips: which of the five is picked
+/// with the numbers beside the title.
+const ORDER: [usize; 8] = [BACKGROUND, LOOK, 0, HANDLES, 5, 6, 7, 8];
+
+/// The list entry a place belongs to.
+fn entry_of(i: usize) -> usize {
+    match i {
+        0..=4 => 0,
+        8..=12 => 8,
+        _ => i,
+    }
+}
+
+/// The five places of an entry that stands for five, else none.
+fn five(i: usize) -> Option<usize> {
+    match i {
+        0..=4 => Some(0),
+        8..=12 => Some(8),
+        _ => None,
+    }
+}
+
+/// The numbers 1..5 beside the title.
+fn chip_rect(k: usize) -> Rc {
+    (RX + 196.0 + 32.0 * k as f32, 14.0, 28.0, 26.0)
+}
+
+fn title(i: usize) -> &'static str {
+    match i {
+        BACKGROUND => "Main background picture",
+        LOOK => "Colours and lines",
+        0..=4 => "INTELLIPAN panel",
+        8..=12 => "Stereo Input strip",
+        _ => LABELS[i],
+    }
+}
+
+fn short(i: usize) -> &'static str {
+    match i {
+        BACKGROUND => "Background picture",
+        LOOK => "Colours and lines",
+        0 => "INTELLIPAN panels (1-5)",
+        8 => "Stereo Input strips (1-5)",
+        _ => SHORT[i],
+    }
+}
+
+/// The short names in the list on the left.
+const SHORT: [&str; COUNT] = [
+    "Panel 1",
+    "Panel 2",
+    "Panel 3",
+    "Panel 4",
+    "Panel 5",
+    "Right section",
+    "Virtual Inputs",
+    "Stereo Inputs 1-5 together",
+    "Stereo Input 1",
+    "Stereo Input 2",
+    "Stereo Input 3",
+    "Stereo Input 4",
+    "Stereo Input 5",
+    "Handles (squares)",
+];
+/// The groups of the list: heading, first place, Y of its first entry.
+const GROUPS: [(&str, f32); 2] = [("Whole interface", 46.0), ("Pictures", 136.0)];
+
+// The layout, in units of one pixel at 100% DPI.
+const CW: f32 = 820.0;
+const CH: f32 = 680.0;
+/// The list on the left: X and width.
+const LX: f32 = 12.0;
+const LW: f32 = 250.0;
+/// The selected place's part on the right: X and width.
+const RX: f32 = 278.0;
+const RW: f32 = 526.0;
+const ENTRY_STEP: f32 = 30.0;
+const PREVIEW: Rc = (RX, 50.0, RW, 190.0);
+const PREV: Rc = (RX, 248.0, 34.0, 28.0);
+const NEXT_BTN: Rc = (RX + RW - 34.0, 248.0, 34.0, 28.0);
+const ADD: Rc = (RX, 286.0, 259.0, 30.0);
+const REMOVE_BTN: Rc = (RX + 267.0, 286.0, 259.0, 30.0);
+const SLIDER_Y: f32 = 330.0;
+const SLIDER_STEP: f32 = 32.0;
+/// The sliders' track: X and width.
+const TRACK_X: f32 = RX + 160.0;
+const TRACK_W: f32 = 290.0;
+const RESET_BTN: Rc = (RX, 500.0, 190.0, 30.0);
+const KEY_BTN: Rc = (RX + 198.0, 500.0, 160.0, 30.0);
+const CORNER_BTN: Rc = (RX + 366.0, 500.0, 160.0, 30.0);
+/// On the "Colours and lines" page: the four colours (name, what it is without a colour of the user's),
+/// each in a row of its own with its swatch, "Change..." and "Reset"; and the window size button.
+const LOOK_COLOURS: [(&str, &str); 24] = [
+    ("Buttons and outlines", "Voicemeeter's own"),
+    ("Text and numbers", "Voicemeeter's own"),
+    ("Fader fill", "not filled"),
+    ("Fader line and ring", "as the outlines"),
+    ("\"Fader Gain\" text", "as the fader line"),
+    ("Level: low part (below the lines)", "sky blue"),
+    ("Level: middle (between the lines)", "green"),
+    ("Level: top part (above the top line)", "red"),
+    ("Meter background", "dark"),
+    ("Meter frame", "none"),
+    ("Handles (square, dot, corners)", "Voicemeeter's own"),
+    ("Separator lines", "Voicemeeter's own"),
+    ("Cassette outline", "Voicemeeter's own"),
+    ("Cassette buttons", "Voicemeeter's own"),
+    ("On: A1-B3, knobs, Reverb, Delay", "green"),
+    ("Mute", "red"),
+    ("Solo", "yellow"),
+    ("Mono, M.C, K, EQ, Post, VBAN", "light blue"),
+    ("EQ of the buses", "blue"),
+    ("SEL", "sand"),
+    ("Bus mode: Normal and the mixes", "light blue"),
+    ("Bus mode: Composite", "orange"),
+    ("Bus mode: single channels", "yellow"),
+    ("Three small marks above the panels", "as the outlines (red stays red)"),
+];
+/// One control of a section of the "Colours and lines" page: colour n, slider k, or a button.
+#[derive(Clone, Copy)]
+enum Item {
+    Colour(usize),
+    Slide(usize),
+    Btn(Hit),
+}
+/// The sections of that page: the tab's name, what it holds from top to bottom, and a note below.
+const TABS: [(&str, &[Item], &str); 7] = [
+    ("General", &[Item::Colour(0), Item::Colour(1), Item::Slide(0), Item::Btn(Hit::Brand(0)), Item::Btn(Hit::Brand(1)), Item::Btn(Hit::Brand(2)), Item::Btn(Hit::Brand(3)), Item::Btn(Hit::Brand(4)), Item::Btn(Hit::Key)], "Outlines and texts of the whole deck. Lit buttons keep their own colours."),
+    ("Faders", &[Item::Colour(2), Item::Colour(3), Item::Colour(4)], "The Fader Gain sliders of every strip and bus."),
+    ("Meters", &[Item::Colour(5), Item::Colour(6), Item::Colour(7), Item::Colour(8), Item::Colour(9), Item::Slide(1), Item::Slide(2), Item::Slide(6), Item::Btn(Hit::Style)], "Meter background 0 % = no background. Fall speed: how fast a meter drops when the sound stops."),
+    ("Handles", &[Item::Colour(10), Item::Colour(23), Item::Slide(3), Item::Btn(Hit::Toggle(3)), Item::Btn(Hit::Surround(0)), Item::Btn(Hit::Surround(1)), Item::Btn(Hit::Surround(2))], "The small squares of the panels. Hidden handles still work when dragged."),
+    ("Lines", &[Item::Colour(11), Item::Btn(Hit::Toggle(0)), Item::Slide(4), Item::Slide(5)], "The lines between the strips and beside the section titles."),
+    ("Lit", &[Item::Colour(14), Item::Colour(15), Item::Colour(16), Item::Colour(17), Item::Colour(18), Item::Colour(19), Item::Colour(20), Item::Colour(21), Item::Colour(22), Item::Btn(Hit::Surround(3))], "The colours of what is switched on."),
+    ("Cassette", &[Item::Colour(12), Item::Btn(Hit::Toggle(1)), Item::Colour(13), Item::Btn(Hit::Toggle(2))], "Hidden cassette buttons still work when clicked."),
+];
+const TAB_Y: f32 = 46.0;
+const ITEMS_Y: f32 = 96.0;
+
+fn tab_rect(t: usize) -> Rc {
+    let n = TABS.len() as f32;
+    let w = (RW - 5.0 * (n - 1.0)) / n;
+    (RX + (w + 5.0) * t as f32, TAB_Y, w, 30.0)
+}
+
+/// The items of a section with the Y of each, and the Y below the last.
+fn tab_layout(tab: usize) -> (Vec<(Item, f32)>, f32) {
+    let mut y = ITEMS_Y;
+    let mut out = Vec::new();
+    for item in TABS[tab.min(TABS.len() - 1)].1 {
+        out.push((*item, y));
+        y += match item {
+            Item::Colour(_) => 44.0,
+            Item::Slide(_) => 38.0,
+            Item::Btn(_) => 40.0,
+        };
+    }
+    (out, y)
+}
+
+/// The picture box of the handles' section of "Colours and lines": preview and buttons.
+const BOX_Y: f32 = 432.0;
+const BOX_PREVIEW: Rc = (RX, BOX_Y + 24.0, 170.0, 128.0);
+const BOX_ADD: Rc = (RX + 186.0, BOX_Y + 52.0, 166.0, 30.0);
+const BOX_REMOVE: Rc = (RX + 360.0, BOX_Y + 52.0, 166.0, 30.0);
+const BOX_PREV: Rc = (RX + 186.0, BOX_Y + 90.0, 34.0, 28.0);
+const BOX_NEXT: Rc = (RX + 226.0, BOX_Y + 90.0, 34.0, 28.0);
+const BOX_MORE: Rc = (RX + 268.0, BOX_Y + 90.0, 258.0, 28.0);
+/// The section that holds it.
+const HANDLES_TAB: usize = 3;
+
+/// On the handles' picture page: the button to their colour, size and show / hide.
+const JUMP_BTN: Rc = (RX, 590.0, 360.0, 30.0);
+
+fn button_rect(y: f32) -> Rc {
+    (RX, y + 2.0, 320.0, 30.0)
+}
+/// The action that sets each of them, and the colour its dialog starts with when none is set.
+const LOOK_SET: [(usize, u32); 24] = [(OUTLINES, crate::draw::DIM), (TEXT_COLOUR, 0xFFFFFF), (FADER, GREEN), (FADER_LINE, 0xFFFFFF), (FADER_TEXT, 0xFFFFFF), (METER, 0x84AFB8), (METER_MID, GREEN), (METER_TOP, 0xE03C31), (METER_BACK, 0x000000), (METER_FRAME, 0xFFFFFF), (HANDLE, 0x6F8CA0), (SEP, 0x5A6D7E), (TAPE_EDGE, 0x8A96A2), (TAPE_BTN, 0x7E94A5), (LIT_FIRST, LIT[0]), (LIT_FIRST + 1, LIT[1]), (LIT_FIRST + 2, LIT[2]), (LIT_FIRST + 3, LIT[3]), (LIT_FIRST + 4, LIT[4]), (LIT_FIRST + 5, LIT[5]), (LIT_MORE, LIT[6]), (LIT_MORE + 1, LIT[7]), (LIT_MORE + 2, LIT[8]), (MARKS, 0x6F8CA0)];
+
+/// Colour `n` of the "Colours and lines" row (-1 = none of the user's).
+fn look_colour(row: &Row, n: usize) -> i32 {
+    match n {
+        0..=3 => row.fit[n + 1],
+        4 => row.extra[0],
+        5 => row.extra[1],
+        6 => row.extra[5],
+        7 => row.extra[8],
+        8 => row.extra[2],
+        9 => row.extra[3],
+        14..=19 => row.extra[n + 5],
+        20..=22 => row.extra[n + 8],
+        23 => row.extra[31],
+        _ => row.extra[n.clamp(10, 13)],
+    }
+}
+/// What the show / hide buttons hide: separator lines, cassette outline, cassette buttons, handles.
+const LOOK_TOGGLES: [&str; 4] = ["Separator lines", "Cassette outline", "Cassette buttons", "Panel handles"];
+
+fn colour_row(y: f32) -> Rc {
+    (RX, y, RW, 38.0)
+}
+
+fn swatch_rect(y: f32) -> Rc {
+    (RX + 10.0, y + 6.0, 46.0, 26.0)
+}
+
+fn colour_change(y: f32) -> Rc {
+    (RX + RW - 206.0, y + 6.0, 106.0, 26.0)
+}
+
+fn colour_reset(y: f32) -> Rc {
+    (RX + RW - 94.0, y + 6.0, 86.0, 26.0)
+}
+
+/// A slider: its name, the action sent to the owner, range, default, what one notch of the mouse wheel
+/// changes, and how its value is written (0 = percent, 1 = signed around a middle 0, 2 = "off" at 0).
+struct Slide {
+    name: &'static str,
+    action: usize,
+    low: i32,
+    high: i32,
+    default: i32,
+    wheel: i32,
+    style: u8,
+}
+const PLACE_SLIDES: [Slide; 5] = [
+    Slide { name: "Opacity", action: 0, low: 0, high: 100, default: 100, wheel: 2, style: 0 },
+    Slide { name: "Left / right", action: MOVE_X, low: -100, high: 100, default: 0, wheel: 1, style: 1 },
+    Slide { name: "Up / down", action: MOVE_Y, low: -100, high: 100, default: 0, wheel: 1, style: 1 },
+    Slide { name: "Size", action: SIZE, low: SIZE_MIN as i32, high: SIZE_MAX as i32, default: 100, wheel: 5, style: 0 },
+    Slide { name: "Remove background", action: CUT, low: 0, high: 100, default: 0, wheel: 2, style: 2 },
+];
+const BACKGROUND_SLIDES: [Slide; 2] = [
+    Slide { name: "Opacity", action: 0, low: 0, high: 100, default: 100, wheel: 2, style: 0 },
+    Slide { name: "Brightness", action: BG_BRIGHT, low: 10, high: 150, default: 100, wheel: 5, style: 0 },
+];
+const LOOK_SLIDES: [Slide; 7] = [
+    Slide { name: "Line thickness", action: LINES, low: 25, high: 200, default: 100, wheel: 5, style: 0 },
+    Slide { name: "Meter background", action: METER_OPACITY, low: 0, high: 100, default: 100, wheel: 5, style: 0 },
+    Slide { name: "Meter brightness", action: METER_BRIGHT, low: 10, high: 150, default: 100, wheel: 5, style: 0 },
+    Slide { name: "Panel handle size", action: HANDLE_SIZE, low: 10, high: 400, default: 100, wheel: 10, style: 0 },
+    Slide { name: "Thickness", action: SEP_THICK, low: 10, high: 400, default: 100, wheel: 10, style: 0 },
+    Slide { name: "Opacity", action: SEP_OPACITY, low: 0, high: 100, default: 100, wheel: 5, style: 0 },
+    Slide { name: "Meter fall speed", action: METER_FALL, low: 10, high: 400, default: 100, wheel: 10, style: 0 },
+];
+/// Where the value of that page's slider k (1..) is in `Row::extra`.
+fn look_slot(k: usize) -> usize {
+    match k {
+        4 => 25,
+        5 => 26,
+        6 => 32,
+        3 => 17,
+        _ => 5 + k,
+    }
+}
+
+fn slides(place: usize) -> &'static [Slide] {
+    match place {
+        BACKGROUND => &BACKGROUND_SLIDES,
+        LOOK => &LOOK_SLIDES,
+        _ => &PLACE_SLIDES,
+    }
+}
+
+// Colours, beside the deck's own.
+// Dark mode: neutral tones of this window's own (not the deck's blue-grey ones).
+const BG: u32 = 0x111111;
+const RING: u32 = 0x3A3A3A;
+const DIM: u32 = 0x5C5C5C;
+const TITLE: u32 = 0x8C8C8C;
+const HOVER: u32 = 0x2E2E2E;
+const HOVER_LINE: u32 = 0x8A8A8A;
+const FAINT: u32 = 0x8E8E8E;
+const TEXT: u32 = 0xE8E8E8;
+const SOFT: u32 = 0xA8A8A8;
+const CARD: u32 = 0x1C1C1C;
+const WELL: u32 = 0x0A0A0A;
+const OFF_LINE: u32 = 0x2C2C2C;
+const OFF_TEXT: u32 = 0x555555;
+const WARN: u32 = 0xFA9C00;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+type Rc = (f32, f32, f32, f32);
+
+fn inside(r: Rc, x: f32, y: f32) -> bool {
+    x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+fn entry_rect(i: usize) -> Rc {
+    // Only the entries of `ORDER` are in the list; the others have no place in it.
+    let Some(at) = ORDER.iter().position(|p| *p == i) else { return (0.0, 0.0, 0.0, 0.0) };
+    let (y, n) = if at < 2 { (GROUPS[0].1, at) } else { (GROUPS[1].1, at - 2) };
+    (LX + 8.0, y + ENTRY_STEP * n as f32, LW - 16.0, 28.0)
+}
+
+/// What the mouse is over.
+#[derive(Clone, Copy, PartialEq)]
+enum Hit {
+    Nothing,
+    Entry(usize),
+    Previous,
+    Next,
+    Add,
+    Remove,
+    Slider(usize),
+    Reset,
+    Key,
+    Corner,
+    /// The meter style button and the header names button of the "Colours and lines" page.
+    Style,
+    /// A piece of the header (0..5), shown or hidden.
+    Brand(usize),
+    /// A piece of the surround panels (0..3), shown or hidden.
+    Surround(usize),
+    /// A section tab of that page.
+    Tab(usize),
+    /// From the handles' section to the handles' picture page, and back.
+    Jump,
+    /// The picture box of the handles' section: add, remove, previous, next.
+    BoxAdd,
+    BoxRemove,
+    BoxPrevious,
+    BoxNext,
+    /// A show / hide button of that page.
+    Toggle(usize),
+    /// The "Change..." and the "Reset" button of colour n on the "Colours and lines" page.
+    Change(usize),
+    ResetOne(usize),
+}
+
+/// What a click leads to, done after the window's state is let go of (the owner calls back into it).
+enum Act {
+    Nothing,
+    Send(usize, usize, isize),
+    AddDialog(usize),
+    /// Place, action, the colour the dialog starts with.
+    ColourDialog(usize, usize, u32),
+}
+
+/// What the owner holds for one place.
+#[derive(Clone)]
+pub struct Row {
+    /// "2/3  name.jpg"
+    pub caption: String,
+    pub opacity: u8,
+    /// The picture shown.
+    pub path: Option<String>,
+    /// How many pictures the place has.
+    pub count: usize,
+    pub fit: FitOf,
+    /// Width / height of the place on the deck (0 = not known).
+    pub shape: f32,
+    /// Colours and lines only: "Fader Gain" text, the meters' lit cells, backing and frame (-1 = not set).
+    /// The last one: 1 = the strips' meters are plain bars.
+    /// Then: the colour between the marks, the meters' background opacity and brightness.
+    /// Last: the colour above the 0 dB mark.
+    /// And: 1 = the header's logo and names are shown.
+    /// Last: the colour of the panels' handles.
+    /// Then three more colours (separator lines, cassette outline, cassette buttons) and whether each is shown.
+    /// Then the handles' size and whether they are shown.
+    /// Then the six lit colours.
+    /// Then the separator lines' thickness and opacity.
+    /// Then the surround panels' pieces, one bit each.
+    /// Then the three colours of the mode buttons.
+    /// Then the colour of the panels' three marks.
+    /// Then the meters' fall speed.
+    pub extra: [i32; 33],
+}
+
+impl Row {
+    pub fn of(theme: &Theme, i: usize) -> Row {
+        let panel = &theme.panels[i];
+        Row { caption: theme.caption(i), opacity: panel.opacity, path: panel.paths.get(panel.current).cloned(), count: panel.paths.len(), fit: theme.fit(i), shape: panel.shape.get(), extra: [-1; 33] }
+    }
+
+    /// The main background picture: `fit[0]` is its brightness.
+    pub fn background(theme: &Theme) -> Row {
+        let path = theme.image().cloned();
+        let caption = path.as_deref().map(|p| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string())).unwrap_or_default();
+        Row { caption, opacity: theme.opacity, count: path.is_some() as usize, path, fit: [theme.bright as i32, 0, 0, 0, -1], shape: 0.0, extra: [-1; 33] }
+    }
+
+    /// Colours and lines: `fit` = line thickness, outline colour, text colour, fader colour (-1 = none of the user's).
+    pub fn look(theme: &Theme) -> Row {
+        let colour = |c: Option<u32>| c.map(|c| c as i32).unwrap_or(-1);
+        Row { caption: String::new(), opacity: 100, path: None, count: 0, fit: [theme.lines as i32, colour(theme.outlines), colour(theme.text), colour(theme.fader), colour(theme.fader_line)], shape: 0.0, extra: [colour(theme.fader_text), colour(theme.meter), colour(theme.meter_back), colour(theme.meter_frame), theme.meter_bars as i32, colour(theme.meter_mid), theme.meter_opacity as i32, theme.meter_bright as i32, colour(theme.meter_top), theme.brand.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>(), colour(theme.handle), colour(theme.sep), colour(theme.tape_edge), colour(theme.tape_btn), theme.shown[0] as i32, theme.shown[1] as i32, theme.shown[2] as i32, theme.handle_size as i32, theme.shown[3] as i32, colour(theme.lit[0]), colour(theme.lit[1]), colour(theme.lit[2]), colour(theme.lit[3]), colour(theme.lit[4]), colour(theme.lit[5]), theme.sep_thick as i32, theme.sep_opacity as i32, theme.surround.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>() + ((theme.arrows as i32) << 3), colour(theme.lit[6]), colour(theme.lit[7]), colour(theme.lit[8]), colour(theme.marks), theme.meter_fall as i32] }
+    }
+
+    /// Every entry of the window's list.
+    pub fn all(theme: &Theme) -> Vec<Row> {
+        let mut rows: Vec<Row> = (0..COUNT).map(|i| Row::of(theme, i)).collect();
+        rows.push(Row::background(theme));
+        rows.push(Row::look(theme));
+        rows
+    }
+}
+
+struct State {
+    d2d: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    gfx: Option<Gfx>,
+    /// Window pixels per layout unit.
+    scale: f32,
+    rows: Vec<Row>,
+    selected: usize,
+    /// The section shown of the "Colours and lines" page.
+    tab: usize,
+    hover: Hit,
+    /// The button the mouse went down on.
+    pressed: Hit,
+    /// The slider being dragged.
+    drag: Option<usize>,
+    /// The mouse is over the window and its leaving is asked for.
+    tracking: bool,
+    /// The preview: the path it was made for (None = not made yet) and the bitmap (None = no picture, or it cannot be read).
+    preview_of: Option<Option<String>>,
+    preview: Option<ID2D1Bitmap>,
+}
+
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static OWNER: AtomicIsize = AtomicIsize::new(0);
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+static PICKED: Mutex<Option<String>> = Mutex::new(None);
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+fn hwnd(v: isize) -> HWND {
+    HWND(v as *mut core::ffi::c_void)
+}
+
+/// Works on the window's state. None when the window is not open (or the state is in use).
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    STATE.with(|cell| cell.try_borrow_mut().ok().and_then(|mut state| state.as_mut().map(f)))
+}
+
+unsafe fn redraw() {
+    let window = WINDOW.load(Ordering::Relaxed);
+    if window != 0 {
+        let _ = InvalidateRect(hwnd(window), None, false);
+    }
+}
+
+/// The path chosen last in this window.
+pub fn take_picked() -> Option<String> {
+    PICKED.lock().unwrap().take()
+}
+
+/// Sets the text under a place's preview: which picture of how many, and its file name.
+pub unsafe fn set_caption(place: usize, text: &str) {
+    with(|state| {
+        if let Some(row) = state.rows.get_mut(place) {
+            row.caption = text.to_string();
+        }
+    });
+    redraw();
+}
+
+/// Sets the position (x, y: -100..100), size (percent), background cut and colour of the picture shown in `place`.
+pub unsafe fn set_fit(place: usize, fit: FitOf) {
+    with(|state| {
+        if let Some(row) = state.rows.get_mut(place) {
+            row.fit = fit;
+        }
+    });
+    redraw();
+}
+
+/// Sets the picture shown in `place`, how many pictures it has, and its opacity (0..100).
+pub unsafe fn set_picture(place: usize, path: Option<String>, count: usize, opacity: u8) {
+    with(|state| {
+        if let Some(row) = state.rows.get_mut(place) {
+            row.path = path;
+            row.count = count;
+            row.opacity = opacity;
+        }
+    });
+    redraw();
+}
+
+/// Sets everything of one entry of the list.
+pub unsafe fn set_row(place: usize, new: Row) {
+    with(|state| {
+        if let Some(row) = state.rows.get_mut(place) {
+            *row = new;
+        }
+    });
+    redraw();
+}
+
+/// Asks Windows for a dark title bar (Windows 10 2004 and later; nothing happens on older ones).
+unsafe fn dark_title(window: HWND) {
+    type SetAttribute = unsafe extern "system" fn(HWND, u32, *const core::ffi::c_void, u32) -> i32;
+    let Ok(library) = LoadLibraryW(w!("dwmapi.dll")) else { return };
+    if let Some(function) = GetProcAddress(library, s!("DwmSetWindowAttribute")) {
+        let set: SetAttribute = std::mem::transmute(function);
+        let on: i32 = 1;
+        // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE
+        let _ = set(window, 20, &on as *const i32 as *const core::ffi::c_void, 4);
+    }
+}
+
+/// Opens the window (or brings it forward) with one entry of the list shown, and for "Colours and
+/// lines" one of its sections.
+pub unsafe fn open_at(owner: HWND, rows: &[Row], place: usize, tab: usize) {
+    open(owner, rows);
+    let window = WINDOW.load(Ordering::Relaxed);
+    if window == 0 {
+        return;
+    }
+    let act = with(|state| {
+        if place == LOOK {
+            state.tab = tab.min(TABS.len() - 1);
+        }
+        state.select(place)
+    })
+    .unwrap_or(Act::Nothing);
+    run(hwnd(window), act);
+    let _ = InvalidateRect(hwnd(window), None, false);
+}
+
+/// Opens the window (or brings it forward). `rows`: what each place holds.
+pub unsafe fn open(owner: HWND, rows: &[Row]) {
+    let open_one = WINDOW.load(Ordering::Relaxed);
+    if open_one != 0 {
+        let _ = SetForegroundWindow(hwnd(open_one));
+        return;
+    }
+    if rows.len() < TOTAL {
+        return;
+    }
+    let Ok(module) = GetModuleHandleW(None) else { return };
+    let Ok(d2d) = D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) else { return };
+    let Ok(dwrite) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else { return };
+    let class = w!("PotatoDeckPanels");
+    if !REGISTERED.swap(true, Ordering::Relaxed) {
+        RegisterClassW(&WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hInstance: module.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: class,
+            ..Default::default()
+        });
+    }
+    // Sized for the screen the owner is on.
+    let dpi = GetDpiForWindow(owner).max(96);
+    let scale = dpi as f32 / 96.0;
+    // Beside the owner's top left corner.
+    let mut at = RECT::default();
+    let _ = GetWindowRect(owner, &mut at);
+    let mut frame = RECT { left: 0, top: 0, right: (CW * scale).round() as i32, bottom: (CH * scale).round() as i32 };
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    let _ = AdjustWindowRectEx(&mut frame, style, false, WINDOW_EX_STYLE(0));
+    STATE.with(|cell| {
+        *cell.borrow_mut() = Some(State {
+            d2d,
+            dwrite,
+            gfx: None,
+            scale,
+            rows: rows[..TOTAL].to_vec(),
+            selected: BACKGROUND,
+            hover: Hit::Nothing,
+            pressed: Hit::Nothing,
+            drag: None,
+            tab: 0,
+            tracking: false,
+            preview_of: None,
+            preview: None,
+        })
+    });
+    let Ok(window) = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        class,
+        w!("PotatoDeck - Settings"),
+        style,
+        at.left + (60.0 * scale) as i32,
+        (at.top + (20.0 * scale) as i32).max(0),
+        frame.right - frame.left,
+        frame.bottom - frame.top,
+        owner,
+        None,
+        None,
+        None,
+    ) else {
+        STATE.with(|cell| *cell.borrow_mut() = None);
+        return;
+    };
+    OWNER.store(owner.0 as isize, Ordering::Relaxed);
+    WINDOW.store(window.0 as isize, Ordering::Relaxed);
+    dark_title(window);
+    let _ = ShowWindow(window, SW_SHOW);
+    // The owner answers with what the first entry holds.
+    SendMessageW(owner, WM_PANEL, WPARAM(BACKGROUND | SELECT << 8), LPARAM(0));
+}
+
+/// Closes the window (at program end).
+/// Before this window goes: the deck comes to the front (and back from minimized). Without this,
+/// Windows gives the front to whatever program is under the two, and the deck drops behind it.
+unsafe fn back_to_owner() {
+    let owner = hwnd(OWNER.load(Ordering::Relaxed));
+    if owner.0.is_null() {
+        return;
+    }
+    if IsIconic(owner).as_bool() {
+        let _ = ShowWindow(owner, SW_RESTORE);
+    }
+    let _ = SetForegroundWindow(owner);
+}
+
+pub unsafe fn close() {
+    let window = WINDOW.swap(0, Ordering::Relaxed);
+    if window != 0 {
+        let _ = DestroyWindow(hwnd(window));
+    }
+}
+
+fn slider_text(style: u8, value: i32) -> String {
+    match style {
+        0 => format!("{value} %"),
+        1 if value == 0 => "0".to_string(),
+        1 => format!("{value:+}"),
+        _ if value == 0 => "off".to_string(),
+        _ => format!("{value}"),
+    }
+}
+
+/// A long file name with its middle left out.
+fn shortened(text: &str, most: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= most {
+        return text.to_string();
+    }
+    let tail = most / 3;
+    let head = most - tail - 3;
+    format!("{}...{}", chars[..head].iter().collect::<String>(), chars[chars.len() - tail..].iter().collect::<String>())
+}
+
+/// The picture as a bitmap for the preview, made smaller when it is large.
+unsafe fn decode(g: &Gfx, path: &str) -> Result<ID2D1Bitmap> {
+    let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+    let decoder = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+    let frame = decoder.GetFrame(0)?;
+    let (mut w, mut h) = (0u32, 0u32);
+    frame.GetSize(&mut w, &mut h)?;
+    let converter = wic.CreateFormatConverter()?;
+    const MOST: u32 = 1200;
+    if w.max(h) > MOST {
+        let k = MOST as f32 / w.max(h) as f32;
+        let scaler = wic.CreateBitmapScaler()?;
+        scaler.Initialize(&frame, ((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1), WICBitmapInterpolationModeFant)?;
+        converter.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)?;
+    } else {
+        converter.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)?;
+    }
+    g.t.CreateBitmapFromWicBitmap(&converter, None)
+}
+
+impl State {
+    fn row(&self) -> &Row {
+        &self.rows[self.selected]
+    }
+
+    fn has_picture(&self) -> bool {
+        self.row().count > 0
+    }
+
+    fn slides(&self) -> &'static [Slide] {
+        slides(self.selected)
+    }
+
+    /// Where a slider's value is kept in the row: None = its opacity, Some(n) = fit[n].
+    fn slot(&self, k: usize) -> Option<usize> {
+        match self.selected {
+            LOOK => Some(0),
+            BACKGROUND => (k > 0).then_some(0),
+            _ => (k > 0).then(|| k - 1),
+        }
+    }
+
+    fn slider_value(&self, k: usize) -> i32 {
+        let row = self.row();
+        if self.selected == LOOK && k > 0 {
+            return row.extra[look_slot(k)];
+        }
+        match self.slot(k) {
+            None => row.opacity as i32,
+            Some(n) => row.fit[n],
+        }
+    }
+
+    /// Opacity works on the place, the others on the picture shown.
+    fn slider_enabled(&self, k: usize) -> bool {
+        match self.selected {
+            LOOK => true,
+            BACKGROUND => self.has_picture(),
+            _ => k == 0 || self.has_picture(),
+        }
+    }
+
+    /// Whether a button can be used now, for the entry selected.
+    fn usable(&self, hit: Hit) -> bool {
+        let (picture, several) = (self.has_picture(), self.row().count > 1);
+        let (look, place) = (self.selected == LOOK, self.selected < COUNT);
+        match hit {
+            Hit::Add => true,
+            Hit::Previous | Hit::Next => place && several,
+            Hit::Remove => picture || look,
+            Hit::Reset => place && picture,
+            Hit::Key => (place && picture) || look,
+            // Only a colour the user set can be put back.
+            Hit::ResetOne(n) => look && n < 24 && look_colour(self.row(), n) >= 0,
+            Hit::Corner => place && picture,
+            Hit::Change(_) | Hit::Style | Hit::Brand(_) | Hit::Surround(_) | Hit::Toggle(_) | Hit::Tab(_) => look,
+            Hit::BoxRemove => self.rows[HANDLES].count > 0,
+            Hit::BoxPrevious | Hit::BoxNext => self.rows[HANDLES].count > 1,
+            _ => true,
+        }
+    }
+
+    /// The picture shown is moved (or made small and moved) so far that nothing of it is left in its place.
+    unsafe fn outside(&self) -> bool {
+        let row = self.row();
+        let Some(bitmap) = &self.preview else { return false };
+        let size = bitmap.GetSize();
+        if row.count == 0 || row.shape <= 0.0 || size.width < 1.0 || size.height < 1.0 {
+            return false;
+        }
+        // As Theme::draw_panel places it, for a place `shape` wide and 1 high.
+        let (w, h) = (row.shape, 1.0f32);
+        let k = (w / size.width).max(h / size.height) * row.fit[2] as f32 / 100.0;
+        let (dw, dh) = (size.width * k, size.height * k);
+        (w * row.fit[0] as f32 / 100.0).abs() >= (w + dw) / 2.0 || (h * row.fit[1] as f32 / 100.0).abs() >= (h + dh) / 2.0
+    }
+
+    /// Top of slider k's row on the page shown, if it is there.
+    fn slider_top(&self, k: usize) -> Option<f32> {
+        if k >= self.slides().len() {
+            return None;
+        }
+        if self.selected != LOOK {
+            return Some(SLIDER_Y + SLIDER_STEP * k as f32);
+        }
+        tab_layout(self.tab).0.into_iter().find_map(|(item, y)| matches!(item, Item::Slide(n) if n == k).then_some(y + 3.0))
+    }
+
+    /// The slider whose row holds the point (anywhere in the row: what the wheel works on).
+    fn slider_row(&self, x: f32, y: f32) -> Option<usize> {
+        if x < RX || x >= RX + RW {
+            return None;
+        }
+        (0..self.slides().len()).find(|k| self.slider_enabled(*k) && self.slider_top(*k).is_some_and(|top| y >= top && y < top + SLIDER_STEP))
+    }
+
+    /// What is at the point. Controls that cannot be used now are not found.
+    fn hit(&self, x: f32, y: f32) -> Hit {
+        for i in ORDER {
+            if inside(entry_rect(i), x, y) {
+                // The entry of the five keeps the one of them that is open.
+                return Hit::Entry(if entry_of(self.selected) == i { self.selected } else { i });
+            }
+        }
+        if let Some(first) = five(self.selected) {
+            for k in 0..5 {
+                if inside(chip_rect(k), x, y) {
+                    return Hit::Entry(first + k);
+                }
+            }
+        }
+        if let Some(k) = self.slider_row(x, y) {
+            if x >= TRACK_X - 12.0 && x < TRACK_X + TRACK_W + 12.0 {
+                return Hit::Slider(k);
+            }
+        }
+        // The "Colours and lines" page has its own buttons.
+        if self.selected == LOOK {
+            for t in 0..TABS.len() {
+                if inside(tab_rect(t), x, y) {
+                    return Hit::Tab(t);
+                }
+            }
+            if self.tab == HANDLES_TAB {
+                for (rect, hit) in [(BOX_ADD, Hit::BoxAdd), (BOX_REMOVE, Hit::BoxRemove), (BOX_PREV, Hit::BoxPrevious), (BOX_NEXT, Hit::BoxNext), (BOX_MORE, Hit::Jump)] {
+                    if self.usable(hit) && inside(rect, x, y) {
+                        return hit;
+                    }
+                }
+            }
+            for (item, top) in tab_layout(self.tab).0 {
+                match item {
+                    Item::Colour(n) => {
+                        if inside(colour_change(top), x, y) {
+                            return Hit::Change(n);
+                        }
+                        if self.usable(Hit::ResetOne(n)) && inside(colour_reset(top), x, y) {
+                            return Hit::ResetOne(n);
+                        }
+                    }
+                    Item::Btn(hit) => {
+                        if inside(button_rect(top), x, y) {
+                            return hit;
+                        }
+                    }
+                    Item::Slide(_) => {}
+                }
+            }
+            return Hit::Nothing;
+        }
+        if self.selected == HANDLES && inside(JUMP_BTN, x, y) {
+            return Hit::Jump;
+        }
+        if inside(ADD, x, y) {
+            return Hit::Add;
+        }
+        for (rect, hit) in [(PREV, Hit::Previous), (NEXT_BTN, Hit::Next), (REMOVE_BTN, Hit::Remove), (RESET_BTN, Hit::Reset), (KEY_BTN, Hit::Key), (CORNER_BTN, Hit::Corner)] {
+            if self.usable(hit) && inside(rect, x, y) {
+                return hit;
+            }
+        }
+        Hit::Nothing
+    }
+
+    /// Sets a slider's value. The message for the owner, when the value changed.
+    fn set_slider(&mut self, k: usize, value: i32) -> Act {
+        let Some(slide) = self.slides().get(k) else { return Act::Nothing };
+        let value = value.clamp(slide.low, slide.high);
+        if value == self.slider_value(k) {
+            return Act::Nothing;
+        }
+        let selected = self.selected;
+        let slot = self.slot(k);
+        let row = &mut self.rows[selected];
+        if selected == LOOK && k > 0 {
+            row.extra[look_slot(k)] = value;
+            return Act::Send(selected, slide.action, value as isize);
+        }
+        match slot {
+            None => row.opacity = value as u8,
+            Some(n) => row.fit[n] = value,
+        }
+        Act::Send(selected, slide.action, value as isize)
+    }
+
+    /// The slider's value for a mouse position on its track.
+    fn slider_at(&self, k: usize, x: f32) -> i32 {
+        let Some(slide) = self.slides().get(k) else { return 0 };
+        let (low, high) = (slide.low, slide.high);
+        let t = ((x - TRACK_X) / TRACK_W).clamp(0.0, 1.0);
+        low + (t * (high - low) as f32).round() as i32
+    }
+
+    fn select(&mut self, place: usize) -> Act {
+        if place >= TOTAL || place == self.selected {
+            return Act::Nothing;
+        }
+        self.selected = place;
+        Act::Send(place, SELECT, 0)
+    }
+
+    /// The mouse button went down at the point.
+    fn down(&mut self, x: f32, y: f32, double: bool) -> Act {
+        let hit = self.hit(x, y);
+        self.hover = hit;
+        match hit {
+            Hit::Entry(i) => self.select(i),
+            // A double click puts the slider back to its default.
+            Hit::Slider(k) if double => self.set_slider(k, self.slides().get(k).map(|s| s.default).unwrap_or(0)),
+            Hit::Slider(k) => {
+                self.drag = Some(k);
+                self.set_slider(k, self.slider_at(k, x))
+            }
+            _ => {
+                self.pressed = hit;
+                Act::Nothing
+            }
+        }
+    }
+
+    /// The mouse button went up at the point: a button pressed and let go of on itself does its work.
+    fn up(&mut self, x: f32, y: f32) -> Act {
+        let dragged = self.drag.take().is_some();
+        let pressed = std::mem::replace(&mut self.pressed, Hit::Nothing);
+        let hit = self.hit(x, y);
+        self.hover = hit;
+        if dragged || pressed != hit {
+            return Act::Nothing;
+        }
+        let place = self.selected;
+        if place == LOOK {
+            return match hit {
+                Hit::Tab(t) => {
+                    self.tab = t;
+                    Act::Nothing
+                }
+                Hit::Toggle(k) => Act::Send(place, TOGGLE, k as isize),
+                Hit::Change(n) if n < 24 => {
+                    let now = look_colour(self.row(), n);
+                    Act::ColourDialog(place, LOOK_SET[n].0, if now >= 0 { now as u32 } else { LOOK_SET[n].1 })
+                }
+                Hit::ResetOne(n) => Act::Send(place, RESET_ONE, n as isize),
+                Hit::Style => Act::Send(place, METER_STYLE, 0),
+                Hit::Brand(n) => Act::Send(place, BRAND, n as isize),
+                Hit::Surround(n) => Act::Send(place, SURROUND, n as isize),
+                Hit::Key => Act::Send(place, RESET_SIZE, 0),
+                Hit::Jump => self.select(HANDLES),
+                Hit::BoxAdd => Act::AddDialog(HANDLES),
+                Hit::BoxRemove => Act::Send(HANDLES, REMOVE, 0),
+                Hit::BoxPrevious => Act::Send(HANDLES, PREVIOUS, 0),
+                Hit::BoxNext => Act::Send(HANDLES, NEXT, 0),
+                _ => Act::Nothing,
+            };
+        }
+        match hit {
+            Hit::Previous => Act::Send(place, PREVIOUS, 0),
+            Hit::Next => Act::Send(place, NEXT, 0),
+            Hit::Add => Act::AddDialog(place),
+            Hit::Remove => Act::Send(place, REMOVE, 0),
+            Hit::Reset => Act::Send(place, RESET, 0),
+            Hit::Key => {
+                let key = self.row().fit[4];
+                Act::ColourDialog(place, KEY, if key >= 0 { key as u32 } else { 0xFFFFFF })
+            }
+            Hit::Corner => Act::Send(place, KEY, -1),
+            Hit::Jump => {
+                self.tab = 3;
+                self.select(LOOK)
+            }
+            _ => Act::Nothing,
+        }
+    }
+
+    fn button(&self, g: &Gfx, r: Rc, label: &str, hit: Hit, usable: bool) {
+        let (x, y, w, h) = r;
+        if !usable {
+            g.rr_o(x, y, w, h, 7.0, 1.0, OFF_LINE, 1.0);
+            g.text(label, x, y, w, h, 13.0, 0, OFF_TEXT, CENTER);
+            return;
+        }
+        let (over, held) = (self.hover == hit, self.pressed == hit);
+        if held && over {
+            g.rr(x, y, w, h, 7.0, GREEN, 0.25);
+        } else {
+            g.rr(x, y, w, h, 7.0, if over { HOVER } else { CARD }, 1.0);
+        }
+        g.rr_o(x, y, w, h, 7.0, 1.0, if held && over { GREEN } else if over { HOVER_LINE } else { DIM }, 1.0);
+        g.text(label, x, y, w, h, 13.0, 0, if over { 0xFFFFFF } else { TEXT }, CENTER);
+    }
+
+    /// A "<" or ">" button: the arrow is drawn, so it looks the same with every font.
+    fn arrow(&self, g: &Gfx, r: Rc, hit: Hit, usable: bool, forward: bool) {
+        self.button(g, r, "", hit, usable);
+        let (cx, cy) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
+        let d = if forward { 1.0 } else { -1.0 };
+        let colour = if !usable { OFF_TEXT } else if self.hover == hit { 0xFFFFFF } else { TEXT };
+        g.poly(&[(cx - 3.5 * d, cy - 6.0), (cx - 3.5 * d, cy + 6.0), (cx + 4.5 * d, cy)], colour, 1.0);
+    }
+
+    fn slider(&self, g: &Gfx, k: usize) {
+        let Some(y) = self.slider_top(k) else { return };
+        let cy = y + SLIDER_STEP / 2.0;
+        let Some(slide) = self.slides().get(k) else { return };
+        let usable = self.slider_enabled(k);
+        let value = self.slider_value(k);
+        let active = usable && (self.drag == Some(k) || (self.drag.is_none() && self.hover == Hit::Slider(k)));
+        g.text(slide.name, RX, y, 156.0, SLIDER_STEP, 13.0, 0, if usable { TEXT } else { OFF_TEXT }, LEFT);
+        // The track.
+        g.rr(TRACK_X, cy - 3.0, TRACK_W, 6.0, 3.0, WELL, 1.0);
+        g.rr_o(TRACK_X, cy - 3.0, TRACK_W, 6.0, 3.0, 1.0, if usable { RING } else { OFF_LINE }, 1.0);
+        if !usable {
+            g.text("-", RX + RW - 70.0, y, 70.0, SLIDER_STEP, 13.0, 0, OFF_TEXT, RIGHT);
+            return;
+        }
+        let (low, high) = (slide.low, slide.high);
+        let centred = slide.style == 1;
+        let knob = TRACK_X + TRACK_W * (value - low) as f32 / (high - low) as f32;
+        // Filled from the left end; the two position sliders from the middle, where 0 is.
+        let from = if centred { TRACK_X + TRACK_W / 2.0 } else { TRACK_X };
+        let (left, right) = (from.min(knob), from.max(knob));
+        if right - left >= 1.0 {
+            g.rr(left, cy - 3.0, right - left, 6.0, 3.0, GREEN, 1.0);
+        }
+        if centred {
+            g.fill(from - 0.5, cy - 6.0, 1.0, 12.0, DIM, 1.0);
+        }
+        let r = if active { 8.5 } else { 7.5 };
+        g.circ(knob, cy, r, if active { 0xFFFFFF } else { TEXT }, 1.0);
+        g.ellipse_o(knob, cy, r - 1.0, r - 1.0, 2.0, GREEN, 1.0);
+        let changed = value != slide.default;
+        g.text(&slider_text(slide.style, value), RX + RW - 70.0, y, 70.0, SLIDER_STEP, 13.0, BOLD, if changed { GREEN } else { SOFT }, RIGHT);
+    }
+
+    /// True when the render target was lost while drawing: the window has to be painted once more.
+    unsafe fn paint(&mut self, window: HWND) -> Result<bool> {
+        if self.gfx.is_none() {
+            let mut rc = RECT::default();
+            GetClientRect(window, &mut rc)?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: window, pixelSize: D2D_SIZE_U { width: rc.right.max(1) as u32, height: rc.bottom.max(1) as u32 }, ..Default::default() };
+            let target = self.d2d.CreateHwndRenderTarget(&props, &hwnd_props)?;
+            self.gfx = Some(Gfx::new(target, self.dwrite.clone())?);
+            // Bitmaps belong to their render target.
+            self.preview_of = None;
+            self.preview = None;
+        }
+        // The preview follows the picture shown in the selected place.
+        // (In the handles' section of "Colours and lines": the handles' picture.)
+        let boxed = self.selected == LOOK && self.tab == HANDLES_TAB;
+        let shown = if boxed { self.rows[HANDLES].path.clone() } else { self.row().path.clone() };
+        if self.preview_of.as_ref() != Some(&shown) {
+            self.preview = match (&shown, &self.gfx) {
+                (Some(path), Some(g)) => decode(g, path).ok(),
+                _ => None,
+            };
+            self.preview_of = Some(shown);
+        }
+        let Some(g) = self.gfx.as_ref() else { return Ok(false) };
+        g.t.BeginDraw();
+        g.zoom(self.scale);
+        g.t.Clear(Some(&D2D1_COLOR_F { r: (BG >> 16 & 255) as f32 / 255.0, g: (BG >> 8 & 255) as f32 / 255.0, b: (BG & 255) as f32 / 255.0, a: 1.0 }));
+        self.draw_list(g);
+        self.draw_place(g);
+        // A failed EndDraw (device lost) means a new target next time.
+        if g.t.EndDraw(None, None).is_err() {
+            self.gfx = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// The list of places on the left.
+    fn draw_list(&self, g: &Gfx) {
+        g.rr(LX, 12.0, LW, CH - 24.0, 9.0, CARD, 1.0);
+        g.rr_o(LX, 12.0, LW, CH - 24.0, 9.0, 1.0, RING, 1.0);
+        for (heading, y) in GROUPS {
+            g.text(heading, LX + 16.0, y - 24.0, LW - 32.0, 20.0, 12.0, BOLD, TITLE, LEFT);
+        }
+        for i in ORDER {
+            let (x, y, w, h) = entry_rect(i);
+            let selected = i == entry_of(self.selected);
+            // An entry of five shows what its five have together.
+            let mut row = self.rows[i].clone();
+            if five(i).is_some() {
+                row.count = self.rows[i..i + 5].iter().map(|r| r.count).sum();
+                row.opacity = self.rows[i..i + 5].iter().filter(|r| r.count > 0).map(|r| r.opacity).max().unwrap_or(100);
+            }
+            if selected {
+                g.rr(x, y, w, h, 7.0, GREEN, 0.20);
+                g.rr_o(x, y, w, h, 7.0, 1.2, GREEN, 1.0);
+            } else if self.hover == Hit::Entry(i) {
+                g.rr(x, y, w, h, 7.0, 0xFFFFFF, 0.07);
+            }
+            // Colours and lines is not a picture place: no mark, just its name.
+            if i == LOOK {
+                g.text(short(i), x + 30.0, y, w - 36.0, h, 13.0, if selected { BOLD } else { 0 }, if selected { 0xFFFFFF } else { TEXT }, LEFT);
+                continue;
+            }
+            let (pictures, hidden) = (row.count > 0, row.count > 0 && row.opacity == 0);
+            let cy = y + h / 2.0;
+            // A filled dot: the place has pictures. A ring: it is empty (or its pictures are invisible).
+            if hidden {
+                g.ellipse_o(x + 15.0, cy, 4.0, 4.0, 1.6, WARN, 1.0);
+            } else if pictures {
+                g.circ(x + 15.0, cy, 4.5, GREEN, 1.0);
+            } else {
+                g.ellipse_o(x + 15.0, cy, 3.5, 3.5, 1.2, FAINT, 1.0);
+            }
+            let name = if selected { 0xFFFFFF } else if pictures { TEXT } else { FAINT };
+            g.text(short(i), x + 30.0, y, w - 36.0, h, 13.0, if selected { BOLD } else { 0 }, name, LEFT);
+            if hidden {
+                g.text("hidden", x, y, w - 10.0, h, 11.0, 0, WARN, RIGHT);
+            } else if pictures && i < COUNT {
+                g.text(&row.count.to_string(), x, y, w - 10.0, h, 12.0, BOLD, GREEN, RIGHT);
+            }
+        }
+        // What the marks mean.
+        let y = CH - 50.0;
+        g.fill(LX + 14.0, y - 6.0, LW - 28.0, 1.0, OFF_LINE, 1.0);
+        g.circ(LX + 23.0, y + 9.0, 4.5, GREEN, 1.0);
+        g.text("has pictures (how many)", LX + 36.0, y, LW - 46.0, 18.0, 11.0, 0, SOFT, LEFT);
+        g.ellipse_o(LX + 23.0, y + 26.0, 3.5, 3.5, 1.2, FAINT, 1.0);
+        g.text("empty", LX + 36.0, y + 17.0, 60.0, 18.0, 11.0, 0, SOFT, LEFT);
+        g.ellipse_o(LX + 113.0, y + 26.0, 4.0, 4.0, 1.6, WARN, 1.0);
+        g.text("hidden (opacity 0 %)", LX + 126.0, y + 17.0, LW - 136.0, 18.0, 11.0, 0, SOFT, LEFT);
+    }
+
+    /// Everything for the selected place, on the right.
+    unsafe fn draw_place(&self, g: &Gfx) {
+        let row = self.row();
+        let picture = row.count > 0;
+        g.text(title(self.selected), RX, 12.0, RW, 30.0, 20.0, BOLD, TEXT, LEFT);
+        // Which of the five: the numbers beside the title. A dot under a number: it has pictures.
+        if let Some(first) = five(self.selected) {
+            for k in 0..5 {
+                let (x, y, w, h) = chip_rect(k);
+                let (on, over) = (self.selected == first + k, self.hover == Hit::Entry(first + k));
+                g.rr(x, y, w, h, 7.0, if on { 0x1F3A2E } else if over { HOVER } else { CARD }, 1.0);
+                g.rr_o(x, y, w, h, 7.0, if on { 1.4 } else { 1.0 }, if on { GREEN } else if over { HOVER_LINE } else { RING }, 1.0);
+                g.text(&(k + 1).to_string(), x, y - 1.0, w, h, 14.0, BOLD, if on { 0xFFFFFF } else { TEXT }, CENTER);
+                if self.rows[first + k].count > 0 {
+                    g.circ(x + w / 2.0, y + h - 4.0, 1.8, if self.rows[first + k].opacity == 0 { WARN } else { GREEN }, 1.0);
+                }
+            }
+        }
+        if self.selected == LOOK {
+            self.draw_look(g);
+            return;
+        }
+        let background = self.selected == BACKGROUND;
+        if picture && row.opacity == 0 {
+            g.text("Hidden: opacity is 0 %", RX, 14.0, RW, 28.0, 12.0, 0, WARN, RIGHT);
+        } else if self.outside() {
+            g.text("Not visible: moved out of its place", RX, 14.0, RW, 28.0, 12.0, 0, WARN, RIGHT);
+        } else if picture && !background {
+            g.text(&format!("{} picture{}", row.count, if row.count == 1 { "" } else { "s" }), RX, 14.0, RW, 28.0, 12.0, 0, DIM, RIGHT);
+        }
+        // The preview.
+        let (px, py, pw, ph) = PREVIEW;
+        g.rr(px, py, pw, ph, 9.0, WELL, 1.0);
+        match &self.preview {
+            Some(bitmap) => {
+                let size = bitmap.GetSize();
+                if size.width >= 1.0 && size.height >= 1.0 {
+                    let k = ((pw - 16.0) / size.width).min((ph - 16.0) / size.height);
+                    let (dw, dh) = (size.width * k, size.height * k);
+                    let (cx, cy) = (px + pw / 2.0, py + ph / 2.0);
+                    let dest = D2D_RECT_F { left: cx - dw / 2.0, top: cy - dh / 2.0, right: cx + dw / 2.0, bottom: cy + dh / 2.0 };
+                    g.t.DrawBitmap(bitmap, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                }
+            }
+            None if picture => g.text("This picture cannot be shown (file missing or not a picture)", px, py, pw, ph, 13.0, 0, WARN, CENTER),
+            None => {
+                g.text("No picture", px, py + ph / 2.0 - 24.0, pw, 26.0, 18.0, BOLD, DIM, CENTER);
+                let how = if background { "Press \"Choose picture...\" to put one behind the whole deck" } else { "Press \"Add picture...\" to put one in this place" };
+                g.text(how, px, py + ph / 2.0 + 2.0, pw, 20.0, 12.0, 0, DIM, CENTER);
+            }
+        }
+        g.rr_o(px, py, pw, ph, 9.0, 1.0, RING, 1.0);
+        // Which picture, with the buttons to switch.
+        if !background {
+            self.arrow(g, PREV, Hit::Previous, self.usable(Hit::Previous), false);
+            self.arrow(g, NEXT_BTN, Hit::Next, self.usable(Hit::Next), true);
+        }
+        let caption = if picture { shortened(&row.caption, 58) } else { "-".to_string() };
+        g.text(&caption, RX + 42.0, PREV.1, RW - 84.0, PREV.3, 13.0, 0, if picture { SOFT } else { OFF_TEXT }, CENTER);
+        self.button(g, ADD, if background { "Choose picture..." } else { "Add picture..." }, Hit::Add, true);
+        self.button(g, REMOVE_BTN, if background { "Remove picture" } else { "Remove this picture" }, Hit::Remove, picture);
+        for k in 0..self.slides().len() {
+            self.slider(g, k);
+        }
+        if background {
+            g.text("Opacity: how solid the picture is over the deck's own colour. Brightness: under 100 % is darker.", RX, 404.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+            g.text("Drag a slider, turn the mouse wheel over it, or double-click it to put it back.", RX, 420.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+            return;
+        }
+        self.button(g, RESET_BTN, "Reset position and size", Hit::Reset, picture);
+        self.button(g, KEY_BTN, "Background colour...", Hit::Key, picture);
+        self.button(g, CORNER_BTN, "Colour from corner", Hit::Corner, picture);
+        // Which background colour is in use: a green outline, and the picked colour itself.
+        if picture {
+            let key = row.fit[4];
+            let (x, y, w, h) = if key >= 0 { KEY_BTN } else { CORNER_BTN };
+            g.rr_o(x, y, w, h, 7.0, 1.4, GREEN, 1.0);
+            if key >= 0 {
+                g.rr(x + 6.0, y + 10.0, 10.0, 10.0, 2.5, key as u32, 1.0);
+                g.rr_o(x + 6.0, y + 10.0, 10.0, 10.0, 2.5, 1.0, TEXT, 1.0);
+            }
+        }
+        g.text("Drag a slider, turn the mouse wheel over it, or double-click it to put it back. Size 100 % = fills the place.", RX, 539.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+        g.text("Remove background makes the plain colour around the picture see-through. Higher = cuts more.", RX, 555.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+        if self.selected == HANDLES {
+            g.text("The picture takes the place of the small square of every panel.", RX, 572.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+            self.button(g, JUMP_BTN, "Colour, size, show / hide of the handles...", Hit::Jump, true);
+        }
+        if self.selected < 5 {
+            g.text("One picture per view of the panel", RX, 584.0, RW, 18.0, 12.0, BOLD, TITLE, LEFT);
+            g.text("Add up to three: 1 = Position (3D Panel), 2 = Voice (Color Panel), 3 = Modulation (Fx Panel).", RX, 604.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+            g.text("A right click on the panel changes its view, and the picture with it. A single picture stays on all three.", RX, 620.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+        }
+    }
+}
+
+impl State {
+    /// The right side for "Colours and lines": a row of section tabs, and the controls of the section shown,
+    /// one below the other.
+    fn draw_look(&self, g: &Gfx) {
+        for (t, (name, _, _)) in TABS.iter().enumerate() {
+            let (x, y, w, h) = tab_rect(t);
+            let (on, over) = (t == self.tab, self.hover == Hit::Tab(t));
+            g.rr(x, y, w, h, 7.0, if on { 0x1F3A2E } else if over { HOVER } else { CARD }, 1.0);
+            g.rr_o(x, y, w, h, 7.0, if on { 1.4 } else { 1.0 }, if on { GREEN } else if over { HOVER_LINE } else { RING }, 1.0);
+            g.text(name, x, y, w, h, 12.5, if on { BOLD } else { 0 }, if on || over { 0xFFFFFF } else { TEXT }, CENTER);
+        }
+        g.fill(RX, TAB_Y + 38.0, RW, 1.0, RING, 1.0);
+        let extra = self.row().extra;
+        let (items, end) = tab_layout(self.tab);
+        for (item, top) in items {
+            match item {
+                Item::Colour(n) => {
+                    let (name, none) = LOOK_COLOURS[n];
+                    let colour = look_colour(self.row(), n);
+                    let (x, y, w, h) = colour_row(top);
+                    g.rr(x, y, w, h, 8.0, CARD, 1.0);
+                    g.rr_o(x, y, w, h, 8.0, 1.0, RING, 1.0);
+                    let (sx, sy, sw, sh) = swatch_rect(top);
+                    if colour >= 0 {
+                        g.rr(sx, sy, sw, sh, 6.0, colour as u32, 1.0);
+                    } else {
+                        // No colour of the user's: an empty swatch with a stroke through it.
+                        g.rr(sx, sy, sw, sh, 6.0, WELL, 1.0);
+                        g.line(sx + 8.0, sy + sh - 6.0, sx + sw - 8.0, sy + 6.0, 1.4, OFF_TEXT, 1.0);
+                    }
+                    g.rr_o(sx, sy, sw, sh, 6.0, 1.0, TEXT, 1.0);
+                    g.text(name, x + 68.0, y + 3.0, 240.0, 17.0, 13.0, BOLD, TEXT, LEFT);
+                    g.text(if colour >= 0 { "your colour" } else { none }, x + 68.0, y + 19.0, 240.0, 14.0, 11.0, 0, if colour >= 0 { GREEN } else { SOFT }, LEFT);
+                    self.button(g, colour_change(top), "Change...", Hit::Change(n), true);
+                    self.button(g, colour_reset(top), "Reset", Hit::ResetOne(n), colour >= 0);
+                }
+                Item::Slide(k) => self.slider(g, k),
+                Item::Btn(hit) => {
+                    let label = match hit {
+                        Hit::Surround(3) => format!("Arrows of the A1-B3 buttons: {}", if extra[27] >> 3 & 1 == 1 { "shown" } else { "hidden" }),
+                        Hit::Surround(n) => format!("Front / Rear panels, {}: {}", ["corner squares", "square frame", "outer outline"][n.min(2)], if extra[27] >> n & 1 == 1 { "shown" } else { "hidden" }),
+                        Hit::Brand(n) => format!("Header, {}: {}", ["VOICEMEETER logo", "Potato", "web addresses", "loudspeakers logo", "VB-AUDIO Software"][n.min(4)], if extra[9] >> n & 1 == 1 { "shown" } else { "hidden" }),
+                        Hit::Style => (if extra[4] == 1 { "Meter style: plain bars (click for cells)" } else { "Meter style: cells (click for bars)" }).to_string(),
+                        Hit::Toggle(k) => format!("{}: {}", LOOK_TOGGLES[k.min(3)], if extra[if k == 3 { 18 } else { 14 + k }] == 1 { "shown" } else { "hidden" }),
+                        Hit::Jump => "Put a picture on the handles...".to_string(),
+                        _ => "Reset window size".to_string(),
+                    };
+                    self.button(g, button_rect(top), &label, hit, true);
+                }
+            }
+        }
+        for (n, line) in TABS[self.tab.min(TABS.len() - 1)].2.split('\n').enumerate() {
+            g.text(line, RX, end + 8.0 + 16.0 * n as f32, RW, 16.0, 11.0, 0, SOFT, LEFT);
+        }
+        if self.tab == HANDLES_TAB {
+            self.draw_handle_box(g);
+        }
+        g.text("Tip: a middle click (the wheel button) on the deck opens the settings of what is under the mouse.", RX, 624.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+        g.text("Drag a slider, turn the mouse wheel over it, or double-click it to put it back.", RX, 640.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+    }
+}
+
+impl State {
+    /// In the handles' section: the picture that takes the place of the small squares, with its buttons.
+    fn draw_handle_box(&self, g: &Gfx) {
+        let row = &self.rows[HANDLES];
+        g.fill(RX, BOX_Y - 10.0, RW, 1.0, RING, 1.0);
+        g.text("Picture in place of the square", RX, BOX_Y, RW, 18.0, 12.0, BOLD, TITLE, LEFT);
+        let (px, py, pw, ph) = BOX_PREVIEW;
+        g.rr(px, py, pw, ph, 9.0, WELL, 1.0);
+        match &self.preview {
+            Some(bitmap) if row.count > 0 => unsafe {
+                let size = bitmap.GetSize();
+                if size.width >= 1.0 && size.height >= 1.0 {
+                    let k = ((pw - 12.0) / size.width).min((ph - 12.0) / size.height);
+                    let (dw, dh) = (size.width * k, size.height * k);
+                    let (cx, cy) = (px + pw / 2.0, py + ph / 2.0);
+                    let dest = D2D_RECT_F { left: cx - dw / 2.0, top: cy - dh / 2.0, right: cx + dw / 2.0, bottom: cy + dh / 2.0 };
+                    g.t.DrawBitmap(bitmap, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                }
+            },
+            _ if row.count > 0 => g.text("Cannot be shown", px, py, pw, ph, 12.0, 0, WARN, CENTER),
+            _ => g.text("No picture", px, py, pw, ph, 15.0, BOLD, DIM, CENTER),
+        }
+        g.rr_o(px, py, pw, ph, 9.0, 1.0, RING, 1.0);
+        let caption = if row.count > 0 { shortened(&row.caption, 44) } else { "The plain square is drawn.".to_string() };
+        g.text(&caption, RX + 186.0, BOX_Y + 24.0, 340.0, 22.0, 12.5, 0, if row.count > 0 { TEXT } else { SOFT }, LEFT);
+        self.button(g, BOX_ADD, "Add picture...", Hit::BoxAdd, true);
+        self.button(g, BOX_REMOVE, "Remove picture", Hit::BoxRemove, self.usable(Hit::BoxRemove));
+        self.arrow(g, BOX_PREV, Hit::BoxPrevious, self.usable(Hit::BoxPrevious), false);
+        self.arrow(g, BOX_NEXT, Hit::BoxNext, self.usable(Hit::BoxNext), true);
+        self.button(g, BOX_MORE, "More: opacity, remove background...", Hit::Jump, true);
+        g.text("The picture's size follows \"Panel handle size\" above.", RX + 186.0, BOX_Y + 126.0, 340.0, 16.0, 11.0, 0, SOFT, LEFT);
+    }
+}
+
+/// Does what a click led to. The window's state is not held here: the owner calls back into it.
+unsafe fn run(window: HWND, act: Act) {
+    let owner = hwnd(OWNER.load(Ordering::Relaxed));
+    match act {
+        Act::Nothing => {}
+        Act::Send(place, action, value) => {
+            SendMessageW(owner, WM_PANEL, WPARAM(place | action << 8), LPARAM(value));
+        }
+        Act::AddDialog(place) => {
+            let pictures = std::env::var("USERPROFILE").map(|home| format!(r"{home}\Pictures")).unwrap_or_default();
+            let filter = "Pictures and GIFs (*.png;*.jpg;*.jpeg;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0All files (*.*)\0*.*\0";
+            if let Some(path) = crate::menu::file_dialog(window, &format!("Picture for: {}", title(place)), filter, &pictures, None) {
+                *PICKED.lock().unwrap() = Some(path);
+                SendMessageW(owner, WM_PANEL, WPARAM(place | CHOSEN << 8), LPARAM(0));
+            }
+        }
+        Act::ColourDialog(place, action, start) => {
+            if let Some(colour) = crate::menu::color_dialog(window, start) {
+                SendMessageW(owner, WM_PANEL, WPARAM(place | action << 8), LPARAM(colour as isize));
+            }
+        }
+    }
+    redraw();
+}
+
+unsafe extern "system" fn wndproc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // The mouse position in layout units.
+    let scale = with(|state| state.scale).unwrap_or(1.0);
+    let point = |x: i32, y: i32| (x as f32 / scale, y as f32 / scale);
+    let mouse = || point((lparam.0 & 0xFFFF) as i16 as i32, (lparam.0 >> 16 & 0xFFFF) as i16 as i32);
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            BeginPaint(window, &mut ps);
+            let lost = with(|state| state.paint(window).unwrap_or(false)).unwrap_or(false);
+            let _ = EndPaint(window, &ps);
+            // Only after a lost target, not when one cannot be made: that would paint without end.
+            if lost {
+                let _ = InvalidateRect(window, None, false);
+            }
+        }
+        // Everything is painted in WM_PAINT.
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_SIZE => {
+            let (width, height) = ((lparam.0 & 0xFFFF) as u32, (lparam.0 >> 16 & 0xFFFF) as u32);
+            with(|state| {
+                if let Some(g) = &state.gfx {
+                    if width > 0 && height > 0 && g.t.Resize(&D2D_SIZE_U { width, height }).is_err() {
+                        state.gfx = None;
+                    }
+                }
+            });
+            redraw();
+        }
+        // Moved to a screen with another scaling: lparam is the window rectangle Windows suggests.
+        WM_DPICHANGED => {
+            let dpi = (wparam.0 & 0xFFFF) as f32;
+            with(|state| state.scale = (dpi / 96.0).max(0.5));
+            let to = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(window, None, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            redraw();
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = mouse();
+            let (act, track) = with(|state| {
+                let track = !std::mem::replace(&mut state.tracking, true);
+                if let Some(k) = state.drag {
+                    return (state.set_slider(k, state.slider_at(k, x)), track);
+                }
+                state.hover = state.hit(x, y);
+                (Act::Nothing, track)
+            })
+            .unwrap_or((Act::Nothing, false));
+            if track {
+                let mut leave = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut leave);
+            }
+            run(window, act);
+        }
+        WM_MOUSELEAVE => {
+            with(|state| {
+                state.tracking = false;
+                state.hover = Hit::Nothing;
+            });
+            redraw();
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let (x, y) = mouse();
+            let act = with(|state| state.down(x, y, msg == WM_LBUTTONDBLCLK)).unwrap_or(Act::Nothing);
+            SetCapture(window);
+            run(window, act);
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = mouse();
+            let act = with(|state| state.up(x, y)).unwrap_or(Act::Nothing);
+            let _ = ReleaseCapture();
+            run(window, act);
+        }
+        // The mouse capture went elsewhere: any drag or press is over.
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if msg == WM_CANCELMODE || lparam.0 != window.0 as isize {
+                with(|state| {
+                    state.drag = None;
+                    state.pressed = Hit::Nothing;
+                });
+                redraw();
+            }
+            return DefWindowProcW(window, msg, wparam, lparam);
+        }
+        WM_MOUSEWHEEL => {
+            // Wheel coordinates are screen coordinates.
+            let mut pt = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: (lparam.0 >> 16 & 0xFFFF) as i16 as i32 };
+            let _ = ScreenToClient(window, &mut pt);
+            let (x, y) = point(pt.x, pt.y);
+            let turned = (wparam.0 >> 16 & 0xFFFF) as i16 as i32;
+            let notches = if turned.abs() >= 120 { turned / 120 } else { turned.signum() };
+            let act = with(|state| match state.slider_row(x, y) {
+                Some(k) if state.drag.is_none() => state.set_slider(k, state.slider_value(k) + notches * state.slides().get(k).map(|s| s.wheel).unwrap_or(1)),
+                _ => Act::Nothing,
+            })
+            .unwrap_or(Act::Nothing);
+            run(window, act);
+        }
+        WM_KEYDOWN => {
+            // Escape closes; up and down walk through the list.
+            let act = match wparam.0 {
+                0x1B => {
+                    back_to_owner();
+                    let _ = DestroyWindow(window);
+                    Act::Nothing
+                }
+                // Not while a slider is dragged or a button is held: the mouse would then work on another place.
+                0x26 | 0x28 => with(|state| {
+                    if state.drag.is_some() || state.pressed != Hit::Nothing {
+                        return Act::Nothing;
+                    }
+                    let at = ORDER.iter().position(|p| *p == entry_of(state.selected)).unwrap_or(0);
+                    state.select(ORDER[if wparam.0 == 0x26 { at.saturating_sub(1) } else { (at + 1).min(ORDER.len() - 1) }])
+                })
+                .unwrap_or(Act::Nothing),
+                _ => Act::Nothing,
+            };
+            run(window, act);
+        }
+        WM_CLOSE => {
+            back_to_owner();
+            let _ = DestroyWindow(window);
+        }
+        WM_DESTROY => {
+            WINDOW.store(0, Ordering::Relaxed);
+            // try: the window may be destroyed from inside one of its own messages.
+            STATE.with(|cell| {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    *state = None;
+                }
+            });
+        }
+        _ => return DefWindowProcW(window, msg, wparam, lparam),
+    }
+    LRESULT(0)
+}
