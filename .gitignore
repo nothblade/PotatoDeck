@@ -14,3 +14,4 @@
 /pd-launch.exe
 # Old copies of the source files left in the project root (the real ones are in src/)
 /*.rs
+*.cfg.*

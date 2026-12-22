@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, InvalidateRect, RedrawWindow, ScreenToClient, PAINTSTRUCT, RDW_INVALIDATE, RDW_UPDATENOW};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus};
@@ -177,6 +177,9 @@ impl App {
             self.live = vm.kind().is_some();
         }
         let dirty = vm.dirty();
+        if dirty {
+            CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         vm.check_link();
         // Besides Voicemeeter's own change flag: a full read at start-up and every two seconds.
         if dirty || self.ticks < 15 || self.ticks % 60 == 0 {
@@ -280,18 +283,18 @@ impl App {
                 Kind::Surround { .. } => (theme::HANDLES, 0),
                 Kind::Fader { .. } => (look, 1),
                 // Buttons that light up, and the knobs: the lit colours.
-                Kind::Toggle { .. } | Kind::Knob { .. } => (look, 5),
+                Kind::Toggle { .. } | Kind::Knob { .. } => (look, 4),
                 _ => (look, 0),
             };
         }
         // The separator lines: the long one in the middle, and those beside the section titles.
         let titles = x >= 1140.0 && ((298.0..307.0).contains(&y) || (757.0..766.0).contains(&y) || ((79.0..88.0).contains(&y) && x >= 1452.0));
         if (x - 797.0).abs() <= 5.0 || (x - 1133.0).abs() <= 5.0 || titles {
-            return (look, 4);
+            return (look, 0);
         }
         // The header's logo and names.
         if y < 48.0 && x < 700.0 {
-            return (look, 0);
+            return (look, 5);
         }
         (panelwin::BACKGROUND, 0)
     }
@@ -625,13 +628,15 @@ impl App {
             g.text("Potato", 128.0, 2.0, 96.0, 38.0, 23.0, SCRIPT | BOLD, 0xD9B278, LEFT);
         }
         // The original lights these for remote clients; the API does not say how many there are, so they stay dark.
-        for k in 0..8 {
+        for k in 0..if brand[5] { 8 } else { 0 } {
             let (x, y) = (230.0 + 20.0 * (k % 4) as f32, 6.0 + 20.0 * (k / 4) as f32);
             g.rr_o(x + 0.5, y + 0.5, 16.0, 14.0, 4.0, 2.0, 0x10181F, 1.0);
             g.text("R", x, y, 17.0, 15.0, 12.0, BOLD, 0x10181F, CENTER);
         }
-        g.rr_o(315.5, 13.5, 15.0, 14.0, 4.0, 2.0, 0x10181F, 1.0);
-        g.text("A", 315.0, 13.0, 16.0, 15.0, 12.0, BOLD, 0x10181F, CENTER);
+        if brand[5] {
+            g.rr_o(315.5, 13.5, 15.0, 14.0, 4.0, 2.0, 0x10181F, 1.0);
+            g.text("A", 315.0, 13.0, 16.0, 15.0, 12.0, BOLD, 0x10181F, CENTER);
+        }
         if !self.live {
             let note = if self.vm.is_none() { "Voicemeeter Remote API not found" } else { "Voicemeeter is not running" };
             g.text(note, 360.0, 12.0, 640.0, 24.0, 15.0, BOLD, RED, CENTER);
@@ -903,6 +908,9 @@ pub fn standalone_main() -> Result<()> {
             for step in 0..16 {
                 std::thread::sleep(Duration::from_millis(500));
                 let dirty = vm.dirty();
+        if dirty {
+            CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
                 let (code, _) = vm.level_code(1, 0);
                 let inputs: f32 = (0..34).map(|ch| vm.level(1, ch)).sum();
                 let buses: f32 = (0..64).map(|ch| vm.level(3, ch)).sum();
@@ -1175,6 +1183,9 @@ unsafe fn device_menu(hwnd: HWND, vm: &Vm, target: &str, output: bool, x: f32, y
     };
 }
 
+/// A value of the mixer changed since the last look: the deck draws once even while it sleeps.
+static CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// How fast the meters fall after a peak, in dB per second.
 const METER_FALL: f32 = 26.0;
 
@@ -1327,11 +1338,25 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
     }
 }
 
+/// Inside a host: gives the host's window a new width with the deck covering it at every moment.
+/// The deck is made as large as the new client area before the host grows, and is drawn at once after
+/// it, so the host's own interface never shows through in the part that was just added.
+unsafe fn size_host(hwnd: HWND, width: i32) {
+    let mut ours = RECT::default();
+    let _ = GetClientRect(hwnd, &mut ours);
+    let height = (width as f32 * embed::shape()).round() as i32;
+    if width > ours.right || height > ours.bottom {
+        let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, width.max(ours.right), height.max(ours.bottom), SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    }
+    embed::size_parent(width);
+    follow_host(hwnd);
+    let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+}
+
 /// Back to the natural size: the window itself, or inside a host the host's window.
 unsafe fn reset_size(hwnd: HWND) {
     if embed::on() {
-        embed::size_parent(W as i32);
-        follow_host(hwnd);
+        size_host(hwnd, W as i32);
     } else {
         let _ = SetWindowPos(hwnd, None, 0, 0, W as i32, H as i32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
@@ -1460,17 +1485,29 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             if embed::on() {
                 follow_host(hwnd);
             }
+            let mut sleep_after = 0u64;
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.tick();
+                sleep_after = app.theme.sleep_after as u64;
             }
-            // Minimized, or the user is working in another program: the link stays alive, but nothing is
-            // drawn (no pictures, no GIF frames, no meters). The deck's own windows (settings, equalizer)
-            // count as the deck.
+            // Minimized: nothing is drawn. The user is working in another program: the deck goes on
+            // drawing for the chosen number of seconds, then stops (no pictures, no GIF frames, no
+            // meters) while the link stays alive. The deck's own windows (settings, equalizer) count as
+            // the deck, and so does the mouse over the deck. A changed value of the mixer is drawn
+            // even while the deck sleeps.
+            thread_local!(static ACTIVE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) });
             let mut owner = 0u32;
             GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut owner));
+            let mut pt = POINT::default();
+            let over = GetCursorPos(&mut pt).is_ok() && GetAncestor(WindowFromPoint(pt), GA_ROOT) == embed::top(hwnd);
+            if owner == std::process::id() || over {
+                ACTIVE.with(|a| a.set(Some(Instant::now())));
+            }
+            let awake = ACTIVE.with(|a| a.get()).is_some_and(|t| t.elapsed().as_millis() < (sleep_after * 1000).max(200) as u128);
+            let changed = CHANGED.swap(false, std::sync::atomic::Ordering::Relaxed);
             // Inside a host it is the host's window that is minimized, hidden or in front.
             let shown = !embed::on() || IsWindowVisible(hwnd).as_bool();
-            if !IsIconic(embed::top(hwnd)).as_bool() && shown && owner == std::process::id() {
+            if !IsIconic(embed::top(hwnd)).as_bool() && shown && (awake || changed) {
                 let _ = InvalidateRect(hwnd, None, false);
             }
         }
@@ -1500,8 +1537,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                 // Nothing is borrowed here: WM_SIZE arrives inside this call and needs the state.
                 if embed::on() {
                     // The host's window is resized, in its own shape; the deck follows its client area.
-                    embed::size_parent(width);
-                    follow_host(hwnd);
+                    size_host(hwnd, width);
                     if let Ok(mut app) = cell.try_borrow_mut() {
                         app.theme.width = width;
                     }
@@ -1585,6 +1621,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                         }
                         (panelwin::LOOK, panelwin::MARKS) => app.theme.marks = Some(value as u32 & 0xFF_FFFF),
                         (panelwin::LOOK, panelwin::SEP_THICK) => app.theme.sep_thick = value.clamp(10, 400) as u16,
+                        (_, panelwin::SLEEP_AFTER) => app.theme.sleep_after = value.clamp(0, 60) as u16,
                         (panelwin::LOOK, panelwin::METER_FALL) => app.theme.meter_fall = value.clamp(10, 400) as u16,
                         (panelwin::LOOK, panelwin::SEP_OPACITY) => app.theme.sep_opacity = value.clamp(0, 100) as u8,
                         (panelwin::LOOK, panelwin::HANDLE_SIZE) => app.theme.handle_size = value.clamp(10, 400) as u16,
@@ -1600,7 +1637,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                         (panelwin::LOOK, n) if (panelwin::LIT_FIRST..panelwin::LIT_FIRST + 6).contains(&n) => app.theme.lit[n - panelwin::LIT_FIRST] = Some(value as u32 & 0xFF_FFFF),
                         (panelwin::LOOK, panelwin::HANDLE) => app.theme.handle = Some(value as u32 & 0xFF_FFFF),
                         (panelwin::LOOK, panelwin::BRAND) => {
-                            let part = (value.max(0) as usize).min(4);
+                            let part = (value.max(0) as usize).min(5);
                             app.theme.brand[part] = !app.theme.brand[part];
                         }
                         (panelwin::LOOK, panelwin::METER_STYLE) => app.theme.meter_bars = !app.theme.meter_bars,
@@ -1633,14 +1670,28 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                             app.theme.meter = None;
                             app.theme.meter_back = None;
                         }
-                        (panelwin::LOOK, panelwin::RESET_SIZE) => app.theme.width = W as i32,
+                        (_, panelwin::RESET_SIZE) => app.theme.width = W as i32,
+                        (_, panelwin::PRESET) if (0..5).contains(&value) => app.theme.save_preset(value as usize),
+                        (_, panelwin::PRESET) => {
+                            app.theme.save();
+                            let which = if value == 10 { None } else { Some((value - 5).clamp(0, 4) as usize) };
+                            if let Some(theme) = theme::Theme::load_preset(which, app.theme.width) {
+                                app.theme = theme;
+                                // Every page of the settings window shows the new theme.
+                                for place in 0..panelwin::COUNT {
+                                    panelwin::set_row(place, panelwin::Row::of(&app.theme, place));
+                                }
+                                panelwin::set_row(panelwin::BACKGROUND, panelwin::Row::background(&app.theme));
+                                panelwin::set_row(panelwin::LOOK, panelwin::Row::look(&app.theme));
+                            }
+                        }
                         _ => {}
                     }
                     if action != panelwin::SELECT {
                         app.theme.save();
                     }
                     // Not while a slider is dragged: it already shows the value.
-                    if !matches!(action, 0 | panelwin::BG_BRIGHT | panelwin::LINES | panelwin::METER_OPACITY | panelwin::METER_BRIGHT | panelwin::HANDLE_SIZE | panelwin::SEP_THICK | panelwin::SEP_OPACITY | panelwin::METER_FALL) {
+                    if !matches!(action, 0 | panelwin::BG_BRIGHT | panelwin::LINES | panelwin::METER_OPACITY | panelwin::METER_BRIGHT | panelwin::HANDLE_SIZE | panelwin::SEP_THICK | panelwin::SEP_OPACITY | panelwin::METER_FALL | panelwin::SLEEP_AFTER) {
                         let row = if panel == panelwin::BACKGROUND { panelwin::Row::background(&app.theme) } else { panelwin::Row::look(&app.theme) };
                         panelwin::set_row(panel, row);
                     }

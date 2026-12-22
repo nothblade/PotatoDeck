@@ -43,6 +43,11 @@ Voicemeeter starts with Windows, it starts with its original interface; close it
 - Drag the three lines in the bottom right corner to resize the window.
 - **Menu - Close PotatoDeck** removes the interface and shows the original one until the next start.
 - Your settings are kept in `potatodeck_embed.cfg` beside the DLL.
+- **Themes**: the General page of the settings window keeps up to five complete looks (Save 1-5, Load 1-5)
+  and has **New theme** to go back to the original look. They are stored as `potatodeck_theme1.cfg` ...
+  `potatodeck_theme5.cfg` beside the settings file.
+- **Sleep after** (General page): how many seconds after you turn to another program the interface stops
+  drawing. A change in the mixer is still shown while it sleeps.
 
 If the interface ever fails, it removes itself and Voicemeeter keeps running with its own interface.
 The reason is written to `potatodeck_embed.log` beside the DLL.

@@ -265,10 +265,12 @@ pub struct Theme {
     pub sep_opacity: u8,
     /// How fast the meters fall after a peak, in percent of the usual speed.
     pub meter_fall: u16,
+    /// How many seconds after the user turned to another program the deck stops drawing (0 = at once).
+    pub sleep_after: u16,
     /// The header's logo, "Potato", the two web addresses and the VB-Audio name and mark are shown.
     /// The header's pieces, each shown or hidden: the VOICEMEETER logo, "Potato", the two web
     /// addresses, the loudspeakers, and the VB-AUDIO Software name.
-    pub brand: [bool; 5],
+    pub brand: [bool; 6],
     /// For the bars: the colour between the two marks (None = green), the opacity of the frame and
     /// tracks in percent (0 = no background), and the brightness of the level's colours in percent.
     pub meter_mid: Option<u32>,
@@ -341,7 +343,7 @@ fn read_config() -> String {
 
 impl Theme {
     pub fn load() -> Theme {
-        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, opacity: 100, bitmap: RefCell::new(Vec::new()), pixels: RefCell::new(None), pending: RefCell::new(None), failed: Cell::new(false), shape: Cell::new(0.0) }), lines: 100, bright: 100, opacity: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 5], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, image: None, width: W as i32, width_saved: false, frames: RefCell::new(None), pending: RefCell::new(None), bitmap: RefCell::new(Vec::new()), failed: Cell::new(false) };
+        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, opacity: 100, bitmap: RefCell::new(Vec::new()), pixels: RefCell::new(None), pending: RefCell::new(None), failed: Cell::new(false), shape: Cell::new(0.0) }), lines: 100, bright: 100, opacity: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, image: None, width: W as i32, width_saved: false, frames: RefCell::new(None), pending: RefCell::new(None), bitmap: RefCell::new(Vec::new()), failed: Cell::new(false) };
         let text = read_config();
         for line in text.lines() {
             match line.split_once('=') {
@@ -358,6 +360,7 @@ impl Theme {
                 Some(("tape_buttons", c)) => theme.tape_btn = u32::from_str_radix(c.trim(), 16).ok(),
                 Some(("show_handles", c)) => theme.shown[3] = c.trim() != "no",
                 Some(("lines_thick", c)) => theme.sep_thick = c.trim().parse::<u16>().unwrap_or(100).clamp(10, 400),
+                Some(("sleep_after", c)) => theme.sleep_after = c.trim().parse::<u16>().unwrap_or(10).min(60),
                 Some(("meter_fall", c)) => theme.meter_fall = c.trim().parse::<u16>().unwrap_or(100).clamp(10, 400),
                 Some(("lines_opacity", c)) => theme.sep_opacity = c.trim().parse::<u8>().unwrap_or(100).min(100),
                 Some(("handle_size", c)) => theme.handle_size = c.trim().parse::<u16>().unwrap_or(100).clamp(10, 400),
@@ -372,7 +375,7 @@ impl Theme {
                 // The older setting hid or showed all of them together.
                 Some(("header_names", c)) => {
                     if c.trim() == "hidden" {
-                        theme.brand = [false; 5];
+                        theme.brand = [false, false, false, false, false, true];
                     }
                 }
                 Some(("panel_marks", c)) => theme.marks = u32::from_str_radix(c.trim(), 16).ok(),
@@ -448,6 +451,39 @@ impl Theme {
         theme
     }
 
+    /// The file of saved theme n (0..5), beside the settings file.
+    fn preset_path(n: usize) -> Option<std::path::PathBuf> {
+        Some(config_path()?.with_file_name(format!("potatodeck_theme{}.cfg", n + 1)))
+    }
+
+    pub fn preset_exists(n: usize) -> bool {
+        Theme::preset_path(n).is_some_and(|p| p.exists())
+    }
+
+    /// Keeps everything the user set (colours, pictures, sliders) as theme n. The window size is not part of a theme.
+    pub fn save_preset(&self, n: usize) {
+        self.save();
+        let (Some(from), Some(to)) = (config_path(), Theme::preset_path(n)) else { return };
+        if let Ok(text) = std::fs::read_to_string(from) {
+            let text: String = text.lines().filter(|line| !line.starts_with("width=")).map(|line| format!("{line}\n")).collect();
+            write_config(&to, &text);
+        }
+    }
+
+    /// Makes saved theme n the settings in use, or with `None` the look the deck starts with. The
+    /// window keeps its size. Nothing changes when the theme's file cannot be read.
+    pub fn load_preset(n: Option<usize>, width: i32) -> Option<Theme> {
+        if KEEP_FILE.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let text = match n {
+            Some(n) => std::fs::read_to_string(Theme::preset_path(n)?).ok()?,
+            None => String::new(),
+        };
+        write_config(&config_path()?, &format!("width={width}\n{text}"));
+        Some(Theme::load())
+    }
+
     pub fn save(&self) {
         if KEEP_FILE.load(std::sync::atomic::Ordering::Relaxed) {
             return;
@@ -460,6 +496,7 @@ impl Theme {
             text += &format!("panel_marks={}\n", hex(self.marks));
             text += &format!("route_arrows={}\n", if self.arrows { "shown" } else { "hidden" });
             text += &format!("meter_fall={}\n", self.meter_fall);
+            text += &format!("sleep_after={}\n", self.sleep_after);
             text += &format!("lines_thick={}\nlines_opacity={}\n", self.sep_thick, self.sep_opacity);
             for (key, colour) in LIT_KEYS.iter().zip(self.lit) {
                 text += &format!("{key}={}\n", hex(colour));

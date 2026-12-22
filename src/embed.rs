@@ -89,11 +89,9 @@ pub fn testing() -> bool {
 /// the mixer's window class and its client area still has the measured width (the deck did not make it
 /// smaller or larger), so the measured positions are where they were measured.
 pub unsafe fn measured_host() -> bool {
-    if !(MIXER.load(Ordering::Relaxed) || testing()) {
-        return false;
-    }
-    let mut rc = RECT::default();
-    GetClientRect(parent(), &mut rc).is_ok() && rc.right == crate::layout::W as i32 && rc.bottom >= crate::layout::H as i32
+    // The mixer does not scale its interface with its window: it draws at the measured size whatever
+    // size the deck gave the window, so the measured positions hold at every size.
+    MIXER.load(Ordering::Relaxed) || testing()
 }
 
 /// The user closed the deck from its own menu.
