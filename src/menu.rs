@@ -195,6 +195,12 @@ pub unsafe fn original(vm: Option<&Vm>) -> Option<HWND> {
     if vm?.version()? != KNOWN_VERSION {
         return None;
     }
+    // Inside the host the original's window is the deck's own parent: nothing is searched for. Only
+    // when that window is the mixer's (by its class) and still has the width the positions were
+    // measured at; otherwise the callers use their own fallbacks.
+    if crate::embed::on() {
+        return crate::embed::measured_host().then(crate::embed::parent);
+    }
     FindWindowW(ORIGINAL_CLASS, PCWSTR::null()).ok().filter(|h| !h.0.is_null())
 }
 
@@ -206,6 +212,11 @@ unsafe fn let_forward(target: HWND) {
 }
 
 unsafe fn forward(target: HWND, id: usize) {
+    // Inside the host its window is in front already and opens its dialogs in front by itself.
+    if crate::embed::on() {
+        let _ = PostMessageW(target, WM_COMMAND, WPARAM(id), LPARAM(0));
+        return;
+    }
     let_forward(target);
     let _ = PostMessageW(target, WM_COMMAND, WPARAM(id), LPARAM(0));
     bring_dialog(target);
@@ -263,6 +274,10 @@ pub unsafe fn fx_window(vm: Option<&Vm>, fx: &str) -> bool {
     let at = LPARAM((128 << 16) | x);
     let _ = PostMessageW(target, WM_RBUTTONDOWN, WPARAM(2), at);
     let _ = PostMessageW(target, WM_RBUTTONUP, WPARAM(0), at);
+    // Inside the host there is nothing to wait for: its window comes up in front by itself.
+    if crate::embed::on() {
+        return true;
+    }
     for _ in 0..30 {
         std::thread::sleep(std::time::Duration::from_millis(50));
         if let Some(open) = named(&windows_of(pid)) {
@@ -408,7 +423,7 @@ pub unsafe fn main_menu(hwnd: HWND, vm: Option<&Vm>, state: &mut MenuState, x: f
         }
         (Act::Reset, Some(vm)) => {
             let answer = MessageBoxW(
-                hwnd,
+                crate::embed::top(hwnd),
                 w!("Reset all Voicemeeter settings to their defaults?\n\nEvery strip, bus and device selection goes back to the factory state."),
                 w!("Reset Settings (Re-Initialization)"),
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
@@ -475,7 +490,7 @@ pub unsafe fn color_dialog(hwnd: HWND, start: u32) -> Option<u32> {
     let swap = |c: u32| (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16 & 0xFF);
     let mut cc = CHOOSECOLORW {
         lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-        hwndOwner: hwnd,
+        hwndOwner: crate::embed::top(hwnd),
         rgbResult: COLORREF(swap(start)),
         lpCustColors: std::ptr::addr_of_mut!(CUSTOM) as *mut COLORREF,
         Flags: CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR,
@@ -493,7 +508,7 @@ pub unsafe fn file_dialog(hwnd: HWND, title: &str, filter: &str, dir: &str, save
     let mut file = [0u16; 2048];
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd,
+        hwndOwner: crate::embed::top(hwnd),
         lpstrFilter: PCWSTR(filter.as_ptr()),
         lpstrFile: PWSTR(file.as_mut_ptr()),
         nMaxFile: file.len() as u32,

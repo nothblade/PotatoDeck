@@ -94,6 +94,14 @@ pub struct Row {
     pub peak: f32,
 }
 
+/// Set once when the embedded deck was taken away after a failure: its state is not dropped then, so
+/// the helper thread is told to end this way.
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn stop_all() {
+    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 enum Cmd {
     Vol(u64, f32),
     Mute(u64, bool),
@@ -124,6 +132,9 @@ impl Apps {
                 let mut w = Worker::default();
                 let mut n = 0u32;
                 loop {
+                    if STOP.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
                     // 20 times a second: commands, volumes, levels. Once a second: the list itself.
                     match rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(cmd) => {
@@ -496,6 +507,11 @@ struct Find {
 }
 
 unsafe extern "system" fn enum_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
+    // No failure may leave this callback (inside a host it would end the host): the window is skipped.
+    std::panic::catch_unwind(|| enum_window(hwnd, lp)).unwrap_or(BOOL(1))
+}
+
+unsafe fn enum_window(hwnd: HWND, lp: LPARAM) -> BOOL {
     let find = &mut *(lp.0 as *mut Find);
     let mut pid = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));

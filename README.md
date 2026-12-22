@@ -1,0 +1,75 @@
+# PotatoDeck
+
+A custom interface for **Voicemeeter Potato** that runs inside Voicemeeter itself.
+
+PotatoDeck draws its own copy of the Potato mixer over the original window - same layout, same buttons,
+same sliders - and lets you change how it looks: a background picture or animated GIF, pictures inside
+panels and sections, your own colours for texts, outlines, faders, meters and lit buttons, line
+thickness, hidden header pieces, a resizable window, and more. Everything is set in one settings window.
+
+It is an unofficial project and is not affiliated with VB-Audio. Voicemeeter is a product of VB-Audio
+Software; you need your own installed copy.
+
+## How it works
+
+- `potatodeck_embed.dll` is the interface.
+- `pd-launch.exe` starts Voicemeeter Potato (64-bit) and loads the DLL into it before it runs.
+- The interface is a child window that covers the mixer window. It talks to the mixer through the
+  official Voicemeeter Remote API, so every control drives the real mixer.
+
+No file of Voicemeeter is changed. Start Voicemeeter the normal way and you get the original interface.
+
+## Requirements
+
+- Windows 10 or 11, 64-bit
+- Voicemeeter Potato installed (written for and tried with version 3.1.3.0)
+
+## Install
+
+1. Download this repository (Code - Download ZIP) and unpack it anywhere.
+2. Run `install.bat`. It installs the Rust build tools if they are missing, builds everything and makes
+   a **PotatoDeck** shortcut on the Desktop.
+3. Close Voicemeeter if it is running (Menu - Shut Down Voicemeeter).
+4. Start PotatoDeck from the Desktop shortcut (or `PotatoDeck.bat`).
+
+Voicemeeter allows only one running copy, so it has to be closed before PotatoDeck starts it. If
+Voicemeeter starts with Windows, it starts with its original interface; close it and use the shortcut.
+
+## Using it
+
+- Everything works as in the original: left click, right click, drag, mouse wheel.
+- **Menu - PotatoDeck settings...** opens the settings window. A middle click on any part of the
+  interface opens the settings page for that part.
+- Drag the three lines in the bottom right corner to resize the window.
+- **Menu - Close PotatoDeck** removes the interface and shows the original one until the next start.
+- Your settings are kept in `potatodeck_embed.cfg` beside the DLL.
+
+If the interface ever fails, it removes itself and Voicemeeter keeps running with its own interface.
+The reason is written to `potatodeck_embed.log` beside the DLL.
+
+## Standalone program
+
+`install.bat` also builds `PotatoDeck-standalone.exe`: the same interface as a separate window beside a
+normally started Voicemeeter. It keeps its settings in `potatodeck.cfg` beside the exe. Do not run it
+together with the embedded interface.
+
+## Update
+
+Download the repository again (or `git pull`), close Voicemeeter and run `install.bat` again. Your
+settings file is kept.
+
+## Building by hand
+
+```
+cargo +stable-x86_64-pc-windows-gnu build --release
+cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path launcher/Cargo.toml
+```
+
+The only dependency is the `windows` crate.
+
+## Limits
+
+- 64-bit Voicemeeter Potato only. Banana and the standard edition are not supported.
+- A new Voicemeeter version may need an update of PotatoDeck.
+- Some security programs warn about programs that load a DLL into another program, which is what the
+  launcher does. The source of the launcher is in `launcher/`.

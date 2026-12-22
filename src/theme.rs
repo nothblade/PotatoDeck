@@ -1,6 +1,11 @@
 //! The look the user chose for the window: a background picture and the window size.
 //! Both are kept in `potatodeck.cfg` beside the exe. The picture is only a layer under the controls:
 //! it never moves, hides or resizes a control.
+//!
+//! The embedded edition keeps its own file, `potatodeck_embed.cfg` beside its DLL, so that it and a
+//! standalone program in the same folder never write over each other. Inside a host, pictures are read
+//! on a helper thread and within a smaller memory budget, and no allocation for a picture may end the
+//! process when memory is short.
 
 use std::cell::{Cell, RefCell};
 
@@ -49,6 +54,97 @@ struct Frames {
     frames: Vec<Vec<u8>>,
     delays: Vec<u32>,
     total: u32,
+    /// Bytes of this picture counted in `USED` (embedded edition).
+    counted: usize,
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        USED.fetch_sub(self.counted, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Bytes of decoded pictures held by the embedded edition.
+static USED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The settings file could not be read although it is there: it is never written over in this run.
+static KEEP_FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// One picture is decoded at a time on the helper threads.
+static DECODING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A picture being read on a helper thread (embedded edition): its result, when it is there.
+type Decoding = std::sync::mpsc::Receiver<Option<Frames>>;
+
+enum Got {
+    Ready(Frames),
+    Wait,
+    Failed,
+}
+
+/// The decoded picture of `path`. The standalone program reads it here and now. Inside a host a helper
+/// thread reads it, so that the deck's thread (which owns a child of the host's window) does not stand
+/// still for a large picture: `Wait` until it is done, and the deck is asked to paint again then.
+unsafe fn fetch(path: &str, pending: &RefCell<Option<Decoding>>) -> Got {
+    if !crate::embed::loaded() {
+        return match decode_frames(path) {
+            Ok(frames) => Got::Ready(frames),
+            Err(_) => Got::Failed,
+        };
+    }
+    let mut slot = pending.borrow_mut();
+    if let Some(waiting) = slot.as_ref() {
+        return match waiting.try_recv() {
+            Ok(Some(frames)) => {
+                *slot = None;
+                Got::Ready(frames)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => Got::Wait,
+            _ => {
+                *slot = None;
+                Got::Failed
+            }
+        };
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (path, deck) = (path.to_string(), crate::embed::deck().0 as isize);
+    let started = std::thread::Builder::new().name("deck picture".into()).spawn(move || {
+        let frames = std::panic::catch_unwind(|| unsafe {
+            let _one = DECODING.lock().unwrap_or_else(|e| e.into_inner());
+            let com = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let frames = decode_frames(&path).ok();
+            if com.is_ok() {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+            frames
+        });
+        let _ = tx.send(frames.ok().flatten());
+        unsafe {
+            let deck = windows::Win32::Foundation::HWND(deck as *mut core::ffi::c_void);
+            if !deck.0.is_null() {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(deck, None, false);
+            }
+        }
+    });
+    if started.is_err() {
+        return Got::Failed;
+    }
+    *slot = Some(rx);
+    Got::Wait
+}
+
+/// `len` zero bytes, or an error when there is no memory for them (never the end of the process).
+fn zeroed(len: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| windows::core::Error::empty())?;
+    bytes.resize(len, 0);
+    Ok(bytes)
+}
+
+/// A copy of `source`, or an error when there is no memory for it.
+fn copy_of(source: &[u8]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(source.len()).map_err(|_| windows::core::Error::empty())?;
+    bytes.extend_from_slice(source);
+    Ok(bytes)
 }
 
 impl Frames {
@@ -70,6 +166,32 @@ impl Frames {
 
 /// All frames of one moving picture together may take this many bytes; frames beyond that are left out.
 const FRAMES_BUDGET: usize = 384 << 20;
+/// Inside a host: the same for one picture, and for all pictures together.
+const EMBED_BUDGET: usize = 64 << 20;
+const EMBED_TOTAL: usize = 256 << 20;
+
+fn budget() -> usize {
+    if crate::embed::loaded() {
+        EMBED_BUDGET
+    } else {
+        FRAMES_BUDGET
+    }
+}
+
+/// Counts `size` more bytes of decoded picture for `frames`. False when the embedded edition's total
+/// would be passed: the frame is then left out.
+fn take_room(frames: &mut Frames, size: usize) -> bool {
+    use std::sync::atomic::Ordering;
+    if !crate::embed::loaded() {
+        return true;
+    }
+    if USED.fetch_add(size, Ordering::Relaxed) + size > EMBED_TOTAL {
+        USED.fetch_sub(size, Ordering::Relaxed);
+        return false;
+    }
+    frames.counted += size;
+    true
+}
 
 /// Milliseconds since the program started (wraps after 49 days, which only makes a GIF jump once).
 fn now_ms() -> u32 {
@@ -91,6 +213,8 @@ pub struct PanelImage {
     bitmap: RefCell<Vec<Option<ID2D1Bitmap>>>,
     /// The shown picture as decoded from its file, kept so that cutting its background anew is quick.
     pixels: RefCell<Option<Frames>>,
+    /// The shown picture while a helper thread reads it (embedded edition).
+    pending: RefCell<Option<Decoding>>,
     failed: Cell<bool>,
     /// Width / height of the place as it was drawn last (0 = not drawn yet).
     pub shape: Cell<f32>,
@@ -160,22 +284,65 @@ pub struct Theme {
     pub opacity: u8,
     /// Window width in pixels; the height follows from the 1645:770 shape.
     pub width: i32,
+    /// A width was read from the settings file (otherwise `width` is only the default).
+    pub width_saved: bool,
     /// The background picture as read from its file (all frames of a moving GIF). Loaded on first use.
     frames: RefCell<Option<Frames>>,
+    /// The background picture while a helper thread reads it (embedded edition).
+    pending: RefCell<Option<Decoding>>,
     /// One bitmap per frame for the current render target, each made when it is first drawn.
     bitmap: RefCell<Vec<Option<ID2D1Bitmap>>>,
     /// The file could not be read: do not try again on every frame.
     failed: Cell<bool>,
 }
 
+/// Beside the program. The embedded edition has its own file beside its DLL, never beside the host's program.
 fn config_path() -> Option<std::path::PathBuf> {
+    if let Some(path) = crate::embed::beside_dll("potatodeck_embed.cfg") {
+        return Some(path);
+    }
     Some(std::env::current_exe().ok()?.with_file_name("potatodeck.cfg"))
+}
+
+/// Writes the settings file in one step: a new file beside it, then moved over the old one. A program
+/// that is ended in the middle leaves the old file whole, never an empty one.
+fn write_config(path: &std::path::Path, text: &str) {
+    let fresh = path.with_extension("cfg.tmp");
+    if std::fs::write(&fresh, text).is_err() || std::fs::rename(&fresh, path).is_err() {
+        let _ = std::fs::remove_file(&fresh);
+    }
+}
+
+/// The text of the settings file; empty when there is none yet.
+/// A file that is there but cannot be read is left alone for the rest of this run (`KEEP_FILE`).
+/// The embedded edition's first start takes over the look saved by a standalone program beside the DLL
+/// (`potatodeck.cfg`), but not its window width, and from then on keeps to its own file.
+fn read_config() -> String {
+    use std::io::ErrorKind;
+    let Some(path) = config_path() else { return String::new() };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let Some(other) = crate::embed::beside_dll("potatodeck.cfg") else { return String::new() };
+            let Ok(text) = std::fs::read_to_string(other) else { return String::new() };
+            let text: String = text.lines().filter(|line| !line.starts_with("width=")).map(|line| format!("{line}\n")).collect();
+            write_config(&path, &text);
+            text
+        }
+        Err(error) => {
+            KEEP_FILE.store(true, std::sync::atomic::Ordering::Relaxed);
+            if crate::embed::loaded() {
+                crate::embed::log(&format!("the settings file could not be read ({error}): defaults are used and nothing is saved in this run"));
+            }
+            String::new()
+        }
+    }
 }
 
 impl Theme {
     pub fn load() -> Theme {
-        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, opacity: 100, bitmap: RefCell::new(Vec::new()), pixels: RefCell::new(None), failed: Cell::new(false), shape: Cell::new(0.0) }), lines: 100, bright: 100, opacity: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 5], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, image: None, width: W as i32, frames: RefCell::new(None), bitmap: RefCell::new(Vec::new()), failed: Cell::new(false) };
-        let text = config_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, opacity: 100, bitmap: RefCell::new(Vec::new()), pixels: RefCell::new(None), pending: RefCell::new(None), failed: Cell::new(false), shape: Cell::new(0.0) }), lines: 100, bright: 100, opacity: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 5], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, image: None, width: W as i32, width_saved: false, frames: RefCell::new(None), pending: RefCell::new(None), bitmap: RefCell::new(Vec::new()), failed: Cell::new(false) };
+        let text = read_config();
         for line in text.lines() {
             match line.split_once('=') {
                 Some(("image", path)) if !path.trim().is_empty() => theme.image = Some(path.trim().to_string()),
@@ -229,7 +396,10 @@ impl Theme {
                 Some(("lines", n)) => theme.lines = n.trim().parse().unwrap_or(100u8).clamp(10, 250),
                 Some(("image_opacity", n)) => theme.opacity = n.trim().parse().unwrap_or(100u8).min(100),
                 Some(("bright", n)) => theme.bright = n.trim().parse().unwrap_or(100u8).clamp(10, 150),
-                Some(("width", w)) => theme.width = w.trim().parse().unwrap_or(W as i32).clamp(MIN_WIDTH, MAX_WIDTH),
+                Some(("width", w)) => {
+                    theme.width_saved = w.trim().parse::<i32>().is_ok();
+                    theme.width = w.trim().parse().unwrap_or(W as i32).clamp(MIN_WIDTH, MAX_WIDTH);
+                }
                 // panel1 ... panel5 = picture path, panel1_opacity ... = 0..100
                 Some((key, value)) if key.starts_with("panel") => {
                     let rest = &key[5..];
@@ -279,6 +449,9 @@ impl Theme {
     }
 
     pub fn save(&self) {
+        if KEEP_FILE.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         if let Some(path) = config_path() {
             let hex = |c: Option<u32>| c.map(|c| format!("{c:06X}")).unwrap_or_default();
             let mut text = format!("width={}\nimage={}\noutlines={}\ntext={}\nlines={}\nbright={}\nimage_opacity={}\nfader={}\nfader_line={}\nmeter={}\nmeter_back={}\nfader_text={}\nmeter_frame={}\nmeter_style={}\nmeter_mid={}\nmeter_opacity={}\nmeter_bright={}\nmeter_top={}\nheader_names={}\nhandle={}\nlines_colour={}\ntape_edge={}\ntape_buttons={}\nshow_lines={}\nshow_tape_edge={}\nshow_tape_buttons={}\nshow_handles={}\nhandle_size={}\n", self.width, self.image.as_deref().unwrap_or(""), hex(self.outlines), hex(self.text), self.lines, self.bright, self.opacity, hex(self.fader), hex(self.fader_line), hex(self.meter), hex(self.meter_back), hex(self.fader_text), hex(self.meter_frame), if self.meter_bars { "bars" } else { "cells" }, hex(self.meter_mid), self.meter_opacity, self.meter_bright, hex(self.meter_top), if self.brand.iter().any(|b| *b) { "shown" } else { "hidden" }, hex(self.handle), hex(self.sep), hex(self.tape_edge), hex(self.tape_btn), if self.shown[0] { "yes" } else { "no" }, if self.shown[1] { "yes" } else { "no" }, if self.shown[2] { "yes" } else { "no" }, if self.shown[3] { "yes" } else { "no" }, self.handle_size);
@@ -296,7 +469,7 @@ impl Theme {
                 let pictures: Vec<String> = panel.paths.iter().zip(&panel.fits).map(|(p, f)| format!("{p}*{}*{}*{}*{}*{}", f[0], f[1], f[2], f[3], f[4])).collect();
                 text += &format!("panel{n}={}\npanel{n}_opacity={}\npanel{n}_current={}\n", pictures.join("|"), panel.opacity, panel.current);
             }
-            let _ = std::fs::write(path, text);
+            write_config(&path, &text);
         }
     }
 
@@ -317,6 +490,7 @@ impl Theme {
     pub fn set_image(&mut self, path: Option<String>) {
         self.image = path;
         *self.frames.borrow_mut() = None;
+        *self.pending.borrow_mut() = None;
         self.new_target();
         self.save();
     }
@@ -335,6 +509,7 @@ impl Theme {
         let panel = &mut self.panels[i];
         panel.bitmap.borrow_mut().clear();
         *panel.pixels.borrow_mut() = None;
+        *panel.pending.borrow_mut() = None;
         panel.failed.set(false);
         self.save();
     }
@@ -477,9 +652,10 @@ impl Theme {
         };
         unsafe {
             if panel.pixels.borrow().is_none() {
-                match decode_frames(path) {
-                    Ok(frames) => *panel.pixels.borrow_mut() = Some(frames),
-                    Err(_) => {
+                match fetch(path, &panel.pending) {
+                    Got::Ready(frames) => *panel.pixels.borrow_mut() = Some(frames),
+                    Got::Wait => return false,
+                    Got::Failed => {
                         panel.failed.set(true);
                         return false;
                     }
@@ -533,7 +709,7 @@ impl Theme {
         let Some(source) = frames.frames.get(shown) else { return Err(windows::core::Error::empty()) };
         let cut_copy;
         let pixels: &[u8] = if cut > 0 {
-            let mut copy = source.clone();
+            let mut copy = copy_of(source)?;
             cut_background(&mut copy, *w as usize, *h as usize, cut, key);
             cut_copy = copy;
             &cut_copy
@@ -553,9 +729,10 @@ impl Theme {
         }
         unsafe {
             if self.frames.borrow().is_none() {
-                match decode_frames(path) {
-                    Ok(frames) => *self.frames.borrow_mut() = Some(frames),
-                    Err(_) => {
+                match fetch(path, &self.pending) {
+                    Got::Ready(frames) => *self.frames.borrow_mut() = Some(frames),
+                    Got::Wait => return false,
+                    Got::Failed => {
                         self.failed.set(true);
                         return false;
                     }
@@ -642,8 +819,13 @@ fn cut_background(px: &mut [u8], w: usize, h: usize, cut: i32, key: i32) {
             None => 0,
         }
     };
-    let mut seen = vec![false; w * h];
+    // No memory for the work lists: the picture stays as it is (never the end of the process).
+    let mut seen: Vec<bool> = Vec::new();
     let mut todo: Vec<usize> = Vec::new();
+    if seen.try_reserve_exact(w * h).is_err() || todo.try_reserve_exact(w * h).is_err() {
+        return;
+    }
+    seen.resize(w * h, false);
     let start = |i: usize, seen: &mut Vec<bool>, todo: &mut Vec<usize>, px: &[u8]| {
         if !seen[i] && away(px, i) <= limit {
             seen[i] = true;
@@ -688,10 +870,10 @@ unsafe fn wic_frame(wic: &IWICImagingFactory, decoder: &windows::Win32::Graphics
     converter.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)?;
     let (mut w, mut h) = (0u32, 0u32);
     converter.GetSize(&mut w, &mut h)?;
-    if w == 0 || h == 0 || w as u64 * h as u64 * 4 > FRAMES_BUDGET as u64 {
+    if w == 0 || h == 0 || w as u64 * h as u64 * 4 > budget() as u64 {
         return Err(windows::core::Error::empty());
     }
-    let mut pixels = vec![0u8; w as usize * h as usize * 4];
+    let mut pixels = zeroed(w as usize * h as usize * 4)?;
     converter.CopyPixels(std::ptr::null(), w * 4, &mut pixels)?;
     Ok((w, h, pixels))
 }
@@ -704,21 +886,26 @@ unsafe fn decode_frames(path: &str) -> Result<Frames> {
     let gif = if count > 1 { std::fs::read(path).ok().and_then(|bytes| gif_layout(&bytes)) } else { None };
     let Some((w, h, parts)) = gif.filter(|(w, h, parts)| *w > 0 && *h > 0 && parts.len() == count) else {
         let (w, h, pixels) = wic_frame(&wic, &decoder, 0)?;
-        return Ok(Frames { w, h, frames: vec![pixels], delays: vec![0], total: 0 });
+        let mut out = Frames { w, h, frames: Vec::new(), delays: vec![0], total: 0, counted: 0 };
+        if !take_room(&mut out, pixels.len()) {
+            return Err(windows::core::Error::empty());
+        }
+        out.frames.push(pixels);
+        return Ok(out);
     };
     let (cw, ch) = (w as usize, h as usize);
     let size = cw * ch * 4;
-    if size > FRAMES_BUDGET {
+    if size > budget() {
         return Err(windows::core::Error::empty());
     }
-    let mut canvas = vec![0u8; size];
-    let mut out = Frames { w: w as u32, h: h as u32, frames: Vec::new(), delays: Vec::new(), total: 0 };
+    let mut canvas = zeroed(size)?;
+    let mut out = Frames { w: w as u32, h: h as u32, frames: Vec::new(), delays: Vec::new(), total: 0, counted: 0 };
     for (i, part) in parts.iter().enumerate() {
-        if (out.frames.len() + 1) * size > FRAMES_BUDGET {
+        if (out.frames.len() + 1) * size > budget() {
             break;
         }
         let (fw, fh, pixels) = wic_frame(&wic, &decoder, i as u32)?;
-        let before = (part.dispose == 3).then(|| canvas.clone());
+        let before = if part.dispose == 3 { Some(copy_of(&canvas)?) } else { None };
         // The frame's own part of the picture, clipped to the picture.
         let (left, top) = (part.left as usize, part.top as usize);
         let (pw, ph) = ((fw as usize).min(cw.saturating_sub(left)), (fh as usize).min(ch.saturating_sub(top)));
@@ -731,7 +918,12 @@ unsafe fn decode_frames(path: &str) -> Result<Frames> {
                 }
             }
         }
-        out.frames.push(canvas.clone());
+        // No memory, or the total passed: the picture keeps the frames it has.
+        let Ok(whole) = copy_of(&canvas) else { break };
+        if !take_room(&mut out, size) {
+            break;
+        }
+        out.frames.push(whole);
         out.delays.push(part.delay);
         out.total = out.total.saturating_add(part.delay);
         match part.dispose {

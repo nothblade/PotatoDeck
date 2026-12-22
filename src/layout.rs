@@ -98,7 +98,7 @@ impl Params {
         if let Some(i) = self.names.iter().position(|n| n.to_bytes() == name.as_bytes()) {
             return i;
         }
-        self.names.push(CString::new(name).unwrap());
+        self.names.push(CString::new(name).unwrap_or_default());
         self.vals.push(0.0);
         self.touched.push(None);
         self.names.len() - 1

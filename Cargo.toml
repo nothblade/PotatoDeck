@@ -4,6 +4,16 @@ version = "0.1.0"
 edition = "2021"
 description = "A custom control surface for Voicemeeter Potato, laid out like the original mixer and linked to it through the Voicemeeter Remote API."
 
+# One source tree, two builds: the standalone program and the embedded edition (a DLL for a host process).
+[lib]
+name = "potatodeck_embed"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "potatodeck"
+path = "src/main.rs"
+
 # 0.58 ships prebuilt import libraries, so the GNU toolchain builds it without Visual Studio.
 [dependencies.windows]
 version = "0.58"
@@ -39,3 +49,5 @@ features = [
 opt-level = 3
 lto = "thin"
 strip = true
+# The embedded edition catches its own failures instead of ending the host.
+panic = "unwind"

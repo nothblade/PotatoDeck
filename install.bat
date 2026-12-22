@@ -1,8 +1,8 @@
 @echo off
 rem PotatoDeck - one click install.
-rem Installs the Rust build tools if they are missing, builds PotatoDeck, puts PotatoDeck.exe in this
-rem folder, makes a Desktop shortcut and starts it.
-rem   install.bat /buildonly    builds only: no shortcut, no start.
+rem Installs the Rust build tools if they are missing, builds PotatoDeck, puts the built files in this
+rem folder and makes a Desktop shortcut that starts Voicemeeter Potato with PotatoDeck inside it.
+rem   install.bat /buildonly    builds only: no shortcut.
 setlocal
 cd /d "%~dp0"
 title PotatoDeck install
@@ -13,12 +13,12 @@ echo.
 echo  PotatoDeck install
 echo  ------------------
 
-rem 1. Voicemeeter itself: PotatoDeck only works beside it.
-if exist "%ProgramFiles(x86)%\VB\Voicemeeter\VoicemeeterRemote64.dll" goto have_vm
-if exist "%ProgramFiles%\VB\Voicemeeter\VoicemeeterRemote64.dll" goto have_vm
-echo  [!] Voicemeeter was not found on this PC.
-echo      PotatoDeck needs Voicemeeter Potato: https://vb-audio.com/Voicemeeter/potato.htm
-echo      The install goes on, but PotatoDeck stays empty until Voicemeeter Potato runs.
+rem 1. Voicemeeter itself: PotatoDeck runs inside Voicemeeter Potato (64-bit).
+if exist "%ProgramFiles(x86)%\VB\Voicemeeter\voicemeeter8x64.exe" goto have_vm
+if exist "%ProgramFiles%\VB\Voicemeeter\voicemeeter8x64.exe" goto have_vm
+echo  [!] Voicemeeter Potato was not found on this PC.
+echo      PotatoDeck needs it: https://vb-audio.com/Voicemeeter/potato.htm
+echo      The install goes on, but PotatoDeck cannot start until Voicemeeter Potato is installed.
 echo.
 :have_vm
 
@@ -44,31 +44,36 @@ if errorlevel 1 goto fail_rust
 
 :build
 
-rem 3. Build.
+rem 3. Build the interface (a DLL and a standalone program) and the launcher.
 echo  [3/4] Building PotatoDeck. The first time takes a few minutes...
 cargo +%TOOLCHAIN% build --release
 if errorlevel 1 goto fail_build
-copy /y "target\release\potatodeck.exe" "PotatoDeck.exe" >nul
+cargo +%TOOLCHAIN% build --release --manifest-path launcher\Cargo.toml
+if errorlevel 1 goto fail_build
+copy /y "target\release\potatodeck_embed.dll" "potatodeck_embed.dll" >nul
+if errorlevel 1 goto fail_copy
+copy /y "launcher\target\release\pd-launch.exe" "pd-launch.exe" >nul
+if errorlevel 1 goto fail_copy
+copy /y "target\release\potatodeck.exe" "PotatoDeck-standalone.exe" >nul
 if errorlevel 1 goto fail_copy
 
 if /i "%~1"=="/buildonly" goto built
 
-rem 4. Desktop shortcut, then start.
+rem 4. Desktop shortcut.
 echo  [4/4] Making the Desktop shortcut...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$s = (New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop') + '\PotatoDeck.lnk'); $s.TargetPath = '%~dp0PotatoDeck.exe'; $s.WorkingDirectory = '%~dp0'; $s.Save()"
-if errorlevel 1 echo  [!] The shortcut could not be made. Start PotatoDeck.exe from this folder.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$s = (New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop') + '\PotatoDeck.lnk'); $s.TargetPath = '%~dp0PotatoDeck.bat'; $s.WorkingDirectory = '%~dp0'; $s.WindowStyle = 7; $s.Save()"
+if errorlevel 1 echo  [!] The shortcut could not be made. Start PotatoDeck.bat from this folder.
 
 echo.
-echo  Done. PotatoDeck is starting.
-echo  Later: use the PotatoDeck shortcut on the Desktop.
-start "" "%~dp0PotatoDeck.exe"
+echo  Done.
+echo  Close Voicemeeter (Menu - Shut Down Voicemeeter), then start PotatoDeck from the Desktop shortcut.
 echo.
 pause
 exit /b 0
 
 :built
 echo.
-echo  Done. PotatoDeck.exe is in this folder.
+echo  Done. potatodeck_embed.dll, pd-launch.exe and PotatoDeck-standalone.exe are in this folder.
 exit /b 0
 
 :fail_download
@@ -82,11 +87,10 @@ goto failed
 :fail_build
 echo.
 echo  [X] The build failed. The lines above say why.
-echo      If PotatoDeck is running, close it first and run this again.
 goto failed
 :fail_copy
 echo.
-echo  [X] PotatoDeck.exe could not be replaced. Close PotatoDeck and run this again.
+echo  [X] A built file could not be replaced. Close Voicemeeter and PotatoDeck, then run this again.
 :failed
 echo.
 if /i not "%~1"=="/buildonly" pause

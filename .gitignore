@@ -1,10 +1,16 @@
 # Build output
 /target/
+/launcher/target/
 # Local backups taken while working
 /backup-*/
+# Personal settings (paths of the user's own pictures) and logs
+*.cfg
+*.cfg.tmp
+*.log
+# The files install.bat builds
+/PotatoDeck.exe
+/PotatoDeck-standalone.exe
+/potatodeck_embed.dll
+/pd-launch.exe
 # Old copies of the source files left in the project root (the real ones are in src/)
 /*.rs
-# Personal settings (paths of the user's own pictures)
-*.cfg
-# The program install.bat builds
-/PotatoDeck.exe

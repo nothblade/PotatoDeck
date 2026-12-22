@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Imaging::{
     WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -593,7 +593,7 @@ unsafe fn redraw() {
 
 /// The path chosen last in this window.
 pub fn take_picked() -> Option<String> {
-    PICKED.lock().unwrap().take()
+    PICKED.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// Sets the text under a place's preview: which picture of how many, and its file name.
@@ -679,7 +679,7 @@ pub unsafe fn open(owner: HWND, rows: &[Row]) {
     if rows.len() < TOTAL {
         return;
     }
-    let Ok(module) = GetModuleHandleW(None) else { return };
+    let module = crate::embed::module();
     let Ok(d2d) = D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) else { return };
     let Ok(dwrite) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else { return };
     let class = w!("PotatoDeckPanels");
@@ -730,7 +730,7 @@ pub unsafe fn open(owner: HWND, rows: &[Row]) {
         frame.bottom - frame.top,
         owner,
         None,
-        None,
+        module,
         None,
     ) else {
         STATE.with(|cell| *cell.borrow_mut() = None);
@@ -752,8 +752,10 @@ unsafe fn back_to_owner() {
     if owner.0.is_null() {
         return;
     }
+    // Inside a host the window on screen is the host's (another thread's: asked, not waited for).
+    let owner = crate::embed::top(owner);
     if IsIconic(owner).as_bool() {
-        let _ = ShowWindow(owner, SW_RESTORE);
+        let _ = ShowWindowAsync(owner, SW_RESTORE);
     }
     let _ = SetForegroundWindow(owner);
 }
@@ -1437,7 +1439,7 @@ unsafe fn run(window: HWND, act: Act) {
             let pictures = std::env::var("USERPROFILE").map(|home| format!(r"{home}\Pictures")).unwrap_or_default();
             let filter = "Pictures and GIFs (*.png;*.jpg;*.jpeg;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0All files (*.*)\0*.*\0";
             if let Some(path) = crate::menu::file_dialog(window, &format!("Picture for: {}", title(place)), filter, &pictures, None) {
-                *PICKED.lock().unwrap() = Some(path);
+                *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
                 SendMessageW(owner, WM_PANEL, WPARAM(place | CHOSEN << 8), LPARAM(0));
             }
         }
@@ -1451,6 +1453,10 @@ unsafe fn run(window: HWND, act: Act) {
 }
 
 unsafe extern "system" fn wndproc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    crate::embed::guard("the settings window", || DefWindowProcW(window, msg, wparam, lparam), || window_proc(window, msg, wparam, lparam))
+}
+
+unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // The mouse position in layout units.
     let scale = with(|state| state.scale).unwrap_or(1.0);
     let point = |x: i32, y: i32| (x as f32 / scale, y as f32 / scale);

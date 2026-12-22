@@ -8,8 +8,19 @@
 //!  * numbers written with `set` are read back by `check_link`; a write that left the value exactly where
 //!    it was means the link is dead: log in again and repeat every write not yet seen to arrive;
 //!  * writes that cannot be read back (commands, scripts, strings) log in again first, see `fresh`.
+//!
+//! The embedded edition (inside a host process) follows a stricter rule, because its thread owns a child
+//! of the host's window and must never stand still, and because a logout disturbs every other Remote
+//! API program:
+//!  * it never logs out and in on its own thread: a short-lived helper thread does it, and until that is
+//!    done every call here answers "nothing" at once (`busy`); one-shot writes made meanwhile are queued
+//!    and sent by the helper after the new login;
+//!  * all-zero levels (ordinary silence) are never a reason for a new login;
+//!  * two new logins are at least `EMBED_GAP` apart (`EMBED_DEAD_GAP` when a write was proved lost);
+//!  * it never logs out when the deck goes away.
 
 use std::ffi::{c_char, CStr, CString};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -66,15 +77,31 @@ struct Pending {
     retries: u8,
 }
 
+/// A one-shot write waiting for the helper thread's new login (embedded edition).
+enum Job {
+    Float(CString, f32),
+    Text(CString, Vec<u16>),
+    Script(CString),
+}
+
 struct Link {
     pending: Vec<Pending>,
+    queue: Vec<Job>,
     last_login: Option<Instant>,
     /// A parameter Voicemeeter refuses to change even over a fresh login (a locked or limited control),
     /// and when that was found: further writes to it do not cause another login for a while.
     refused: Option<(CString, Instant)>,
 }
 
-static LINK: Mutex<Link> = Mutex::new(Link { pending: Vec::new(), last_login: None, refused: None });
+static LINK: Mutex<Link> = Mutex::new(Link { pending: Vec::new(), queue: Vec::new(), last_login: None, refused: None });
+/// A helper thread is logging out and in (embedded edition): nothing else may call the Remote DLL.
+static RENEWING: AtomicBool = AtomicBool::new(false);
+/// A failed login was written to the log already.
+static LOGIN_NOTED: AtomicBool = AtomicBool::new(false);
+
+/// Embedded edition: the least time between two new logins, and the shorter one after a proved lost write.
+const EMBED_GAP: Duration = Duration::from_secs(5);
+const EMBED_DEAD_GAP: Duration = Duration::from_secs(2);
 
 /// How long a write may take to show up in a read (measured: well under 100 ms on a live link).
 const SETTLE: Duration = Duration::from_millis(250);
@@ -101,9 +128,19 @@ fn wide_to_string(buf: &[u16]) -> String {
 
 impl Vm {
     /// Loads the DLL and logs in. `None` when Voicemeeter is not installed.
+    /// With the environment variable PD_NO_LINK set, nothing is loaded and nobody logs in: the deck
+    /// then draws with default values (for testing without touching a running Voicemeeter).
     pub fn connect() -> Option<Vm> {
+        if std::env::var_os("PD_NO_LINK").is_some() {
+            return None;
+        }
         unsafe {
-            let module = DLL_PATHS.iter().find_map(|p| LoadLibraryW(&HSTRING::from(*p)).ok())?;
+            // For tests of the embedded edition only (PD_EMBED_TEST set): PD_REMOTE_DLL names a stand-in
+            // for the Remote DLL. The real one is then never loaded, also when the stand-in is missing.
+            let module = match std::env::var("PD_REMOTE_DLL") {
+                Ok(path) if crate::embed::testing() => LoadLibraryW(&HSTRING::from(path.as_str())).ok()?,
+                _ => DLL_PATHS.iter().find_map(|p| LoadLibraryW(&HSTRING::from(*p)).ok())?,
+            };
             macro_rules! sym {
                 ($name:literal) => {
                     std::mem::transmute(GetProcAddress(module, PCSTR(concat!($name, "\0").as_ptr()))?)
@@ -128,10 +165,14 @@ impl Vm {
                 out_desc: sym!("VBVMR_Output_GetDeviceDescW"),
             };
             // 0 = connected, 1 = connected but Voicemeeter is not running yet. Negative = no link.
-            if login() < 0 {
+            let code = login();
+            if code < 0 {
+                if crate::embed::loaded() && !LOGIN_NOTED.swap(true, Ordering::Relaxed) {
+                    crate::embed::log(&format!("the Remote API login answered {code}: no link (tried again later, at longer and longer intervals)"));
+                }
                 return None;
             }
-            LINK.lock().unwrap().last_login = Some(Instant::now());
+            LINK.lock().unwrap_or_else(|e| e.into_inner()).last_login = Some(Instant::now());
             Some(vm)
         }
     }
@@ -142,22 +183,38 @@ impl Vm {
 
     /// True when Voicemeeter changed a parameter since the last call. Must be polled for reads to stay fresh.
     pub fn dirty(&self) -> bool {
+        if self.busy() {
+            return false;
+        }
         unsafe { (self.dirty)() == 1 }
     }
 
     /// 1 = Voicemeeter, 2 = Banana, 3 = Potato. `None` while Voicemeeter is not running.
     pub fn kind(&self) -> Option<i32> {
+        if self.busy() {
+            return None;
+        }
         let mut t = 0;
         (unsafe { (self.vtype)(&mut t) } == 0).then_some(t)
     }
 
     /// Voicemeeter's version as 0xAABBCCDD for a.b.c.d (3.1.3.0 = 0x03010300). `None` while it is not running.
     pub fn version(&self) -> Option<u32> {
+        if self.busy() {
+            return None;
+        }
         let mut v = 0;
         (unsafe { (self.version)(&mut v) } == 0).then_some(v as u32)
     }
 
+    /// True while the helper thread is logging out and in (embedded edition only): every call answers
+    /// "nothing" then, and the tick is skipped.
+    pub fn busy(&self) -> bool {
+        RENEWING.load(Ordering::Relaxed)
+    }
+
     /// Logs out and in again and repeats every number not yet seen to arrive. Blocks for about 0.35 s.
+    /// Standalone program only.
     fn relogin(&self, link: &mut Link) {
         unsafe {
             (self.logout)();
@@ -172,43 +229,140 @@ impl Vm {
         link.last_login = Some(Instant::now());
     }
 
+    /// Embedded edition: the same on a helper thread, so that the deck's thread (which owns a child of
+    /// the host's window) never waits for it. `RENEWING` keeps every other call away from the DLL
+    /// meanwhile. One-shot writes queued in `link.queue` are sent after the new login.
+    /// False when the last login is less than `gap` ago: nothing is done then.
+    fn renew_apart(&self, link: &mut Link, gap: Duration) -> bool {
+        if self.busy() {
+            return true;
+        }
+        if link.last_login.is_some_and(|t| t.elapsed() < gap) {
+            return false;
+        }
+        RENEWING.store(true, Ordering::SeqCst);
+        // Counted from now, also when the helper fails.
+        link.last_login = Some(Instant::now());
+        let vm = *self;
+        let started = std::thread::Builder::new().name("deck link".into()).spawn(move || {
+            let done = std::panic::catch_unwind(move || unsafe {
+                (vm.logout)();
+                let code = (vm.login)();
+                if code < 0 && !LOGIN_NOTED.swap(true, Ordering::Relaxed) {
+                    crate::embed::log(&format!("the Remote API login after a logout answered {code}"));
+                }
+                loop {
+                    let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
+                    if link.queue.is_empty() {
+                        for p in &mut link.pending {
+                            (vm.set_f)(p.name.as_ptr(), p.value);
+                            p.first = Instant::now();
+                            p.last = p.first;
+                            p.retries += 1;
+                        }
+                        link.last_login = Some(Instant::now());
+                        RENEWING.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                    let jobs = std::mem::take(&mut link.queue);
+                    drop(link);
+                    for job in jobs {
+                        match job {
+                            Job::Float(name, value) => (vm.set_f)(name.as_ptr(), value),
+                            Job::Text(name, text) => (vm.set_w)(name.as_ptr(), text.as_ptr()),
+                            Job::Script(text) => (vm.script)(text.as_ptr()),
+                        };
+                    }
+                }
+            });
+            if done.is_err() {
+                RENEWING.store(false, Ordering::SeqCst);
+            }
+        });
+        if started.is_err() {
+            RENEWING.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
     /// Before a write whose arrival cannot be checked: makes sure this client's writes are being taken,
-    /// by logging in again unless that was done a moment ago.
+    /// by logging in again unless that was done a moment ago. Standalone program only.
     fn fresh(&self) {
-        let mut link = LINK.lock().unwrap();
+        let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
         if link.last_login.map_or(true, |t| t.elapsed() > FRESH) {
             self.relogin(&mut link);
         }
     }
 
+    /// A write whose arrival cannot be checked. The standalone program logs in again first when the
+    /// last login is not fresh (see the top of this file) and reports whether Voicemeeter accepted the
+    /// write. The embedded edition hands the write to the helper thread when a new login is due or
+    /// running (and then reports true), and sends it at once otherwise.
+    fn one_shot(&self, job: Job) -> bool {
+        if crate::embed::loaded() {
+            let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
+            if self.busy() {
+                link.queue.push(job);
+                return true;
+            }
+            if link.last_login.map_or(true, |t| t.elapsed() > EMBED_GAP) {
+                link.queue.push(job);
+                if self.renew_apart(&mut link, EMBED_GAP) {
+                    return true;
+                }
+                // No helper thread could be started: sent over the link as it is.
+                let Some(job) = link.queue.pop() else { return false };
+                return self.send(&job);
+            }
+            drop(link);
+            return self.send(&job);
+        }
+        self.fresh();
+        self.send(&job)
+    }
+
+    fn send(&self, job: &Job) -> bool {
+        unsafe {
+            match job {
+                Job::Float(name, value) => (self.set_f)(name.as_ptr(), *value) == 0,
+                Job::Text(name, text) => (self.set_w)(name.as_ptr(), text.as_ptr()) == 0,
+                Job::Script(text) => (self.script)(text.as_ptr()) == 0,
+            }
+        }
+    }
+
     /// Writes a string parameter (a device name, a file path). True when Voicemeeter accepted it.
     pub fn set_string(&self, name: &str, value: &str) -> bool {
-        self.fresh();
-        let name = CString::new(name).unwrap();
+        let name = CString::new(name).unwrap_or_default();
         let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe { (self.set_w)(name.as_ptr(), wide.as_ptr()) == 0 }
+        self.one_shot(Job::Text(name, wide))
     }
 
     /// Writes a command by parameter name (`Command.*`). True when Voicemeeter accepted it.
     pub fn set_named(&self, name: &str, value: f32) -> bool {
-        self.fresh();
-        let name = CString::new(name).unwrap();
-        unsafe { (self.set_f)(name.as_ptr(), value) == 0 }
+        self.one_shot(Job::Float(CString::new(name).unwrap_or_default(), value))
     }
 
     pub fn get_named(&self, name: &str) -> Option<f32> {
-        self.get(&CString::new(name).unwrap())
+        self.get(&CString::new(name).unwrap_or_default())
     }
 
     pub fn get(&self, name: &CStr) -> Option<f32> {
+        if self.busy() {
+            return None;
+        }
         let mut v = 0.0;
         (unsafe { (self.get_f)(name.as_ptr(), &mut v) } == 0).then_some(v)
     }
 
     pub fn get_string(&self, name: &str) -> String {
-        let name = CString::new(name).unwrap();
+        let name = CString::new(name).unwrap_or_default();
         // The API asks for room for 512 characters.
         let mut buf = [0u16; 1024];
+        if self.busy() {
+            return String::new();
+        }
         unsafe {
             if (self.get_w)(name.as_ptr(), buf.as_mut_ptr()) != 0 {
                 return String::new();
@@ -219,7 +373,16 @@ impl Vm {
 
     /// Writes a number that Voicemeeter keeps (a gain, a switch). `check_link` verifies it arrived.
     pub fn set(&self, name: &CStr, value: f32) {
-        let mut link = LINK.lock().unwrap();
+        let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
+        // A new login is running: a value already being followed is sent by the helper after it; any
+        // other is sent with the one-shot writes.
+        if self.busy() {
+            match link.pending.iter_mut().find(|p| p.name.as_c_str() == name) {
+                Some(p) => p.value = value,
+                None => link.queue.push(Job::Float(name.to_owned(), value)),
+            }
+            return;
+        }
         let now = Instant::now();
         match link.pending.iter_mut().find(|p| p.name.as_c_str() == name) {
             Some(p) => {
@@ -237,8 +400,7 @@ impl Vm {
 
     /// Writes a one-shot command (transport buttons): its value does not read back.
     pub fn fire(&self, name: &CStr) {
-        self.fresh();
-        unsafe { (self.set_f)(name.as_ptr(), 1.0) };
+        self.one_shot(Job::Float(name.to_owned(), 1.0));
     }
 
     /// Call on every tick, after `dirty`. Reads back what `set` wrote. A value that is still exactly what
@@ -246,7 +408,10 @@ impl Vm {
     /// (see the top of this file): log in again and repeat the writes. A value that is neither the old
     /// nor the written one was changed by someone else (or adjusted by Voicemeeter) and is left alone.
     pub fn check_link(&self) {
-        let mut link = LINK.lock().unwrap();
+        if self.busy() {
+            return;
+        }
+        let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
         if link.pending.is_empty() {
             return;
         }
@@ -283,26 +448,35 @@ impl Vm {
             link.refused = Some((name, Instant::now()));
         }
         if dead {
-            self.relogin(&mut link);
+            if crate::embed::loaded() {
+                self.renew_apart(&mut link, EMBED_DEAD_GAP);
+            } else {
+                self.relogin(&mut link);
+            }
         }
     }
 
     /// Runs a parameter script, e.g. `Strip[5].AppGain=("Discord", 0.5);`. True when Voicemeeter accepted it.
     pub fn script(&self, text: &str) -> bool {
-        self.fresh();
-        let text = CString::new(text).unwrap();
-        unsafe { (self.script)(text.as_ptr()) == 0 }
+        self.one_shot(Job::Script(CString::new(text).unwrap_or_default()))
     }
 
     /// Like level, with the API's return code (0 = fine): a diagnostic for a dead link.
     /// Logs out and in again: a fresh link.
     pub fn renew(&self) {
-        let mut link = LINK.lock().unwrap();
-        self.relogin(&mut link);
+        let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::embed::loaded() {
+            self.renew_apart(&mut link, EMBED_GAP);
+        } else {
+            self.relogin(&mut link);
+        }
     }
 
     pub fn level_code(&self, kind: i32, channel: i32) -> (i32, f32) {
         let mut v = 0.0;
+        if self.busy() {
+            return (-1, 0.0);
+        }
         let code = unsafe { (self.level)(kind, channel, &mut v) };
         (code, v)
     }
@@ -310,6 +484,9 @@ impl Vm {
     /// kind: 1 = input strips after the fader, 3 = buses. Linear amplitude.
     pub fn level(&self, kind: i32, channel: i32) -> f32 {
         let mut v = 0.0;
+        if self.busy() {
+            return v;
+        }
         unsafe { (self.level)(kind, channel, &mut v) };
         v
     }
@@ -317,6 +494,9 @@ impl Vm {
     pub fn devices(&self, output: bool) -> Vec<Device> {
         let (count, desc) = if output { (self.out_count, self.out_desc) } else { (self.in_count, self.in_desc) };
         let mut list = Vec::new();
+        if self.busy() {
+            return list;
+        }
         unsafe {
             for i in 0..count() {
                 let mut kind = 0;

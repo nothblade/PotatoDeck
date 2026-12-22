@@ -1,0 +1,22 @@
+//! PotatoDeck: a custom control surface for Voicemeeter Potato.
+//!
+//! One source tree, two builds:
+//!  * `potatodeck.exe` (src/main.rs): the standalone program, its own borderless window;
+//!  * `potatodeck_embed.dll`: the same interface as a child window inside a host process (see embed.rs).
+
+mod apps;
+mod deck;
+mod draw;
+mod embed;
+mod eq;
+mod layout;
+mod menu;
+mod mirror;
+mod panelwin;
+mod recorder;
+mod theme;
+mod valedit;
+mod vm;
+
+pub use deck::standalone_main;
+pub use embed::DllMain;

@@ -27,7 +27,6 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, GetStockObject, InvalidateRect, ScreenToClient, DEFAULT_GUI_FONT, PAINTSTRUCT};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -131,6 +130,14 @@ thread_local! {
     static CLIP: RefCell<Vec<[f32; CHAN_VALUES]>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Closes every open editor (the deck goes away while its process lives on).
+pub unsafe fn close_all() {
+    let open: Vec<isize> = OPEN.with(|o| o.try_borrow().map(|list| list.iter().map(|(_, h)| *h).collect()).unwrap_or_default());
+    for h in open {
+        let _ = DestroyWindow(HWND(h as *mut _));
+    }
+}
+
 /// Opens the EQ editor of `target` ("Bus[0]".."Bus[7]" or "Strip[0]".."Strip[4]"), or brings it forward when it is already open.
 pub fn open(owner: HWND, d2d: &ID2D1Factory, dwrite: &IDWriteFactory, vm: Option<Vm>, target: &str) {
     let existing = OPEN.with(|o| o.borrow().iter().find(|(t, _)| t == target).map(|(_, h)| *h));
@@ -153,7 +160,7 @@ pub fn open(owner: HWND, d2d: &ID2D1Factory, dwrite: &IDWriteFactory, vm: Option
             format!("EQPro-G6 Stereo Input #{}", index + 1)
         };
 
-        let Ok(instance) = GetModuleHandleW(None) else { return };
+        let instance = crate::embed::module();
         let class = w!("PotatoDeckEq");
         // Registering twice fails harmlessly.
         RegisterClassW(&WNDCLASSW {
@@ -176,7 +183,7 @@ pub fn open(owner: HWND, d2d: &ID2D1Factory, dwrite: &IDWriteFactory, vm: Option
         let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), class, &HSTRING::from(title), style, x, y, ww, wh, owner, None, instance, None) else { return };
 
         let mut p = Vec::new();
-        let mut add = |name: String, val: f32| p.push(Param { name: CString::new(name).unwrap(), val, touched: None });
+        let mut add = |name: String, val: f32| p.push(Param { name: CString::new(name).unwrap_or_default(), val, touched: None });
         for ch in 0..channels {
             for cell in 0..BANDS {
                 for (k, field) in FIELDS.iter().enumerate() {
@@ -587,7 +594,7 @@ impl Eq {
     unsafe fn right(&mut self, x: f32, y: f32) {
         self.close_edit(false);
         let Some(Hit::Knob(knob)) = self.hit(x, y) else { return };
-        let Ok(instance) = GetModuleHandleW(None) else { return };
+        let instance = crate::embed::module();
         let text = format!("{:.2}", self.val(self.knob_range(knob).0));
         let mut pt = POINT { x: x as i32 - 2, y: y as i32 - 2 };
         let _ = ClientToScreen(self.hwnd, &mut pt);
@@ -813,6 +820,10 @@ fn type_icon(g: &Gfx, kind: usize, x: f32, y: f32, color: u32) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    crate::embed::guard("an equalizer window", || DefWindowProcW(hwnd, msg, wparam, lparam), || window_proc(hwnd, msg, wparam, lparam))
+}
+
+unsafe fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Eq;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -875,6 +886,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 /// The value box: Enter and Escape (and losing the focus) report to the editor instead of beeping.
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    crate::embed::guard("an equalizer value box", || DefWindowProcW(hwnd, msg, wparam, lparam), || box_proc(hwnd, msg, wparam, lparam))
+}
+
+unsafe fn box_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let old = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     let done = |commit: bool| {
         if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {

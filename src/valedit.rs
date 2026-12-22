@@ -8,9 +8,9 @@
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, SetBkColor, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ,
+    CreateFontW, CreateSolidBrush, DeleteObject, ScreenToClient, SetBkColor, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ,
     OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
@@ -39,8 +39,16 @@ fn hwnd(v: isize) -> HWND {
 /// Opens the box at a screen position. `tag` comes back from `finish` (the parameter index).
 pub unsafe fn open(owner: HWND, x: i32, y: i32, value: &str, tag: usize) {
     close();
-    let style = WS_POPUP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
-    let Ok(edit) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_CLIENTEDGE, w!("EDIT"), &HSTRING::from(value), style, x, y, WIDTH, HEIGHT, owner, None, None, None) else {
+    // Inside a host the box is a child of the deck: a popup would belong to the host's window, which
+    // would then be asked for the box's colours and change its active state.
+    let (ex, style, x, y) = if crate::embed::on() {
+        let mut at = POINT { x, y };
+        let _ = ScreenToClient(owner, &mut at);
+        (WS_EX_CLIENTEDGE, WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), at.x, at.y)
+    } else {
+        (WS_EX_TOOLWINDOW | WS_EX_CLIENTEDGE, WS_POPUP | WINDOW_STYLE(ES_AUTOHSCROLL as u32), x, y)
+    };
+    let Ok(edit) = CreateWindowExW(ex, w!("EDIT"), &HSTRING::from(value), style, x, y, WIDTH, HEIGHT, owner, None, None, None) else {
         return;
     };
     if FONT.load(Ordering::Relaxed) == 0 {
@@ -114,6 +122,10 @@ pub unsafe fn cleanup() {
 }
 
 unsafe extern "system" fn edit_proc(edit: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    crate::embed::guard("the value box", || DefWindowProcW(edit, msg, wparam, lparam), || box_proc(edit, msg, wparam, lparam))
+}
+
+unsafe fn box_proc(edit: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let owner = hwnd(OWNER.load(Ordering::Relaxed));
     let me = LPARAM(edit.0 as isize);
     match msg {
