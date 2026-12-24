@@ -118,6 +118,8 @@ pub struct Apps {
     bitmaps: RefCell<HashMap<u64, ID2D1Bitmap>>,
     /// Which of Voicemeeter's two views to follow. The Remote API does not tell, so it is set by hand.
     pub place: Place,
+    /// How many applications are scrolled off the top of the list.
+    first: f32,
 }
 
 impl Apps {
@@ -158,7 +160,7 @@ impl Apps {
             }
             CoUninitialize();
         });
-        Apps { rows, tx, drag: None, held: HashMap::new(), bitmaps: RefCell::new(HashMap::new()), place: Place::Top }
+        Apps { rows, tx, drag: None, held: HashMap::new(), bitmaps: RefCell::new(HashMap::new()), place: Place::Top, first: 0.0 }
     }
 
     /// (rows shown, Y offset of the whole list) of the current view.
@@ -172,7 +174,9 @@ impl Apps {
     /// The rows to show, with values written here a moment ago still winning.
     fn snapshot(&self) -> Vec<Row> {
         let mut rows = self.rows.lock().map(|r| r.clone()).unwrap_or_default();
-        rows.truncate(self.view().0);
+        let shown = self.view().0;
+        rows.drain(..(self.first as usize).min(rows.len().saturating_sub(shown)));
+        rows.truncate(shown);
         for r in &mut rows {
             if let Some((vol, mute, at)) = self.held.get(&r.id) {
                 if at.elapsed() < HOLD || self.drag.is_some_and(|d| d.0 == r.id) {
@@ -216,6 +220,20 @@ impl Apps {
             let off = if x >= hx - 1.0 && x < hx + HANDLE.1 + 1.0 { x - hx } else { HANDLE.1 / 2.0 };
             self.drag = Some((row.id, off));
             self.moved(x);
+        }
+        true
+    }
+
+    /// The wheel over the list scrolls it when it has more applications than places. True when the
+    /// point is on the list.
+    pub fn wheel(&mut self, x: f32, y: f32, notches: f32) -> bool {
+        let (count, top) = self.view();
+        if x < AREA.0 || x >= AREA.0 + AREA.2 || y - top < AREA.1 || y - top >= AREA.1 + PITCH * count as f32 + 4.0 {
+            return false;
+        }
+        let more = self.rows.lock().map_or(0, |rows| rows.len()).saturating_sub(count);
+        if self.drag.is_none() {
+            self.first = (self.first.min(more as f32) - notches).clamp(0.0, more as f32);
         }
         true
     }
@@ -465,7 +483,7 @@ unsafe fn exe_path(pid: u32) -> String {
 }
 
 /// A string of the executable's version resource ("ProductName", "FileDescription").
-unsafe fn version_string(path: &str, field: &str) -> String {
+pub unsafe fn version_string(path: &str, field: &str) -> String {
     let wpath = wide(path);
     let size = GetFileVersionInfoSizeW(PCWSTR(wpath.as_ptr()), None);
     if size == 0 {

@@ -75,6 +75,31 @@ pub fn fader_db(zero_y: f32, px_db: f32, y: f32) -> f32 {
     (((zero_y - y) / px_db).clamp(GAIN_MIN, GAIN_MAX) * 10.0).round() / 10.0
 }
 
+/// The limiters go from +12 dB (off) down to -40 dB on the inputs and -20 dB on the buses.
+pub const LIMIT_OFF: f32 = 12.0;
+pub const STRIP_LIMIT_MIN: f32 = -40.0;
+pub const BUS_LIMIT_MIN: f32 = -20.0;
+
+/// Y of a level in a meter (see `Kind::Limit`).
+pub fn meter_y(strip: bool, top: f32, h: f32, db: f32) -> f32 {
+    if !strip {
+        return top + (12.0 - db) / 72.0 * h;
+    }
+    // The strips' cells: 6 px for 2 dB above zero, and for 60/33 dB below it.
+    505.0 + 6.0 * if db >= 0.0 { 5.0 - db / 2.0 } else { 5.0 - db * 33.0 / 60.0 }
+}
+
+/// The level at a place in a meter (the inverse of `meter_y`), in 0.1 dB steps.
+pub fn meter_db(strip: bool, top: f32, h: f32, y: f32) -> f32 {
+    let db = if !strip {
+        12.0 - (y - top) / h * 72.0
+    } else {
+        let cells = (y - 505.0) / 6.0;
+        if cells <= 5.0 { (5.0 - cells) * 2.0 } else { (5.0 - cells) * 60.0 / 33.0 }
+    };
+    (db * 10.0).round() / 10.0
+}
+
 pub const GREEN: u32 = 0x70C399;
 pub const RED: u32 = 0xFC634C;
 pub const YELLOW: u32 = 0xEFC24A;
@@ -160,6 +185,9 @@ pub enum Kind {
     Mode { ids: [usize; MODE_COUNT] },
     /// Recorder transport: writes 1 to the parameter.
     Action { icon: Icon },
+    /// The limit line in a level meter. `strip`: the large meter of a hardware input, with its own scale;
+    /// otherwise the meter's cells begin at `top` and are `h` high for +12 to -60 dB.
+    Limit { strip: bool, top: f32, h: f32 },
     DeviceOut { bus: usize },
     DeviceIn { strip: usize },
     Win(WinBtn),
@@ -198,6 +226,16 @@ impl Builder<'_> {
         self.add(x, y, w, h, param, Kind::Toggle { label, style, states: 2, color });
     }
 
+    /// A level meter as the place to set its limiter. Until the first read the limiter counts as off.
+    fn limit(&mut self, x: f32, y: f32, w: f32, h: f32, param: &str, strip: bool) {
+        // The cells of the thin meters are 3 px apart, 3 px in from both ends (draw::thin_meter).
+        let cells = ((h - 6.0) / 3.0).floor() * 3.0;
+        self.add(x, y, w, h, param, Kind::Limit { strip, top: y + 3.0, h: cells });
+        if let Some(id) = self.out.last().map(|wd| wd.param) {
+            self.p.vals[id] = LIMIT_OFF;
+        }
+    }
+
     /// The A1..B3 column plus the three buttons under it, shared by hardware and virtual inputs.
     fn routing(&mut self, x: f32, strip: usize) {
         let s = format!("Strip[{strip}]");
@@ -222,7 +260,8 @@ pub fn build(p: &mut Params) -> Vec<Widget> {
     for i in 0..5 {
         let x0 = STRIP_X[i];
         let s = format!("Strip[{i}]");
-        b.add(x0 + 4.0, 68.0, 150.0, 18.0, "", Kind::DeviceIn { strip: i });
+        // The title and the device name under it.
+        b.add(x0 + 4.0, 46.0, 150.0, 40.0, "", Kind::DeviceIn { strip: i });
         b.toggle(x0 + 123.0, 106.0, 27.0, 17.0, &format!("{s}.EQ.on"), "EQ", Tog::Pill, CYAN);
 
         let px = [b.p.id(&format!("{s}.Pan_x")), b.p.id(&format!("{s}.Color_x")), b.p.id(&format!("{s}.fx_x"))];
@@ -244,6 +283,7 @@ pub fn build(p: &mut Params) -> Vec<Widget> {
         let fx = x0 + 75.0 + STRIP_FADER_DX[i];
         b.add(fx - 24.0, 496.0, 48.0, 250.0, &format!("{s}.Gain"), Kind::Fader { zero_y: 559.0, px_db: STRIP_PX_DB, r: 24.0, half: 10.0 });
         b.routing(x0 + 105.0, i);
+        b.limit(x0 + 6.0, 497.0, 39.0, 249.0, &format!("{s}.Limit"), true);
     }
 
     // ---- Three virtual inputs (strips 5, 6, 7).
@@ -260,6 +300,7 @@ pub fn build(p: &mut Params) -> Vec<Widget> {
         b.knob(bx, 236.0, 24.0, &format!("{s}.EQGain1"), -12.0, 12.0, KnobStyle::Eq(50.0, 0.0));
         let py = b.p.id(&format!("{s}.Pan_y"));
         b.add(bx - 28.0, 273.0, 75.0, 67.0, &format!("{s}.Pan_x"), Kind::Surround { py });
+        b.limit([884.0, 994.0, 1104.0][k], 273.0, 17.0, 66.0, &format!("{s}.Limit"), false);
     }
 
     // ---- Top bar.
@@ -310,6 +351,7 @@ pub fn build(p: &mut Params) -> Vec<Widget> {
         b.toggle(c - 20.0, 551.0, 41.0, 24.0, &format!("{s}.Mute"), "Mute", Tog::Pill, RED);
         let fx = BUS_METER_X[bus] + 38.0;
         b.add(fx - 20.0, 582.0, 40.0, 165.0, &format!("{s}.Gain"), Kind::Fader { zero_y: 630.5, px_db: BUS_PX_DB, r: 20.0, half: 7.5 });
+        b.limit(BUS_METER_X[bus], 606.0, 17.0, 141.0, &format!("{s}.Limit"), false);
     }
 
     b.out

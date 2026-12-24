@@ -17,6 +17,13 @@ const AUDIO_FILTER: &str = "Audio files (*.wav;*.mp3;*.aiff;*.aif;*.bwf;*.m4a;*.
 
 // The cream label on the cassette: the place to click to choose a file.
 const LABEL: (f32, f32, f32, f32) = (1167.0, 123.0, 213.0, 34.0);
+// The whole shell of the cassette, and the strip of tape in it.
+const SHELL: (f32, f32, f32, f32) = (1163.0, 119.0, 221.0, 120.0);
+const TAPE: (f32, f32, f32, f32) = (1170.0, 189.0, 207.0, 16.0);
+
+fn inside(area: (f32, f32, f32, f32), x: f32, y: f32) -> bool {
+    x >= area.0 && x < area.0 + area.2 && y >= area.1 && y < area.1 + area.3
+}
 
 #[derive(Default)]
 pub struct Recorder {
@@ -25,6 +32,8 @@ pub struct Recorder {
     /// Time counted before the current run, and when the current run began.
     counted: Duration,
     since: Option<Instant>,
+    /// Voicemeeter reports a pause.
+    paused: bool,
 }
 
 impl Recorder {
@@ -34,7 +43,17 @@ impl Recorder {
 
     /// True when (x, y) is on the cassette label.
     pub fn hit(x: f32, y: f32) -> bool {
-        x >= LABEL.0 && x < LABEL.0 + LABEL.2 && y >= LABEL.1 && y < LABEL.1 + LABEL.3
+        inside(LABEL, x, y)
+    }
+
+    /// True when (x, y) is anywhere on the cassette.
+    pub fn shell(x: f32, y: f32) -> bool {
+        inside(SHELL, x, y)
+    }
+
+    /// True when (x, y) is on the strip of tape: a click there sets the play position.
+    pub fn tape(x: f32, y: f32) -> bool {
+        inside(TAPE, x, y)
     }
 
     /// The folder the file dialog starts in: that of the file loaded last.
@@ -62,6 +81,7 @@ impl Recorder {
 
     /// Call on every tick with what Voicemeeter reports.
     pub fn tick(&mut self, playing: bool, recording: bool, paused: bool) {
+        self.paused = paused;
         let running = (playing || recording) && !paused;
         match (running, self.since) {
             (true, None) => self.since = Some(Instant::now()),
@@ -149,7 +169,9 @@ impl Recorder {
         g.text(&clock, 1244.0, 164.0, 59.0, 22.0, 11.0, 0, 0xC8C8C8, CENTER);
 
         // State box. "input" (red) is what the original shows while no file plays.
-        let (word, color) = if recording {
+        let (word, color) = if self.paused && (recording || playing) {
+            ("pause", 0xEFC24A)
+        } else if recording {
             ("REC", 0xF8634D)
         } else if playing {
             ("play", 0x70C399)
