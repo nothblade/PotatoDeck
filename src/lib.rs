@@ -5,6 +5,7 @@
 //!  * `potatodeck_embed.dll`: the same interface as a child window inside a host process (see embed.rs).
 
 mod apps;
+mod colours;
 mod deck;
 mod detail;
 mod draw;
@@ -16,6 +17,7 @@ mod menu;
 mod mirror;
 mod pace;
 mod panelwin;
+mod picker;
 mod recorder;
 mod theme;
 mod valedit;

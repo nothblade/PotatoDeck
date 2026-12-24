@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeMedianCut,
     WICDecodeMetadataCacheOnDemand,
@@ -260,8 +260,10 @@ const SLIDER_STEP: f32 = 32.0;
 /// The sliders' track: X and width.
 const TRACK_X: f32 = RX + 160.0;
 const TRACK_W: f32 = 290.0;
-const RESET_BTN: Rc = (RX, 500.0, 190.0, 30.0);
-const KEY_BTN: Rc = (RX + 198.0, 500.0, 160.0, 30.0);
+const RESET_BTN: Rc = (RX, 500.0, 158.0, 30.0);
+const KEY_BTN: Rc = (RX + 166.0, 500.0, 158.0, 30.0);
+/// The eyedropper of the background colour.
+const KEY_PICK: Rc = (RX + 328.0, 500.0, 30.0, 30.0);
 const CORNER_BTN: Rc = (RX + 366.0, 500.0, 160.0, 30.0);
 /// On the "Colours and lines" page: the four colours (name, what it is without a colour of the user's),
 /// each in a row of its own with its swatch, "Change..." and "Reset"; and the window size button.
@@ -372,12 +374,17 @@ fn swatch_rect(y: f32) -> Rc {
     (RX + 10.0, y + 6.0, 46.0, 26.0)
 }
 
+/// The three buttons of a colour's row: the eyedropper, "Change..." and "Reset".
+fn colour_pick(y: f32) -> Rc {
+    (RX + RW - 212.0, y + 6.0, 32.0, 26.0)
+}
+
 fn colour_change(y: f32) -> Rc {
-    (RX + RW - 206.0, y + 6.0, 106.0, 26.0)
+    (RX + RW - 174.0, y + 6.0, 90.0, 26.0)
 }
 
 fn colour_reset(y: f32) -> Rc {
-    (RX + RW - 94.0, y + 6.0, 86.0, 26.0)
+    (RX + RW - 78.0, y + 6.0, 70.0, 26.0)
 }
 
 /// A slider: its name, the action sent to the owner, range, default, what one notch of the mouse wheel
@@ -489,6 +496,9 @@ enum Hit {
     /// The "Change..." and the "Reset" button of colour n on the "Colours and lines" page.
     Change(usize),
     ResetOne(usize),
+    /// The eyedropper of colour n on that page, and the one of a picture's background colour.
+    Dropper(usize),
+    KeyDropper,
     /// The saved themes: 0..5 save, 5..10 load, 10 a new theme.
     Preset(usize),
     /// An entry of the list on the left.
@@ -504,6 +514,8 @@ enum Act {
     AddDialog(usize),
     /// Place, action, the colour the dialog starts with.
     ColourDialog(usize, usize, u32),
+    /// Place and action of the colour the eyedropper is for.
+    Pick(usize, usize),
 }
 
 /// What the owner holds for one place.
@@ -581,6 +593,8 @@ struct State {
     drag: Option<usize>,
     /// The mouse is over the window and its leaving is asked for.
     tracking: bool,
+    /// The eyedropper that runs for a colour here: its number, and the colour's place and action.
+    picking: Option<(usize, usize, usize)>,
     /// The preview: the path it was made for (None = not made yet) and the bitmap (None = no picture, or it cannot be read).
     preview_of: Option<Option<String>>,
     preview: Option<ID2D1Bitmap>,
@@ -673,6 +687,7 @@ unsafe fn dark_title(window: HWND) {
 /// Opens the window (or brings it forward) with one entry of the list shown, and for "Colours and
 /// lines" one of its sections.
 pub unsafe fn open_at(owner: HWND, rows: &[Row], place: usize, tab: usize) {
+    crate::colours::keep();
     open(owner, rows);
     let window = WINDOW.load(Ordering::Relaxed);
     if window == 0 {
@@ -735,6 +750,7 @@ pub unsafe fn open(owner: HWND, rows: &[Row]) {
             drag: None,
             tab: 0,
             tracking: false,
+            picking: None,
             preview_of: None,
             preview: None,
         })
@@ -781,6 +797,7 @@ unsafe fn back_to_owner() {
 }
 
 pub unsafe fn close() {
+    crate::picker::cancel();
     let window = WINDOW.swap(0, Ordering::Relaxed);
     if window != 0 {
         let _ = DestroyWindow(hwnd(window));
@@ -884,8 +901,8 @@ impl State {
             Hit::Key => (place && picture) || look,
             // Only a colour the user set can be put back.
             Hit::ResetOne(n) => look && n < 24 && look_colour(self.row(), n) >= 0,
-            Hit::Corner => place && picture,
-            Hit::Change(_) | Hit::Style | Hit::Brand(_) | Hit::Surround(_) | Hit::Toggle(_) => look,
+            Hit::Corner | Hit::KeyDropper => place && picture,
+            Hit::Change(_) | Hit::Dropper(_) | Hit::Style | Hit::Brand(_) | Hit::Surround(_) | Hit::Toggle(_) => look,
             Hit::Preset(n) => n < 5 || n == 10 || Theme::preset_exists(n - 5),
             Hit::BoxRemove => self.rows[HANDLES].count > 0,
             Hit::BoxPrevious | Hit::BoxNext => self.rows[HANDLES].count > 1,
@@ -964,6 +981,9 @@ impl State {
                         if inside(colour_change(top), x, y) {
                             return Hit::Change(n);
                         }
+                        if inside(colour_pick(top), x, y) {
+                            return Hit::Dropper(n);
+                        }
                         if self.usable(Hit::ResetOne(n)) && inside(colour_reset(top), x, y) {
                             return Hit::ResetOne(n);
                         }
@@ -994,7 +1014,7 @@ impl State {
         if inside(ADD, x, y) {
             return Hit::Add;
         }
-        for (rect, hit) in [(PREV, Hit::Previous), (NEXT_BTN, Hit::Next), (REMOVE_BTN, Hit::Remove), (RESET_BTN, Hit::Reset), (KEY_BTN, Hit::Key), (CORNER_BTN, Hit::Corner)] {
+        for (rect, hit) in [(PREV, Hit::Previous), (NEXT_BTN, Hit::Next), (REMOVE_BTN, Hit::Remove), (RESET_BTN, Hit::Reset), (KEY_BTN, Hit::Key), (KEY_PICK, Hit::KeyDropper), (CORNER_BTN, Hit::Corner)] {
             if self.usable(hit) && inside(rect, x, y) {
                 return hit;
             }
@@ -1094,6 +1114,7 @@ impl State {
                     let now = look_colour(self.row(), n);
                     Act::ColourDialog(place, LOOK_SET[n].0, if now >= 0 { now as u32 } else { LOOK_SET[n].1 })
                 }
+                Hit::Dropper(n) if n < LOOK_SET.len() => Act::Pick(place, LOOK_SET[n].0),
                 Hit::ResetOne(n) => Act::Send(place, RESET_ONE, n as isize),
                 Hit::Preset(n) => Act::Send(place, PRESET, n as isize),
                 Hit::Style => Act::Send(place, METER_STYLE, 0),
@@ -1117,6 +1138,7 @@ impl State {
                 let key = self.row().fit[4];
                 Act::ColourDialog(place, KEY, if key >= 0 { key as u32 } else { 0xFFFFFF })
             }
+            Hit::KeyDropper => Act::Pick(place, KEY),
             Hit::Corner => Act::Send(place, KEY, -1),
             Hit::Preset(n) => Act::Send(place, PRESET, n as isize),
             Hit::Size => Act::Send(place, RESET_SIZE, 0),
@@ -1143,6 +1165,26 @@ impl State {
         }
         g.rr_o(x, y, w, h, 7.0, 1.0, if held && over { GREEN } else if over { HOVER_LINE } else { DIM }, 1.0);
         g.text(label, x, y, w, h, 13.0, 0, if over { 0xFFFFFF } else { TEXT }, CENTER);
+    }
+
+    /// The button of an eyedropper. It is lit while the eyedropper works for this colour (place, action).
+    fn dropper(&self, g: &Gfx, r: Rc, hit: Hit, usable: bool, colour: (usize, usize)) {
+        self.button(g, r, "", hit, usable);
+        let busy = self.picking.is_some_and(|(_, place, action)| (place, action) == colour);
+        crate::colours::dropper_icon(g, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, if !usable { OFF_TEXT } else if busy { GREEN } else if self.hover == hit { 0xFFFFFF } else { TEXT });
+    }
+
+    /// What the colour window needs to know of a colour (its place and action): its name, how it is put
+    /// back as it is now, and the row or button it was opened from (in layout units).
+    fn asked(&self, place: usize, action: usize) -> (String, (usize, isize), Rc) {
+        match LOOK_SET.iter().position(|(a, _)| *a == action) {
+            Some(n) if place == LOOK => {
+                let now = look_colour(self.row(), n);
+                let top = tab_layout(self.tab).0.into_iter().find_map(|(item, y)| matches!(item, Item::Colour(c) if c == n).then_some(y)).unwrap_or(ITEMS_Y);
+                (LOOK_COLOURS[n].0.to_string(), if now >= 0 { (action, now as isize) } else { (RESET_ONE, n as isize) }, colour_row(top))
+            }
+            _ => ("Background to remove".to_string(), (action, self.rows[place.min(TOTAL - 1)].fit[4] as isize), (RX, KEY_BTN.1, RW, KEY_BTN.3)),
+        }
     }
 
     /// A "<" or ">" button: the arrow is drawn, so it looks the same with every font.
@@ -1364,6 +1406,7 @@ impl State {
         }
         self.button(g, RESET_BTN, "Reset position and size", Hit::Reset, picture);
         self.button(g, KEY_BTN, "Background colour...", Hit::Key, picture);
+        self.dropper(g, KEY_PICK, Hit::KeyDropper, picture, (self.selected, KEY));
         self.button(g, CORNER_BTN, "Colour from corner", Hit::Corner, picture);
         // Which background colour is in use: a green outline, and the picked colour itself.
         if picture {
@@ -1415,6 +1458,7 @@ impl State {
                     g.rr_o(sx, sy, sw, sh, 6.0, 1.0, TEXT, 1.0);
                     g.text(name, x + 68.0, y + 3.0, 240.0, 17.0, 13.0, BOLD, TEXT, LEFT);
                     g.text(if colour >= 0 { "your colour" } else { none }, x + 68.0, y + 19.0, 240.0, 14.0, 11.0, 0, if colour >= 0 { GREEN } else { SOFT }, LEFT);
+                    self.dropper(g, colour_pick(top), Hit::Dropper(n), true, (LOOK, LOOK_SET[n].0));
                     self.button(g, colour_change(top), "Change...", Hit::Change(n), true);
                     self.button(g, colour_reset(top), "Reset", Hit::ResetOne(n), colour >= 0);
                 }
@@ -1495,8 +1539,17 @@ unsafe fn run(window: HWND, act: Act) {
             }
         }
         Act::ColourDialog(place, action, start) => {
-            if let Some(colour) = crate::menu::color_dialog(window, start) {
-                SendMessageW(owner, WM_PANEL, WPARAM(place | action << 8), LPARAM(colour as isize));
+            let Some((scale, (name, back, (x, y, w, h)))) = with(|state| (state.scale, state.asked(place, action))) else { return };
+            let mut at = POINT::default();
+            let _ = ClientToScreen(window, &mut at);
+            let px = |v: f32| (v * scale).round() as i32;
+            let row = RECT { left: at.x + px(x), top: at.y + px(y), right: at.x + px(x + w), bottom: at.y + px(y + h) };
+            crate::colours::open(window, scale, crate::colours::Ask { deck: owner, place, action, name, start, back, row });
+        }
+        // The answer comes as WM_PICKED.
+        Act::Pick(place, action) => {
+            if let Some(token) = crate::picker::start(window) {
+                with(|state| state.picking = Some((token, place, action)));
             }
         }
     }
@@ -1605,9 +1658,20 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             .unwrap_or(Act::Nothing);
             run(window, act);
         }
+        // The eyedropper's answer: only the colour it was started for changes.
+        crate::picker::WM_PICKED => {
+            let found = with(|state| state.picking.take_if(|(token, ..)| *token == wparam.0)).flatten();
+            if let (Some((_, place, action)), true) = (found, lparam.0 >= 0) {
+                crate::colours::use_colour(lparam.0 as u32 & 0xFF_FFFF);
+                run(window, Act::Send(place, action, lparam.0 & 0xFF_FFFF));
+            }
+            redraw();
+        }
         WM_KEYDOWN => {
             // Escape closes; up and down walk through the list.
             let act = match wparam.0 {
+                // Bit 30: held down since before, when it closed the colour window or the eyedropper.
+                0x1B if lparam.0 >> 30 & 1 == 1 => Act::Nothing,
                 0x1B => {
                     back_to_owner();
                     let _ = DestroyWindow(window);
@@ -1631,6 +1695,9 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             let _ = DestroyWindow(window);
         }
         WM_DESTROY => {
+            if with(|state| state.picking.is_some()).unwrap_or(false) {
+                crate::picker::cancel();
+            }
             WINDOW.store(0, Ordering::Relaxed);
             // try: the window may be destroyed from inside one of its own messages.
             STATE.with(|cell| {
