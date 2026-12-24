@@ -39,6 +39,10 @@ const TIMER: usize = 1;
 const WM_EDIT_DONE: u32 = WM_APP + 1;
 /// Posted to the editor by its Load and Save buttons (wparam 1 = save): a file dialog runs its own message loop.
 const WM_FILE: u32 = WM_APP + 2;
+/// Posted to the editor by a right click on its curve: the menu of scales, for the same reason.
+const WM_SCALE: u32 = WM_APP + 3;
+/// The scales of that menu in the original: lowest and highest dB.
+const SCALES: [(i32, i32); 4] = [(-18, 18), (-36, 18), (-54, 24), (-72, 30)];
 /// How long a value written here wins over what Voicemeeter reports back.
 const HOLD: Duration = Duration::from_millis(350);
 const H: f32 = 650.0;
@@ -133,6 +137,8 @@ struct Eq {
     aim: Option<(f32, f32)>,
     outbox: pace::Outbox,
     edit: Option<(HWND, Knob)>,
+    /// The scale of the curve (see `SCALES`).
+    scale: usize,
 }
 
 thread_local! {
@@ -230,6 +236,7 @@ pub fn open(owner: HWND, d2d: &ID2D1Factory, dwrite: &IDWriteFactory, vm: Option
             aim: None,
             outbox: pace::Outbox::default(),
             edit: None,
+            scale: if bus { 1 } else { 2 },
         });
         eq.tick();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(eq) as isize);
@@ -393,15 +400,18 @@ impl Eq {
         }
     }
 
-    /// Like `set`, for a value that follows the mouse or the wheel: shown at once, written by `send`.
+    /// Like `set`, for a value that follows the mouse or the wheel: shown at once, written by `step`.
+    /// Only the shown channel is kept up to date, so it alone tells whether something changed; with "All"
+    /// the value then goes to every channel.
     fn follow(&mut self, k: usize, v: f32) {
+        if self.val(k) == v {
+            return;
+        }
         for ch in self.targets() {
             let i = self.idx(ch, k);
-            if self.p[i].val != v {
-                self.p[i].val = v;
-                self.p[i].touched = Some(Instant::now());
-                self.outbox.put(i, v);
-            }
+            self.p[i].val = v;
+            self.p[i].touched = Some(Instant::now());
+            self.outbox.put(i, v);
         }
     }
 
@@ -513,10 +523,16 @@ impl Eq {
         t.clamp(0.0, 1.0)
     }
 
-    fn set_knob(&mut self, knob: Knob, v: f32, step: f32) {
+    /// The value a knob takes for `v`: in its steps and its range, and which value it is.
+    fn fit(&self, knob: Knob, v: f32, step: f32) -> (usize, f32) {
         let (k, min, max, _) = self.knob_range(knob);
         let v = if matches!(knob, Knob::Freq(_)) { v } else { (v / step).round() * step };
-        self.follow(k, v.clamp(min, max));
+        (k, v.clamp(min, max))
+    }
+
+    fn set_knob(&mut self, knob: Knob, v: f32, step: f32) {
+        let (k, v) = self.fit(knob, v, step);
+        self.follow(k, v);
     }
 
     fn knobs(&self) -> Vec<Knob> {
@@ -575,7 +591,7 @@ impl Eq {
 
     unsafe fn down(&mut self, x: f32, y: f32, double: bool) {
         self.close_edit(false);
-        let Some(hit) = self.hit(x, y) else { return };
+        let Some(hit) = self.hit(x, y).filter(|_| !crate::host::locked()) else { return };
         match hit {
             Hit::Flat => {
                 let mut flat = [0.0; CHAN_VALUES];
@@ -658,7 +674,7 @@ impl Eq {
     }
 
     fn wheel(&mut self, x: f32, y: f32, notches: f32) {
-        let Some(Hit::Knob(knob)) = self.hit(x, y) else { return };
+        let Some(Hit::Knob(knob)) = self.hit(x, y).filter(|_| !crate::host::locked()) else { return };
         let v = self.val(self.knob_range(knob).0);
         match knob {
             Knob::Freq(_) => self.set_knob(knob, v * 10f32.powf(notches / 16.0), 1.0),
@@ -670,7 +686,11 @@ impl Eq {
     /// Right-click on a knob: a small box to type the value, as in the original.
     unsafe fn right(&mut self, x: f32, y: f32) {
         self.close_edit(false);
-        let Some(Hit::Knob(knob)) = self.hit(x, y) else { return };
+        if (PLOT_TOP..=PLOT_BOTTOM).contains(&y) {
+            let _ = PostMessageW(self.hwnd, WM_SCALE, WPARAM(0), LPARAM(((y as i32) << 16 | x as i32) as isize));
+            return;
+        }
+        let Some(Hit::Knob(knob)) = self.hit(x, y).filter(|_| !crate::host::locked()) else { return };
         let instance = crate::embed::module();
         let text = format!("{:.2}", self.val(self.knob_range(knob).0));
         let mut pt = POINT { x: x as i32 - 2, y: y as i32 - 2 };
@@ -696,8 +716,9 @@ impl Eq {
             let text = String::from_utf16_lossy(&buf[..n]).trim().replace(',', ".");
             if let Ok(v) = text.parse::<f32>() {
                 if v.is_finite() {
-                    self.set_knob(knob, v, 0.01);
-                    self.step(true);
+                    // Typed: written whatever is shown.
+                    let (k, v) = self.fit(knob, v, 0.01);
+                    self.set(k, v);
                 }
             }
         }
@@ -832,8 +853,24 @@ impl Eq {
         }
     }
 
+    /// Y of 0 dB, pixels per dB and the grid lines in the chosen scale. The editor's first scale is the
+    /// one measured on the original.
+    fn scaled(&self, plot: &Plot) -> (f32, f32, Vec<(String, f32)>) {
+        if self.scale == if self.bus { 1 } else { 2 } {
+            return (plot.y0, plot.px_db, plot.rows.iter().map(|(label, y)| (label.to_string(), *y)).collect());
+        }
+        let (low, high) = SCALES[self.scale];
+        let px_db = (PLOT_BOTTOM - PLOT_TOP) / (high - low) as f32;
+        let y = |db: i32| (PLOT_TOP + (high - db) as f32 * px_db).round();
+        let lines = [30, 24, 18, 12, 6, 3, -3, -6, -12, -18, -24, -36, -48, -54, -72];
+        // The lines at 3 dB only where they have room.
+        let rows = lines.into_iter().filter(|db| (low..=high).contains(db) && (db.abs() > 3 || px_db > 4.0)).map(|db| (format!("{db:+}"), y(db))).collect();
+        (y(0), px_db, rows)
+    }
+
     fn draw_plot(&self, g: &Gfx) {
         let plot = if self.bus { &BUS_PLOT } else { &STRIP_PLOT };
+        let (y0, px_db, rows) = self.scaled(plot);
         g.fill(0.0, 265.0, self.w, H - 265.0, BAR, 1.0);
         g.fill(1.0, 266.0, self.w - 2.0, H - 267.0, PLOT, 1.0);
 
@@ -853,7 +890,7 @@ impl Eq {
                 }
             }
         }
-        for (label, y) in plot.rows {
+        for (label, y) in &rows {
             g.fill(plot.x0, *y, plot.x1 - plot.x0 + 1.0, 1.0, BAR, 1.0);
             g.text(label, 0.0, (y - 5.0).max(271.0), 18.0, 12.0, 10.0, 0, AXIS, RIGHT);
         }
@@ -868,7 +905,7 @@ impl Eq {
         while x < plot.x1 {
             let f = 100.0 * 10f32.powf((x - plot.x100) / plot.decade);
             let db: f32 = cells.iter().map(|(kind, f0, gain, q)| cell_db(*kind, *f0, *gain, *q, f)).sum();
-            let y = (plot.y0 - (db * plot.px_db).trunc()).clamp(PLOT_TOP, PLOT_BOTTOM);
+            let y = (y0 - (db * px_db).trunc()).clamp(PLOT_TOP, PLOT_BOTTOM);
             let (top, bottom) = match last {
                 Some(prev) if prev < y - 1.0 => (prev + 1.0, y),
                 Some(prev) if prev > y + 1.0 => (y, prev - 1.0),
@@ -917,6 +954,22 @@ unsafe fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         let path = crate::menu::file_dialog(hwnd, &title, crate::menu::SETTINGS_FILTER, &crate::menu::settings_dir(), save.then_some("xml"));
         if let (Some(vm), Some(path)) = (vm, path) {
             vm.set_string(&format!("Command.{}{}[{index}]", if save { "Save" } else { "Load" }, if bus { "BUSEQ" } else { "StripEQ" }), &path);
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_SCALE {
+        let Ok(menu) = CreatePopupMenu() else { return LRESULT(0) };
+        for (k, (low, high)) in SCALES.iter().enumerate() {
+            let _ = AppendMenuW(menu, if k == (*ptr).scale { MF_STRING | MF_CHECKED } else { MF_STRING }, k + 1, &HSTRING::from(format!("Scale: {low} to {high:+} dB")));
+        }
+        let mut at = POINT { x: (lparam.0 & 0xFFFF) as i32, y: (lparam.0 >> 16 & 0xFFFF) as i32 };
+        let _ = ClientToScreen(hwnd, &mut at);
+        let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, hwnd, None).0;
+        let _ = DestroyMenu(menu);
+        // The editor may have been closed while its menu was open.
+        if picked > 0 && GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Eq == ptr {
+            (*ptr).scale = picked as usize - 1;
+            let _ = InvalidateRect(hwnd, None, false);
         }
         return LRESULT(0);
     }

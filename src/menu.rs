@@ -51,6 +51,8 @@ pub const ID_EJECT: usize = 83;
 const ID_VBAN_OPTIONS: usize = 84;
 const ID_AUTO_RESTART_A1: usize = 85;
 const ID_LIMIT_REMOTE: usize = 86;
+/// "Lock Graphic User Interface": only its tick is read (host.rs).
+pub const ID_LOCK: usize = 87;
 const ID_LOAD_ON_START: usize = 88;
 const ID_VBAN_CHAT: usize = 185;
 const ID_AUDIO_MAP: usize = 186;
@@ -71,7 +73,7 @@ enum Act {
     Grey,
     /// Remote API: write 1 to this parameter.
     Command(&'static str),
-    /// Remote API: Command.Lock, on/off. The API cannot read it back, so the tick shows what was last sent from here.
+    /// Remote API: Command.Lock, on/off. The API cannot read it back: the tick shows what is known (`host::locked`).
     Lock,
     /// Remote API: Command.Load / Command.Save with a file dialog.
     Load,
@@ -198,8 +200,6 @@ pub enum Done {
 
 #[derive(Default, Clone, Copy)]
 pub struct MenuState {
-    /// Last value written to Command.Lock from here.
-    pub locked: bool,
     /// The line thickness in use, for the tick in its submenu.
     pub lines: u8,
     /// The background picture's brightness in use, for the tick in its submenu.
@@ -356,7 +356,7 @@ unsafe fn build(items: &'static [(&'static str, Act)], acts: &mut Vec<Act>, can_
                     _ => live,
                 };
                 let mut flags = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
-                if matches!(act, Act::Lines(n) if *n == state.lines) || matches!(act, Act::Bright(n) if *n == state.bright) || (matches!(act, Act::Lock) && state.locked) {
+                if matches!(act, Act::Lines(n) if *n == state.lines) || matches!(act, Act::Bright(n) if *n == state.bright) || (matches!(act, Act::Lock) && crate::host::locked()) {
                     flags |= MF_CHECKED;
                 }
                 acts.push(*act);
@@ -368,7 +368,7 @@ unsafe fn build(items: &'static [(&'static str, Act)], acts: &mut Vec<Act>, can_
 }
 
 /// Opens the main menu under the Menu button (client coordinates) and carries out the chosen entry.
-pub unsafe fn main_menu(hwnd: HWND, vm: Option<&Vm>, state: &mut MenuState, x: f32, y: f32) -> Done {
+pub unsafe fn main_menu(hwnd: HWND, vm: Option<&Vm>, state: &MenuState, x: f32, y: f32) -> Done {
     let live = vm.is_some_and(|v| v.kind().is_some());
     let target = original(vm);
     let mut acts = Vec::new();
@@ -410,8 +410,9 @@ pub unsafe fn main_menu(hwnd: HWND, vm: Option<&Vm>, state: &mut MenuState, x: f
             return Done::Ejected;
         }
         (Act::Lock, Some(vm)) => {
-            state.locked = !state.locked;
-            vm.set_named("Command.Lock", if state.locked { 1.0 } else { 0.0 });
+            let on = !crate::host::locked();
+            crate::host::set_locked(on);
+            vm.set_named("Command.Lock", if on { 1.0 } else { 0.0 });
         }
         (Act::Load, Some(vm)) => {
             if let Some(path) = file_dialog(hwnd, "Load Settings...", SETTINGS_FILTER, &settings_dir(), None) {
@@ -525,6 +526,14 @@ pub unsafe fn virtual_menu(hwnd: HWND, at: POINT, mode: Option<usize>, original:
         100..=115 => Virtual::Mode(picked as usize - 100),
         _ => Virtual::Nothing,
     }
+}
+
+/// Shown where a menu of the original was asked for and did not open.
+pub unsafe fn no_menu(hwnd: HWND, at: POINT) {
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 1, w!("Voicemeeter has no menu to show here now"));
+    let _ = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, hwnd, None);
+    let _ = DestroyMenu(menu);
 }
 
 /// Fallback when the dialog cannot be opened directly: bring the Voicemeeter window forward.

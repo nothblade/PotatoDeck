@@ -78,6 +78,8 @@ struct Pending {
     alive: bool,
     /// How often it was repeated after a new login.
     retries: u8,
+    /// How long it may stay unseen before it counts as lost.
+    settle: Duration,
 }
 
 /// What a read of a written parameter means (see `Vm::check_link`).
@@ -91,7 +93,8 @@ enum Verdict {
 }
 
 impl Pending {
-    fn judge(&mut self, read: f32, now: Instant) -> Verdict {
+    /// `served`: when Voicemeeter last showed that it serves this client (`Link::alive`).
+    fn judge(&mut self, read: f32, now: Instant, served: Option<Instant>) -> Verdict {
         if same(read, self.value) {
             return Verdict::Done;
         }
@@ -99,9 +102,13 @@ impl Pending {
             self.alive = true;
         }
         if self.alive {
-            return if now.duration_since(self.last) < GIVE_UP { Verdict::Wait } else { Verdict::Done };
+            // The link took the first writes of this run but may have died since: as long as nothing showed
+            // that it lived on after the newest write, that one is kept, for a new login to repeat.
+            let quiet = now.duration_since(self.last);
+            let sure = served.is_some_and(|t| t >= self.last + SETTLE);
+            return if quiet < GIVE_UP || (!sure && quiet < UNSURE) { Verdict::Wait } else { Verdict::Done };
         }
-        if now.duration_since(self.first) < SETTLE {
+        if now.duration_since(self.first) < self.settle {
             Verdict::Wait
         } else {
             Verdict::Lost
@@ -116,9 +123,22 @@ enum Job {
     Script(CString),
 }
 
+impl Job {
+    /// The parameter it writes.
+    fn name(&self) -> Option<&CStr> {
+        match self {
+            Job::Float(name, _) | Job::Text(name, _) => Some(name),
+            Job::Script(_) => None,
+        }
+    }
+}
+
 struct Link {
     pending: Vec<Pending>,
-    queue: Vec<Job>,
+    /// Each with the time it was asked for.
+    queue: Vec<(Instant, Job)>,
+    /// What Voicemeeter answered to texts that were sent from the queue (see `Vm::answer`).
+    answers: Vec<(CString, bool)>,
     last_login: Option<Instant>,
     /// A parameter Voicemeeter refuses to change even over a fresh login (a locked or limited control),
     /// and when that was found: further writes to it do not cause another login for a while.
@@ -127,12 +147,29 @@ struct Link {
     alive: Option<Instant>,
 }
 
-static LINK: Mutex<Link> = Mutex::new(Link { pending: Vec::new(), queue: Vec::new(), last_login: None, refused: None, alive: None });
+impl Link {
+    fn put_off(&mut self, job: Job) {
+        // Only the newest text for a parameter counts, and of a number that follows the mouse the last step.
+        match &job {
+            Job::Text(name, _) => self.queue.retain(|(_, old)| !matches!(old, Job::Text(n, _) if n == name)),
+            Job::Float(name, _) if self.queue.last().is_some_and(|(_, old)| matches!(old, Job::Float(n, _) if n == name)) => {
+                self.queue.pop();
+            }
+            _ => {}
+        }
+        self.queue.push((Instant::now(), job));
+    }
+}
+
+static LINK: Mutex<Link> = Mutex::new(Link { pending: Vec::new(), queue: Vec::new(), answers: Vec::new(), last_login: None, refused: None, alive: None });
 /// Voicemeeter's type and version as last read, for the moments when nothing can be asked (0: never read).
 static KIND: AtomicU32 = AtomicU32::new(0);
 static VERSION: AtomicU32 = AtomicU32::new(0);
 /// A helper thread is logging out and in (embedded edition): nothing else may call the Remote DLL.
 static RENEWING: AtomicBool = AtomicBool::new(false);
+/// The helper's login failed: this client is logged out. It is tried again from `check_link`; one-shot
+/// writes stay in the queue until then.
+static LOST: AtomicBool = AtomicBool::new(false);
 /// A failed login was written to the log already.
 static LOGIN_NOTED: AtomicBool = AtomicBool::new(false);
 
@@ -144,6 +181,13 @@ const EMBED_DEAD_GAP: Duration = Duration::from_secs(2);
 const SETTLE: Duration = Duration::from_millis(250);
 /// After this long without the written value showing up, something else changed the parameter: leave it.
 const GIVE_UP: Duration = Duration::from_millis(700);
+/// The same while nothing shows whether the link still lives. Longer than the deck's look for stuck
+/// meters takes, which then makes a new login.
+const UNSURE: Duration = Duration::from_millis(2000);
+/// How long a transport button may take to show up.
+const PRESS_SETTLE: Duration = Duration::from_millis(600);
+/// A one-shot write that could not be sent for this long is given up.
+const STALE: Duration = Duration::from_secs(30);
 /// One-shot writes within this time of a login trust the link without logging in again.
 const FRESH: Duration = Duration::from_millis(1500);
 const REFUSED_FOR: Duration = Duration::from_secs(3);
@@ -269,13 +313,26 @@ impl Vm {
             (self.logout)();
             (self.login)();
             for p in &mut link.pending {
-                (self.set_f)(p.name.as_ptr(), p.value);
-                p.first = Instant::now();
-                p.last = p.first;
-                p.retries += 1;
+                self.again(p);
             }
         }
         link.last_login = Some(Instant::now());
+    }
+
+    /// After a new login: writes a number once more that was not seen to arrive.
+    unsafe fn again(&self, p: &mut Pending) {
+        // A transport button that did arrive, only late, is not pressed twice.
+        if p.settle == PRESS_SETTLE {
+            (self.dirty)();
+            let mut v = 0.0;
+            if (self.get_f)(p.name.as_ptr(), &mut v) == 0 && same(v, p.value) {
+                return;
+            }
+        }
+        (self.set_f)(p.name.as_ptr(), p.value);
+        p.first = Instant::now();
+        p.last = p.first;
+        p.retries += 1;
     }
 
     /// Embedded edition: the same on a helper thread, so that the deck's thread (which owns a child of
@@ -296,18 +353,29 @@ impl Vm {
         let started = std::thread::Builder::new().name("deck link".into()).spawn(move || {
             let done = std::panic::catch_unwind(move || unsafe {
                 (vm.logout)();
-                let code = (vm.login)();
-                if code < 0 && !LOGIN_NOTED.swap(true, Ordering::Relaxed) {
-                    crate::embed::log(&format!("the Remote API login after a logout answered {code}"));
+                let mut code = (vm.login)();
+                for _ in 0..2 {
+                    if code >= 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                    code = (vm.login)();
+                }
+                LOST.store(code < 0, Ordering::SeqCst);
+                if code < 0 {
+                    if !LOGIN_NOTED.swap(true, Ordering::Relaxed) {
+                        crate::embed::log(&format!("the Remote API login after a logout answered {code}: tried again later"));
+                    }
+                    // What waits goes on waiting.
+                    LINK.lock().unwrap_or_else(|e| e.into_inner()).last_login = Some(Instant::now());
+                    RENEWING.store(false, Ordering::SeqCst);
+                    return;
                 }
                 loop {
                     let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
                     if link.queue.is_empty() {
                         for p in &mut link.pending {
-                            (vm.set_f)(p.name.as_ptr(), p.value);
-                            p.first = Instant::now();
-                            p.last = p.first;
-                            p.retries += 1;
+                            vm.again(p);
                         }
                         link.last_login = Some(Instant::now());
                         RENEWING.store(false, Ordering::SeqCst);
@@ -315,13 +383,17 @@ impl Vm {
                     }
                     let jobs = std::mem::take(&mut link.queue);
                     drop(link);
-                    for job in jobs {
-                        match job {
-                            Job::Float(name, value) => (vm.set_f)(name.as_ptr(), value),
-                            Job::Text(name, text) => (vm.set_w)(name.as_ptr(), text.as_ptr()),
-                            Job::Script(text) => (vm.script)(text.as_ptr()),
-                        };
+                    let mut answers = Vec::new();
+                    for (asked, job) in jobs {
+                        let taken = asked.elapsed() < STALE && vm.send(&job);
+                        if !taken {
+                            crate::embed::log(&format!("not taken by the mixer: {}", job.name().map_or("a script".into(), |n| n.to_string_lossy())));
+                        }
+                        if let Job::Text(name, _) = job {
+                            answers.push((name, taken));
+                        }
                     }
+                    LINK.lock().unwrap_or_else(|e| e.into_inner()).answers.extend(answers);
                 }
             });
             if done.is_err() {
@@ -347,30 +419,35 @@ impl Vm {
     /// A write whose arrival cannot be checked. The standalone program logs in again first when the
     /// last login is not fresh (see the top of this file) and reports whether Voicemeeter accepted the
     /// write. The embedded edition hands the write to the helper thread when a new login is due or
-    /// running (and then reports true), and sends it at once otherwise: also when the link has just
-    /// shown that it is served, however old its login is.
-    fn one_shot(&self, job: Job) -> bool {
+    /// running (and then reports nothing: `None`), and sends it at once otherwise: also when the link has
+    /// just shown that it is served, however old its login is.
+    fn one_shot(&self, job: Job) -> Option<bool> {
         if crate::embed::loaded() {
             let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
-            if self.busy() {
-                link.queue.push(job);
-                return true;
+            if self.busy() || self.lost() {
+                link.put_off(job);
+                return None;
             }
             let served = link.alive.is_some_and(|t| t.elapsed() < ALIVE);
             if !served && link.last_login.map_or(true, |t| t.elapsed() > EMBED_GAP) {
-                link.queue.push(job);
+                link.put_off(job);
                 if self.renew_apart(&mut link, EMBED_GAP) {
-                    return true;
+                    return None;
                 }
                 // No helper thread could be started: sent over the link as it is.
-                let Some(job) = link.queue.pop() else { return false };
-                return self.send(&job);
+                let (_, job) = link.queue.pop()?;
+                return Some(self.send(&job));
             }
             drop(link);
-            return self.send(&job);
+            return Some(self.send(&job));
         }
         self.fresh();
-        self.send(&job)
+        Some(self.send(&job))
+    }
+
+    /// The last new login failed (embedded edition only).
+    fn lost(&self) -> bool {
+        LOST.load(Ordering::Relaxed)
     }
 
     fn send(&self, job: &Job) -> bool {
@@ -383,16 +460,25 @@ impl Vm {
         }
     }
 
-    /// Writes a string parameter (a device name, a file path). True when Voicemeeter accepted it.
-    pub fn set_string(&self, name: &str, value: &str) -> bool {
+    /// Writes a string parameter (a device name, a file path). Whether Voicemeeter accepted it, or `None`
+    /// when it is sent a moment later: `answer` tells then.
+    pub fn set_string(&self, name: &str, value: &str) -> Option<bool> {
         let name = CString::new(name).unwrap_or_default();
+        LINK.lock().unwrap_or_else(|e| e.into_inner()).answers.retain(|(n, _)| *n != name);
         let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
         self.one_shot(Job::Text(name, wide))
     }
 
-    /// Writes a command by parameter name (`Command.*`). True when Voicemeeter accepted it.
-    pub fn set_named(&self, name: &str, value: f32) -> bool {
-        self.one_shot(Job::Float(CString::new(name).unwrap_or_default(), value))
+    /// Whether Voicemeeter accepted a text that `set_string` could not send at once. Given out once.
+    pub fn answer(&self, name: &str) -> Option<bool> {
+        let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
+        let k = link.answers.iter().position(|(n, _)| n.to_bytes() == name.as_bytes())?;
+        Some(link.answers.remove(k).1)
+    }
+
+    /// Writes a command by parameter name (`Command.*`).
+    pub fn set_named(&self, name: &str, value: f32) {
+        self.one_shot(Job::Float(CString::new(name).unwrap_or_default(), value));
     }
 
     pub fn get_named(&self, name: &str) -> Option<f32> {
@@ -426,11 +512,11 @@ impl Vm {
     pub fn set(&self, name: &CStr, value: f32) {
         let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
         // A new login is running: a value already being followed is sent by the helper after it; any
-        // other is sent with the one-shot writes.
-        if self.busy() {
+        // other is sent with the one-shot writes. The same while the last login failed.
+        if self.busy() || self.lost() {
             match link.pending.iter_mut().find(|p| p.name.as_c_str() == name) {
                 Some(p) => p.value = value,
-                None => link.queue.push(Job::Float(name.to_owned(), value)),
+                None => link.put_off(Job::Float(name.to_owned(), value)),
             }
             return;
         }
@@ -442,16 +528,44 @@ impl Vm {
             }
             None => {
                 if let Some(base) = self.get(name) {
-                    link.pending.push(Pending { name: name.to_owned(), value, base, first: now, last: now, alive: false, retries: 0 });
+                    link.pending.push(Pending { name: name.to_owned(), value, base, first: now, last: now, alive: false, retries: 0, settle: SETTLE });
                 }
             }
         }
         unsafe { (self.set_f)(name.as_ptr(), value) };
     }
 
-    /// Writes a one-shot command (transport buttons): its value does not read back.
+    /// Writes a one-shot command (rewind, forward): its value does not read back.
     pub fn fire(&self, name: &CStr) {
         self.one_shot(Job::Float(name.to_owned(), 1.0));
+    }
+
+    /// Play, stop and record: their state can be read, so the command goes out at once, and only when it
+    /// does not show up is there a new login, after which it is sent once more.
+    pub fn press(&self, name: &CStr) {
+        let base = self.get(name);
+        let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
+        let job = Job::Float(name.to_owned(), 1.0);
+        if self.busy() || self.lost() {
+            return link.put_off(job);
+        }
+        if link.alive.is_some_and(|t| t.elapsed() < ALIVE) || link.last_login.is_some_and(|t| t.elapsed() < FRESH) {
+            self.send(&job);
+            return;
+        }
+        match base {
+            Some(base) if !same(base, 1.0) => {
+                let now = Instant::now();
+                link.pending.retain(|p| p.name.as_c_str() != name);
+                // Counted as repeated once already: a second login would not help.
+                link.pending.push(Pending { name: name.to_owned(), value: 1.0, base, first: now, last: now, alive: false, retries: 1, settle: PRESS_SETTLE });
+                self.send(&job);
+            }
+            _ => {
+                drop(link);
+                self.one_shot(job);
+            }
+        }
     }
 
     /// Call on every tick, after `dirty`. Reads back what `set` wrote. A value that is still exactly what
@@ -463,6 +577,10 @@ impl Vm {
             return;
         }
         let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
+        if self.lost() {
+            self.renew_apart(&mut link, EMBED_GAP);
+            return;
+        }
         if link.pending.is_empty() {
             return;
         }
@@ -473,9 +591,15 @@ impl Vm {
         let mut dead = false;
         let mut refused = None;
         let now = Instant::now();
+        let served = link.alive;
+        // A write seen to arrive is a sign of life too: the only one there is while nothing sounds.
+        let mut arrived = false;
         link.pending.retain_mut(|p| {
             let Some(v) = self.get(&p.name) else { return false };
-            match p.judge(v, now) {
+            let before = p.alive;
+            let verdict = p.judge(v, now, served);
+            arrived |= !same(v, p.base) && (same(v, p.value) || !before);
+            match verdict {
                 Verdict::Done => return false,
                 Verdict::Wait => return true,
                 Verdict::Lost => {}
@@ -492,6 +616,9 @@ impl Vm {
             dead = true;
             true
         });
+        if arrived {
+            link.alive = Some(now);
+        }
         if let Some(name) = refused {
             link.refused = Some((name, Instant::now()));
         }
@@ -504,9 +631,10 @@ impl Vm {
         }
     }
 
-    /// Runs a parameter script, e.g. `Strip[5].AppGain=("Discord", 0.5);`. True when Voicemeeter accepted it.
+    /// Runs a parameter script, e.g. `Strip[5].AppGain=("Discord", 0.5);`. True when Voicemeeter accepted
+    /// it, or when it is sent a moment later.
     pub fn script(&self, text: &str) -> bool {
-        self.one_shot(Job::Script(CString::new(text).unwrap_or_default()))
+        self.one_shot(Job::Script(CString::new(text).unwrap_or_default())).unwrap_or(true)
     }
 
     /// Like level, with the API's return code (0 = fine): a diagnostic for a dead link.
@@ -572,35 +700,60 @@ mod tests {
     use super::*;
 
     fn written(value: f32, base: f32, at: Instant) -> Pending {
-        Pending { name: CString::default(), value, base, first: at, last: at, alive: false, retries: 0 }
+        Pending { name: CString::default(), value, base, first: at, last: at, alive: false, retries: 0, settle: SETTLE }
     }
 
     #[test]
     fn a_value_that_never_left_its_place_is_lost() {
         let t = Instant::now();
         let mut p = written(-10.0, 0.0, t);
-        assert_eq!(p.judge(0.0, t + SETTLE / 2), Verdict::Wait);
-        assert_eq!(p.judge(0.0, t + SETTLE), Verdict::Lost);
-        assert_eq!(p.judge(-10.0, t + SETTLE), Verdict::Done);
+        assert_eq!(p.judge(0.0, t + SETTLE / 2, Some(t + GIVE_UP * 9)), Verdict::Wait);
+        assert_eq!(p.judge(0.0, t + SETTLE, Some(t + GIVE_UP * 9)), Verdict::Lost);
+        assert_eq!(p.judge(-10.0, t + SETTLE, Some(t + GIVE_UP * 9)), Verdict::Done);
     }
 
     #[test]
     fn passing_over_the_first_value_again_is_no_dead_link() {
         let t = Instant::now();
         let mut p = written(-10.0, 0.0, t);
-        assert_eq!(p.judge(-4.0, t + SETTLE / 5), Verdict::Wait);
+        assert_eq!(p.judge(-4.0, t + SETTLE / 5, Some(t + GIVE_UP * 9)), Verdict::Wait);
         // Still being dragged, a second later: back over the value it began at.
         p.value = 3.0;
         p.last = t + SETTLE * 4;
-        assert_eq!(p.judge(0.0, t + SETTLE * 4), Verdict::Wait);
-        assert_eq!(p.judge(3.0, t + SETTLE * 4), Verdict::Done);
+        assert_eq!(p.judge(0.0, t + SETTLE * 4, Some(t + GIVE_UP * 9)), Verdict::Wait);
+        assert_eq!(p.judge(3.0, t + SETTLE * 4, Some(t + GIVE_UP * 9)), Verdict::Done);
     }
 
     #[test]
     fn a_value_changed_by_someone_else_is_left_alone_in_the_end() {
         let t = Instant::now();
         let mut p = written(-10.0, 0.0, t);
-        assert_eq!(p.judge(5.0, t + GIVE_UP / 2), Verdict::Wait);
-        assert_eq!(p.judge(5.0, t + GIVE_UP), Verdict::Done);
+        assert_eq!(p.judge(5.0, t + GIVE_UP / 2, Some(t + GIVE_UP * 9)), Verdict::Wait);
+        assert_eq!(p.judge(5.0, t + GIVE_UP, Some(t + GIVE_UP * 9)), Verdict::Done);
+    }
+
+    #[test]
+    fn the_last_write_is_kept_while_nothing_shows_that_the_link_lives() {
+        let t = Instant::now();
+        let mut p = written(-10.0, 0.0, t);
+        // The link took an earlier step of the drag, then died: levels and value stand still.
+        assert_eq!(p.judge(-4.0, t + SETTLE / 5, Some(t)), Verdict::Wait);
+        assert_eq!(p.judge(-4.0, t + GIVE_UP * 2, Some(t)), Verdict::Wait);
+        assert_eq!(p.judge(-4.0, t + UNSURE, Some(t)), Verdict::Done);
+        // The levels went on moving after the write: something else set the value.
+        assert_eq!(p.judge(-4.0, t + GIVE_UP, Some(t + SETTLE)), Verdict::Done);
+    }
+
+    #[test]
+    fn only_the_newest_text_waits() {
+        let mut link = Link { pending: Vec::new(), queue: Vec::new(), answers: Vec::new(), last_login: None, refused: None, alive: None };
+        let name = || CString::new("Recorder.load").unwrap();
+        link.put_off(Job::Text(name(), vec![1, 0]));
+        link.put_off(Job::Float(CString::new("a").unwrap(), 1.0));
+        link.put_off(Job::Float(CString::new("a").unwrap(), 2.0));
+        link.put_off(Job::Text(name(), vec![2, 0]));
+        assert_eq!(link.queue.len(), 2);
+        assert!(matches!(&link.queue[0].1, Job::Float(_, v) if *v == 2.0));
+        assert!(matches!(&link.queue[1].1, Job::Text(_, t) if t[0] == 2));
     }
 }

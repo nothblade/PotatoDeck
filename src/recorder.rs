@@ -34,6 +34,9 @@ pub struct Recorder {
     since: Option<Instant>,
     /// Voicemeeter reports a pause.
     paused: bool,
+    /// The sample rate and the channels it records with (0: not known).
+    pub rate: f32,
+    pub channels: f32,
 }
 
 impl Recorder {
@@ -76,7 +79,7 @@ impl Recorder {
 
     /// The cassette was ejected (Command.Eject).
     pub fn eject(&mut self) {
-        *self = Recorder::default();
+        *self = Recorder { rate: self.rate, channels: self.channels, ..Recorder::default() };
     }
 
     /// Call on every tick with what Voicemeeter reports.
@@ -200,8 +203,9 @@ impl Recorder {
             g.fill(left, y, 1.0, 1.0, 0x7D8C9C, 1.0);
             g.fill(right, y, 1.0, 1.0, 0x343135, 1.0);
         }
-        g.text("48000 Hz", 1212.0, 211.0, 70.0, 16.0, 11.0, 0, 0xD8D8D8, LEFT);
-        g.text("2 Ch", 1288.0, 211.0, 46.0, 16.0, 11.0, 0, 0xD8D8D8, RIGHT);
+        let (rate, channels) = (if self.rate > 0.0 { self.rate } else { 48000.0 }, if self.channels > 0.0 { self.channels } else { 2.0 });
+        g.text(&format!("{rate:.0} Hz"), 1212.0, 211.0, 70.0, 16.0, 11.0, 0, 0xD8D8D8, LEFT);
+        g.text(&format!("{channels:.0} Ch"), 1288.0, 211.0, 46.0, 16.0, 11.0, 0, 0xD8D8D8, RIGHT);
         for (hx, hy) in [(1274.0, 222.0), (1218.0, 233.5), (1235.0, 231.0), (1311.5, 231.5), (1328.5, 233.5)] {
             g.circ(hx, hy, 2.4, 0x1D1C1E, 1.0);
         }

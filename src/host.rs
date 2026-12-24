@@ -13,9 +13,9 @@
 //! already under way always returns to code that exists.
 
 use std::ffi::{c_void, CStr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -28,7 +28,11 @@ use crate::vm::Vm;
 pub const WM_PICKED: u32 = WM_APP + 0x52;
 /// The deck's timer that looks whether a menu asked for has opened.
 pub const WAIT_TIMER: usize = 2;
-const WAIT: Duration = Duration::from_millis(1000);
+/// How long the original has to open a menu, and how often it is looked at after that. The deck's own
+/// menu comes when the original answered at once two times running: then it has handled the click.
+const WAIT: Duration = Duration::from_millis(850);
+const LOOK: Duration = Duration::from_millis(100);
+const PROMPT: u32 = 15;
 
 /// PotatoDeck's own entries in the original's main menu (its own numbers stay under 8000).
 pub const PICK_SETTINGS: usize = 0xDEC1;
@@ -40,13 +44,37 @@ type Track = unsafe extern "system" fn(HMENU, u32, i32, i32, i32, HWND, *const R
 static SLOT: AtomicUsize = AtomicUsize::new(0);
 static REAL: AtomicUsize = AtomicUsize::new(0);
 
-/// A menu asked for from the deck: where on the screen it shall open.
+/// Which menu of the original is asked for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Asked {
+    /// The main menu, which gets PotatoDeck's own entries.
+    Main,
+    /// The menu of a strip or of its sample rate.
+    Strip,
+    Other,
+}
+
+/// A menu asked for from the deck: where on the screen it shall open. It stays until the original opens
+/// a menu, or has shown that it does not.
 struct Wish {
     at: POINT,
-    main: bool,
-    until: Instant,
+    what: Asked,
+    /// How often in a row the original answered at once.
+    answered: u32,
 }
 static WISH: Mutex<Option<Wish>> = Mutex::new(None);
+
+/// The interface is locked ("Lock Graphic User Interface"), as far as it is known here: from the tick in
+/// the original's main menu, and from what was sent by the deck's own.
+static LOCKED: AtomicBool = AtomicBool::new(false);
+
+pub fn locked() -> bool {
+    LOCKED.load(Ordering::Relaxed)
+}
+
+pub fn set_locked(on: bool) {
+    LOCKED.store(on, Ordering::Relaxed);
+}
 
 /// The original's window, when clicks can be passed to it and its menus can be placed.
 pub unsafe fn ready(vm: Option<&Vm>) -> Option<HWND> {
@@ -67,35 +95,63 @@ pub unsafe fn click(target: HWND, right: bool, x: i32, y: i32) {
 }
 
 /// Has the original open the menu it shows for a click at (x, y) of its window, at the screen position
-/// `at`. `main`: it is the main menu, which gets PotatoDeck's own entries.
-pub unsafe fn open_menu(deck: HWND, target: HWND, right: bool, x: i32, y: i32, at: POINT, main: bool) {
-    *WISH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Wish { at, main, until: Instant::now() + WAIT });
+/// `at`.
+pub unsafe fn open_menu(deck: HWND, target: HWND, right: bool, x: i32, y: i32, at: POINT, what: Asked) {
+    {
+        let mut wish = WISH.lock().unwrap_or_else(|e| e.into_inner());
+        // The original is busy and has the last click still before it: a second one would close that menu.
+        if wish.is_some() {
+            return;
+        }
+        *wish = Some(Wish { at, what, answered: 0 });
+    }
     SetTimer(deck, WAIT_TIMER, WAIT.as_millis() as u32, None);
     click(target, right, x, y);
 }
 
-/// The time to wait for a menu is over. True when it was the main menu and it did not open: the deck
-/// then shows its own.
-pub fn missed() -> bool {
-    WISH.lock().unwrap_or_else(|e| e.into_inner()).take().is_some_and(|wish| wish.main)
+/// The time to wait for a menu is over. The menu that did not open, and where it was to be: the deck
+/// then shows something of its own. A click cannot be taken back, so while the original is busy with
+/// something else its menu may still come: then the deck looks again a little later.
+pub unsafe fn missed(deck: HWND, target: HWND) -> Option<(Asked, POINT)> {
+    let _ = KillTimer(deck, WAIT_TIMER);
+    if WISH.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        return None;
+    }
+    // Not under the lock: the original may be opening its menu just now.
+    let prompt = SendMessageTimeoutW(target, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, PROMPT, None).0 != 0;
+    let mut slot = WISH.lock().unwrap_or_else(|e| e.into_inner());
+    let wish = slot.as_mut()?;
+    wish.answered = if prompt { wish.answered + 1 } else { 0 };
+    if wish.answered < 2 && IsWindow(target).as_bool() {
+        SetTimer(deck, WAIT_TIMER, LOOK.as_millis() as u32, None);
+        return None;
+    }
+    slot.take().map(|wish| (wish.what, wish.at))
 }
 
 /// Stands in for `TrackPopupMenu` in the original. Runs on the original's own thread.
 unsafe extern "system" fn track(menu: HMENU, flags: u32, x: i32, y: i32, reserved: i32, owner: HWND, exclude: *const RECT) -> i32 {
     let real: Track = std::mem::transmute(REAL.load(Ordering::SeqCst));
-    // Never waits for the deck, and an old wish is not for this menu.
-    let wish = WISH.try_lock().ok().and_then(|mut wish| wish.take()).filter(|wish| wish.until >= Instant::now());
+    // The deck holds the lock only for a moment, never while it waits for this thread.
+    let wish = WISH.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(wish) = wish else { return real(menu, flags, x, y, reserved, owner, exclude) };
     let align = TPM_CENTERALIGN.0 | TPM_RIGHTALIGN.0 | TPM_VCENTERALIGN.0 | TPM_BOTTOMALIGN.0;
     let flags = flags & !align;
-    if !wish.main {
+    if wish.what != Asked::Main {
         return real(menu, flags, wish.at.x, wish.at.y, reserved, owner, std::ptr::null());
+    }
+    let tick = GetMenuState(menu, crate::menu::ID_LOCK as u32, MF_BYCOMMAND);
+    if tick != u32::MAX {
+        set_locked(tick & MF_CHECKED.0 != 0);
     }
     let ours = add_entries(menu);
     // The choice is asked for as the answer, so that PotatoDeck's entries never reach the original.
     let picked = real(menu, flags | TPM_RETURNCMD.0, wish.at.x, wish.at.y, reserved, owner, std::ptr::null());
     if ours {
         remove_entries(menu);
+    }
+    if picked == crate::menu::ID_LOCK as i32 {
+        set_locked(!locked());
     }
     let deck = crate::embed::deck();
     if picked > 0 && !deck.0.is_null() {
@@ -185,7 +241,7 @@ pub unsafe fn remove() {
     if slot != 0 {
         swap(slot, track as *const () as usize, REAL.load(Ordering::SeqCst));
     }
-    let _ = missed();
+    *WISH.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Where the import table of the program loaded at `base` keeps the address of `TrackPopupMenu`.

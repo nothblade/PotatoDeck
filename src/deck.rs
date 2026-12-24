@@ -100,7 +100,7 @@ struct Held {
     /// The mouse on the screen.
     mouse: POINT,
     /// The menu that opens (none: a plain click), and where on the screen.
-    menu: Option<(POINT, bool)>,
+    menu: Option<(POINT, host::Asked)>,
 }
 
 struct Drag {
@@ -108,6 +108,8 @@ struct Drag {
     /// Mouse Y and parameter value when the drag began (knobs), or grab offset from the knob centre (faders).
     y0: f32,
     v0: f32,
+    /// The gains a fader over several sub-mixes found when the drag began.
+    mixes: Vec<(usize, f32)>,
 }
 
 /// The parts of a frame that seldom change, each drawn anew only when it did (see `App::bake`).
@@ -175,7 +177,6 @@ struct App {
     apps: apps::Apps,
     // Header text, menu state, cassette recorder
     header: menu::Header,
-    menu: menu::MenuState,
     recorder: recorder::Recorder,
     /// The open panels of detailed compressor, gate and denoiser values.
     details: detail::Details,
@@ -193,6 +194,8 @@ struct App {
     /// A click to pass on when the button is released, and one that waits for the link.
     held: Option<Held>,
     waiting: Option<After>,
+    /// The audio file on its way to the recorder: shown on the cassette once Voicemeeter has taken it.
+    tape: Option<String>,
     /// Background picture and window size.
     theme: theme::Theme,
     /// The corner grip is being dragged: window width minus mouse X, and window height minus mouse Y, at the grab.
@@ -243,11 +246,13 @@ impl App {
 
     /// The parameters of the control being dragged. They are the user's until the button is up.
     fn held(&self) -> Vec<usize> {
-        let Some(wd) = self.drag.as_ref().and_then(|d| self.widgets.get(d.widget)) else { return Vec::new() };
+        let Some(drag) = &self.drag else { return Vec::new() };
+        let Some(wd) = self.widgets.get(drag.widget) else { return Vec::new() };
         match &wd.kind {
             Kind::Pad { strip, px, py } => vec![px[self.panel[*strip]], py[self.panel[*strip]]],
             Kind::Surround { py } => vec![wd.param, *py],
             // While SEL is on, the gains on the selected buses.
+            Kind::Fader { .. } if !drag.mixes.is_empty() => drag.mixes.iter().map(|m| m.0).collect(),
             Kind::Fader { .. } => self.fader_ids(wd),
             _ => vec![wd.param],
         }
@@ -378,15 +383,29 @@ impl App {
             self.out_rate = vm.get(&CString::new("Bus[0].device.sr").unwrap_or_default()).unwrap_or(0.0);
             self.header.refresh(&vm, &self.out_device, self.out_rate);
         }
-        // The names of the buses and the limiter types: one of them on every fourth look.
+        // How several selected sub-mixes move together: set in the original's System Settings at any time.
+        if self.ticks % 4 == 2 {
+            self.read_slider_mode();
+        }
+        // The names of the buses, the limiter types and what the recorder records with: one of them on
+        // every fourth look.
         if self.ticks % 4 == 0 {
-            match (self.ticks / 4 % 21) as usize {
+            match (self.ticks / 4 % 23) as usize {
+                21 => self.recorder.rate = vm.get_named("Recorder.samplerate").filter(|v| *v > 0.0).unwrap_or(self.out_rate),
+                22 => self.recorder.channels = vm.get_named("Recorder.Channel").unwrap_or(0.0),
                 k @ 0..=7 => self.bus_label[k] = vm.get_string(&format!("Bus[{k}].Label")),
                 k => {
                     let i = k - 8;
                     let name = if i < 8 { format!("Option.LimTypeIn[{i}]") } else { format!("Option.LimTypeOut[{}]", i - 8) };
-                    self.limit_type[i] = vm.get_named(&name).unwrap_or(0.0) > 0.5;
+                    if let Some(v) = vm.get_named(&name) {
+                        self.limit_type[i] = v > 0.5;
+                    }
                 }
+            }
+        }
+        if self.tape.is_some() {
+            if let Some(taken) = vm.answer("Recorder.load") {
+                self.load_answered(taken);
             }
         }
         if self.ticks % 3 == 0 {
@@ -439,6 +458,28 @@ impl App {
         // The cassette clock follows the transport state Voicemeeter reports.
         let (playing, recording, paused) = (self.val_named("Recorder.play") > 0.5, self.val_named("Recorder.record") > 0.5, self.val_named("Recorder.pause") > 0.5);
         self.recorder.tick(playing, recording, paused);
+    }
+
+    fn read_slider_mode(&mut self) {
+        // Nothing can be read during a new login: it stays as it was.
+        if let Some(v) = self.vm.as_ref().and_then(|vm| vm.get_named("Option.SliderMode")) {
+            self.relative = v > 0.5;
+        }
+    }
+
+    /// Voicemeeter took the audio file for its recorder, or refused it.
+    fn load_answered(&mut self, taken: bool) {
+        if let Some(path) = self.tape.take().filter(|_| taken) {
+            self.recorder.loaded(path);
+        }
+    }
+
+    /// The interface is locked, and this place belongs to what the original locks: everything but the
+    /// recorder (and here the header's buttons).
+    fn barred(&self, x: f32, y: f32) -> bool {
+        host::locked()
+            && !((1145.0..1451.0).contains(&x) && (100.0..285.0).contains(&y))
+            && !self.hit(x, y).is_some_and(|i| matches!(self.widgets[i].kind, Kind::Win(_) | Kind::Toggle { style: Tog::Vban, .. }))
     }
 
     /// The settings window, when open, shows place `panel` as it is now.
@@ -512,6 +553,9 @@ impl App {
         self.held = None;
         // What the wheel left to write goes out before the click changes anything.
         self.send(true);
+        if self.barred(x, y) {
+            return if y < HEADER_H && self.hit(x, y).is_none() { After::MoveWindow { x, y } } else { After::Nothing };
+        }
         // The application list takes its own clicks.
         if self.apps.down(x, y) {
             return After::Capture;
@@ -539,7 +583,7 @@ impl App {
                 if double {
                     self.set(wd.param, def);
                 } else {
-                    self.grab(Drag { widget: i, y0: y, v0: v });
+                    self.grab(i, y, v);
                     return After::Capture;
                 }
             }
@@ -548,7 +592,7 @@ impl App {
                 if double {
                     self.set_fader(&wd, 0.0, false);
                 } else {
-                    self.grab(Drag { widget: i, y0: y, v0: v });
+                    self.grab(i, y, v);
                     return After::Capture;
                 }
             }
@@ -568,7 +612,7 @@ impl App {
                 } else if self.ctrl {
                     self.limit_kind(wd.param);
                 } else {
-                    self.grab(Drag { widget: i, y0: y, v0: v });
+                    self.grab(i, y, v);
                     return After::Capture;
                 }
             }
@@ -577,7 +621,7 @@ impl App {
                     self.set(px[self.panel[strip]], 0.0);
                     self.set(py[self.panel[strip]], 0.0);
                 } else {
-                    self.grab(Drag { widget: i, y0: 0.0, v0: 0.0 });
+                    self.grab(i, 0.0, 0.0);
                     self.moved(x, y);
                     return After::Capture;
                 }
@@ -591,7 +635,7 @@ impl App {
                         vm.set(&CString::new(format!("Strip[{strip}].Mode")).unwrap_or_default(), 0.0);
                     }
                 } else {
-                    self.grab(Drag { widget: i, y0: 0.0, v0: 0.0 });
+                    self.grab(i, 0.0, 0.0);
                     self.moved(x, y);
                     return After::Capture;
                 }
@@ -604,9 +648,10 @@ impl App {
             Kind::Action { icon: Icon::Record } if self.val_named("Recorder.record") > 0.5 || self.val_named("Recorder.pause") > 0.5 => {
                 return After::OriginalClick { x: wd.x + wd.w / 2.0, y: wd.y + wd.h / 2.0 };
             }
-            Kind::Action { .. } => {
+            Kind::Action { icon } => {
                 if let Some(vm) = &self.vm {
-                    vm.fire(&self.params.names[wd.param]);
+                    let name = &self.params.names[wd.param];
+                    if matches!(icon, Icon::Rewind | Icon::Forward) { vm.fire(name) } else { vm.press(name) }
                 }
             }
             // The original opens its dialog over its own window at these places (measured).
@@ -639,10 +684,15 @@ impl App {
         self.details.up();
     }
 
-    fn grab(&mut self, drag: Drag) {
-        self.hot = drag.widget;
+    fn grab(&mut self, widget: usize, y0: f32, v0: f32) {
+        let wd = &self.widgets[widget];
+        let mixes = match wd.kind {
+            Kind::Fader { .. } => self.fader_ids(wd).into_iter().map(|id| (id, self.val(id))).collect(),
+            _ => Vec::new(),
+        };
+        self.hot = widget;
         self.aim = None;
-        self.drag = Some(drag);
+        self.drag = Some(Drag { widget, y0, v0, mixes });
     }
 
     /// Something follows the mouse.
@@ -664,7 +714,14 @@ impl App {
             }
             // Measured fader law (layout::fader_y / fader_db) and INTELLIPAN handle travel.
             Kind::Fader { zero_y, px_db, .. } => {
-                self.set_fader(&wd, fader_db(zero_y, px_db, fader_y(zero_y, px_db, v0) + (y - y0)), true);
+                let v = fader_db(zero_y, px_db, fader_y(zero_y, px_db, v0) + (y - y0));
+                if !self.relative || d.mixes.len() < 2 {
+                    return self.set_fader(&wd, v, true);
+                }
+                // From where each sub-mix was at the start, so that the end of the scale costs no distance.
+                for (id, start) in d.mixes.clone() {
+                    self.follow(id, ((start + v - v0).clamp(GAIN_MIN, GAIN_MAX) * 10.0).round() / 10.0);
+                }
             }
             // A bare click on a meter changes nothing: the limit follows the mouse once it has moved.
             Kind::Limit { strip, top, h } => {
@@ -688,6 +745,9 @@ impl App {
     }
 
     fn wheel(&mut self, x: f32, y: f32, notches: f32) {
+        if self.barred(x, y) {
+            return;
+        }
         if self.details.at(x, y).is_some() {
             return self.details.wheel(x, y, notches);
         }
@@ -723,6 +783,10 @@ impl App {
     fn right(&mut self, x: f32, y: f32) -> After {
         self.held = None;
         self.send(true);
+        // The two views of the first virtual input are the deck's own: they switch also while locked.
+        if self.barred(x, y) && !(x >= VIRT_COLUMN.0 && x < 1133.0 && (105.0..490.0).contains(&y)) {
+            return After::Nothing;
+        }
         if self.details.at(x, y).is_some() {
             return match self.details.right(x, y) {
                 Some((which, text, (x, y))) => After::Value { x: x + 30.0, y, text, tag: EDIT_DETAIL + which },
@@ -862,7 +926,7 @@ impl App {
     /// A click on a SEL button: this bus alone, or none when it already was the only one. With Ctrl it is
     /// added or taken away.
     fn select(&mut self, id: usize) {
-        self.relative = self.vm.as_ref().and_then(|vm| vm.get_named("Option.SliderMode")).unwrap_or(0.0) > 0.5;
+        self.read_slider_mode();
         let on = self.val(id) > 0.5;
         let others: Vec<usize> = self.sel.iter().copied().filter(|&other| other != id && self.val(other) > 0.5).collect();
         if self.ctrl {
@@ -1148,6 +1212,8 @@ impl App {
         if !self.live {
             let note = if self.vm.is_none() { "Voicemeeter Remote API not found" } else { "Voicemeeter is not running" };
             g.text(note, 360.0, 12.0, 640.0, 24.0, 15.0, BOLD, RED, CENTER);
+        } else if host::locked() {
+            g.text("Interface locked (Menu: Lock Graphic User Interface)", 360.0, 12.0, 640.0, 24.0, 15.0, BOLD, YELLOW, CENTER);
         } else {
             // The faint banner in the middle of the header (drawn like the original's, in the darker header tone).
             let mark = 0x2E3E4D;
@@ -1571,7 +1637,6 @@ pub(crate) unsafe fn run() -> Result<()> {
         out_rate: 0.0,
         apps: apps::Apps::start(),
         header: menu::Header::default(),
-        menu: menu::MenuState::default(),
         recorder: recorder::Recorder::new(),
         details: detail::Details::default(),
         ctrl: false,
@@ -1583,6 +1648,7 @@ pub(crate) unsafe fn run() -> Result<()> {
         limit_type: [false; 13],
         held: None,
         waiting: None,
+        tape: None,
         theme,
         resize: None,
         started: Instant::now(),
@@ -1765,12 +1831,12 @@ unsafe fn device_menu(hwnd: HWND, vm: &Vm, target: &str, output: bool, original:
 }
 
 /// Passes a click to the original at this place of the 1645x770 units, now. `menu`: it opens a menu
-/// there, which shall appear at this screen position (and whether it is the main menu).
-unsafe fn pass_on(hwnd: HWND, vm: Option<&Vm>, x: f32, y: f32, right: bool, menu: Option<(POINT, bool)>) {
+/// there, which shall appear at this screen position.
+unsafe fn pass_on(hwnd: HWND, vm: Option<&Vm>, x: f32, y: f32, right: bool, menu: Option<(POINT, host::Asked)>) {
     let Some(target) = host::ready(vm) else { return };
     let (x, y) = (x.round() as i32, y.round() as i32);
     match menu {
-        Some((at, main)) => host::open_menu(hwnd, target, right, x, y, at, main),
+        Some((at, what)) => host::open_menu(hwnd, target, right, x, y, at, what),
         None => host::click(target, right, x, y),
     }
 }
@@ -1795,7 +1861,7 @@ unsafe fn show_now(hwnd: HWND) {
 /// Carries out what a click left to do, with nothing of the `App` borrowed (see `After`).
 unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
     let vm = cell.try_borrow().ok().and_then(|app| app.vm);
-    let hold = |right: bool, x: f32, y: f32, menu: Option<(POINT, bool)>| {
+    let hold = |right: bool, x: f32, y: f32, menu: Option<(POINT, host::Asked)>| {
         let mut mouse = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut mouse);
@@ -1815,13 +1881,14 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
     };
     match after {
         After::Nothing => {}
-        After::OriginalMenu { x, y } => hold(true, x, y, Some((on_screen(x, y), false))),
+        After::OriginalMenu { x, y } => hold(true, x, y, Some((on_screen(x, y), host::Asked::Strip))),
         After::OriginalClick { x, y } => {
             if host::ready(vm.as_ref()).is_some() {
                 hold(false, x, y, None);
             } else if let Some(vm) = vm.filter(|_| y > 250.0) {
-                // The record button, without the original's window.
-                vm.set_named("Recorder.pause", 1.0);
+                // The record button, without the original's window: a pause, or on again after one.
+                let paused = cell.try_borrow().is_ok_and(|app| app.val_named("Recorder.pause") > 0.5);
+                vm.set_named("Recorder.pause", if paused { 0.0 } else { 1.0 });
             }
         }
         After::VbanChat => menu::vban_chat(vm.as_ref()),
@@ -1857,8 +1924,8 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
                     }
                 }
                 // The original's menus on "EQUALIZER" and on the line with the sample rate, under the name.
-                menu::Virtual::Strip => pass_on(hwnd, vm.as_ref(), VIRT_EQ_X[k] + 18.0, 112.0, true, Some((at, false))),
-                menu::Virtual::Latency => pass_on(hwnd, vm.as_ref(), [850.0, 960.0, 1070.0][k], 86.0, true, Some((at, false))),
+                menu::Virtual::Strip => pass_on(hwnd, vm.as_ref(), VIRT_EQ_X[k] + 18.0, 112.0, true, Some((at, host::Asked::Strip))),
+                menu::Virtual::Latency => pass_on(hwnd, vm.as_ref(), [850.0, 960.0, 1070.0][k], 86.0, true, Some((at, host::Asked::Strip))),
             }
         }
         After::Capture => {
@@ -1884,7 +1951,7 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
                     menu::forward(target, menu::ID_ABOUT);
                 }
             } else if (314.0..332.0).contains(&x) && (12.0..29.0).contains(&y) {
-                pass_on(hwnd, vm.as_ref(), 323.0, 20.0, false, Some((on_screen(314.0, 30.0), false)));
+                pass_on(hwnd, vm.as_ref(), 323.0, 20.0, false, Some((on_screen(314.0, 30.0), host::Asked::Other)));
             }
         }
         After::Minimize => {
@@ -1904,21 +1971,23 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
         After::Cassette => {
             let (Some(vm), Ok(dir)) = (vm, cell.try_borrow().map(|app| app.recorder.dir())) else { return };
             if let Some(path) = recorder::Recorder::pick(hwnd, &dir) {
-                if vm.set_string("Recorder.load", &path) {
-                    if let Ok(mut app) = cell.try_borrow_mut() {
-                        app.recorder.loaded(path);
+                let taken = vm.set_string("Recorder.load", &path);
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.tape = Some(path);
+                    // Not sent yet: the answer comes in `tick`.
+                    if let Some(taken) = taken {
+                        app.load_answered(taken);
                     }
                 }
             }
         }
         // Inside the mixer: its own main menu, with its own ticks, under this Menu button.
-        After::MainMenu { x, y } if host::ready(vm.as_ref()).is_some() => hold(false, 1503.0, 24.0, Some((on_screen(x, y), true))),
+        After::MainMenu { x, y } if host::ready(vm.as_ref()).is_some() => hold(false, 1503.0, 24.0, Some((on_screen(x, y), host::Asked::Main))),
         After::MainMenu { x, y } | After::OwnMenu { x, y } => {
-            let Ok(mut state) = cell.try_borrow().map(|app| menu::MenuState { lines: app.theme.lines, bright: app.theme.bright, image: app.theme.has_image(), ..app.menu }) else { return };
+            let Ok(state) = cell.try_borrow().map(|app| menu::MenuState { lines: app.theme.lines, bright: app.theme.bright, image: app.theme.has_image() }) else { return };
             let z = zoom_of(hwnd);
-            let done = menu::main_menu(hwnd, vm.as_ref(), &mut state, x * z, y * z);
+            let done = menu::main_menu(hwnd, vm.as_ref(), &state, x * z, y * z);
             if let Ok(mut app) = cell.try_borrow_mut() {
-                app.menu = state;
                 if done == menu::Done::Ejected {
                     app.recorder.eject();
                 }
@@ -2013,8 +2082,8 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
                 Some(1) => vm.set_named(&format!("Fx.{fx}.On"), 0.0),
                 Some(3) => vm.set_named(&format!("Fx.{fx}.AB"), 0.0),
                 Some(4) => vm.set_named(&format!("Fx.{fx}.AB"), 1.0),
-                _ => false,
-            };
+                _ => {}
+            }
         }
         After::Device { target, output, x, y, at } => {
             let Some(vm) = vm else { return };
@@ -2035,7 +2104,7 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
                     let (x, y) = if output { [(1160.0, 23.0), (1193.0, 23.0), (1226.0, 23.0), (1193.0, 68.0), (1226.0, 68.0)][k.min(4)] } else { (STRIP_X[k.min(4)] + 61.0, 77.0) };
                     pass_on(hwnd, Some(&vm), x, y, false, None);
                 }
-                Listed::Strip => pass_on(hwnd, Some(&vm), STRIP_X[k.min(4)] + 76.0, 114.0, true, Some((there, false))),
+                Listed::Strip => pass_on(hwnd, Some(&vm), STRIP_X[k.min(4)] + 76.0, 114.0, true, Some((there, host::Asked::Strip))),
             }
         }
     }
@@ -2111,7 +2180,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                     let _ = GetCursorPos(&mut mouse);
                     if (mouse.x - held.mouse.x).abs() < 30 && (mouse.y - held.mouse.y).abs() < 30 {
                         let vm = cell.try_borrow().ok().and_then(|app| app.vm);
-                        pass_on(hwnd, vm.as_ref(), held.x, held.y, held.menu.is_some_and(|(_, main)| !main), held.menu);
+                        pass_on(hwnd, vm.as_ref(), held.x, held.y, held.menu.is_some_and(|(_, what)| what != host::Asked::Main), held.menu);
                     }
                 }
                 if msg == WM_RBUTTONUP {
@@ -2216,10 +2285,13 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
         }
         // The original's menu had its time to open. The main menu that did not come is shown from here.
         WM_TIMER if wparam.0 == host::WAIT_TIMER => {
-            let _ = KillTimer(hwnd, host::WAIT_TIMER);
-            if host::missed() {
-                embed::note("the original's main menu did not open: PotatoDeck's own is shown");
-                run_after(hwnd, cell, After::OwnMenu { x: 1462.0, y: 36.0 });
+            match host::missed(hwnd, embed::parent()) {
+                Some((host::Asked::Main, _)) => {
+                    embed::note("the original's main menu did not open: PotatoDeck's own is shown");
+                    run_after(hwnd, cell, After::OwnMenu { x: 1462.0, y: 36.0 });
+                }
+                Some((host::Asked::Strip, at)) => menu::no_menu(hwnd, at),
+                _ => {}
             }
         }
         // An entry of the original's main menu was chosen.
