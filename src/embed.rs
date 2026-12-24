@@ -86,8 +86,7 @@ pub fn testing() -> bool {
 }
 
 /// Clicks and menu commands measured on the original mixer may be posted to the host's window: it has
-/// the mixer's window class and its client area still has the measured width (the deck did not make it
-/// smaller or larger), so the measured positions are where they were measured.
+/// the mixer's window class.
 pub unsafe fn measured_host() -> bool {
     // The mixer does not scale its interface with its window: it draws at the measured size whatever
     // size the deck gave the window, so the measured positions hold at every size.
@@ -220,6 +219,7 @@ pub unsafe fn cover(deck: HWND) {
 /// resizing changed (clip styles, window size), and the host is asked to paint itself again.
 /// Only called on the deck's own thread, after the deck's window is gone.
 pub unsafe fn leave() {
+    crate::host::remove();
     let host = parent();
     if host.0.is_null() || !IsWindow(host).as_bool() {
         return;

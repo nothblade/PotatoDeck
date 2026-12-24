@@ -6,9 +6,11 @@
 
 mod apps;
 mod deck;
+mod detail;
 mod draw;
 mod embed;
 mod eq;
+mod host;
 mod layout;
 mod menu;
 mod mirror;

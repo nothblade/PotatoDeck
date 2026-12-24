@@ -1,14 +1,16 @@
 //! The header: the main menu, the "?", settings and VBAN buttons, and the "48kHz | 512 / 11 ms" text.
 //!
-//! The menu is a copy of the Voicemeeter Potato 3.1.3.0 main menu: same entries, same order, same captions.
+//! Inside the mixer the Menu button opens the mixer's own main menu, with its own ticks (host.rs). The
+//! menu here is for the standalone program, for another version, and for when that menu did not open.
+//!
+//! It is a copy of the Voicemeeter Potato 3.1.3.0 main menu: same entries, same order, same captions.
 //! Each entry works in one of three ways:
 //!  * through the Voicemeeter Remote API (`Command.*`), when the API has a command for it;
 //!  * by forwarding the menu command to the running Voicemeeter window, for entries that only open one of
 //!    Voicemeeter's own dialogs (the dialog then opens in Voicemeeter itself). The command numbers were
 //!    read from the 3.1.3.0 menu, so this is only done when exactly that version is running;
-//!  * the on/off options (System Tray, Run on Windows Startup ...): when the menu opens, Voicemeeter's own menu is
-//!    read (mirror.rs) for their ticks and command numbers, and a chosen option is sent to Voicemeeter as that
-//!    command. When its menu cannot be read they are shown greyed.
+//!  * the on/off options (System Tray, Run on Windows Startup ...) are forwarded the same way. Whether they
+//!    are on now cannot be read from outside, so they are marked "(on/off)" and carry no tick.
 
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, WPARAM};
@@ -20,7 +22,6 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::draw::*;
-use crate::mirror::Item;
 use crate::vm::Vm;
 
 /// The version whose menu command numbers and button positions are used for forwarding.
@@ -28,21 +29,36 @@ const KNOWN_VERSION: u32 = 0x0301_0300;
 const ORIGINAL_CLASS: PCWSTR = w!("VBCABLE0Voicemeeter0MainWindow0");
 
 // Menu command numbers of Voicemeeter Potato 3.1.3.0 (read from its menu with GetMenuItemID).
+const ID_CONTEXT_HELP: usize = 50;
+const ID_SCENE_ON_START: usize = 51;
 const ID_PRESET_SCENE: usize = 52;
+const ID_WINDOWS_STARTUP: usize = 53;
 const ID_MIDI_VBAN: usize = 54;
 const ID_GRAPHIC_EQ: usize = 55;
 const ID_GAIN_MATRIX: usize = 56;
+const ID_MACRO_ON_START: usize = 57;
+const ID_STREAMER_ON_START: usize = 58;
+const ID_ALWAYS_VISIBLE: usize = 59;
+const ID_SYSTEM_TRAY: usize = 60;
+const ID_SHOW_ON_START: usize = 61;
+/// The first of the seven keyboard hooks, 62 to 68.
+const ID_HOOKS: usize = 62;
+const ID_AUTO_RESTART_ALL: usize = 69;
 const ID_SYSTEM_SETTINGS: usize = 77;
 const ID_TAPE_OPTIONS: usize = 81;
 const ID_MIDI_MAPPING: usize = 82;
+pub const ID_EJECT: usize = 83;
 const ID_VBAN_OPTIONS: usize = 84;
+const ID_AUTO_RESTART_A1: usize = 85;
+const ID_LIMIT_REMOTE: usize = 86;
+const ID_LOAD_ON_START: usize = 88;
+const ID_VBAN_CHAT: usize = 185;
 const ID_AUDIO_MAP: usize = 186;
-const ID_ABOUT: usize = 502;
+pub const ID_ABOUT: usize = 502;
 const ID_ONLINE_HELP: usize = 503;
 const ID_DRIVER_CHECK: usize = 505;
 const ID_VAIO_LICENSE: usize = 508;
-/// The entry that shows the settings file loaded at start-up (its caption is the file name).
-const ID_STARTUP_FILE: u32 = 89;
+/// The entry that shows the settings file loaded at start-up; the original greys it too.
 const STARTUP_FILE: &str = "VoiceMeeterPotatoDefault.xml";
 const LOCK_CAPTION: &str = "Lock Graphic User Interface";
 
@@ -51,7 +67,7 @@ const LOCK_CAPTION: &str = "Lock Graphic User Interface";
 #[allow(dead_code)]
 enum Act {
     Sep,
-    /// Not possible from outside Voicemeeter: shown greyed.
+    /// Only shows something: greyed, as in the original.
     Grey,
     /// Remote API: write 1 to this parameter.
     Command(&'static str),
@@ -66,6 +82,8 @@ enum Act {
     Eject,
     /// Forwarded to the Voicemeeter window as a menu command.
     Forward(usize),
+    /// The same for an on/off option, whose state is not known here.
+    Switch(usize),
     /// A Windows settings page, opened directly (file, arguments).
     Shell(&'static str, &'static str),
     Sub(&'static [(&'static str, Act)]),
@@ -92,13 +110,13 @@ const TOOLS: &[(&str, Act)] = &[
 ];
 
 const HOOKS: &[(&str, Act)] = &[
-    ("Hook Volume Keys (For Level Output A1)", Act::Grey),
-    ("Hook Volume Keys (For Level Output A2)", Act::Grey),
-    ("Hook Volume Keys (For Level Input #1)", Act::Grey),
-    ("Hook Ctrl+F10,F11,F12 (For Level Output A1)", Act::Grey),
-    ("Hook Ctrl+F10,F11,F12 (For Level Output A2)", Act::Grey),
-    ("Hook Ctrl+F10,F11,F12 (For Level Input #1)", Act::Grey),
-    ("Hook F5,F6 and F8 (For PLAY, STOP and REC)", Act::Grey),
+    ("Hook Volume Keys (For Level Output A1)", Act::Switch(ID_HOOKS)),
+    ("Hook Volume Keys (For Level Output A2)", Act::Switch(ID_HOOKS + 1)),
+    ("Hook Volume Keys (For Level Input #1)", Act::Switch(ID_HOOKS + 2)),
+    ("Hook Ctrl+F10,F11,F12 (For Level Output A1)", Act::Switch(ID_HOOKS + 3)),
+    ("Hook Ctrl+F10,F11,F12 (For Level Output A2)", Act::Switch(ID_HOOKS + 4)),
+    ("Hook Ctrl+F10,F11,F12 (For Level Input #1)", Act::Switch(ID_HOOKS + 5)),
+    ("Hook F5,F6 and F8 (For PLAY, STOP and REC)", Act::Switch(ID_HOOKS + 6)),
 ];
 
 const WINDOWS_AUDIO: &[(&str, Act)] = &[
@@ -116,32 +134,32 @@ const MENU: &[(&str, Act)] = &[
     ("PotatoDeck settings...", Act::Panels),
     ("", Act::Sep),
     ("Restart Audio Engine\t[CTL+R]", Act::Command("Command.Restart")),
-    ("Auto Restart Audio Engine (A1 Device)", Act::Grey),
-    ("Auto Restart Audio Engine (All Device)", Act::Grey),
+    ("Auto Restart Audio Engine (A1 Device)", Act::Switch(ID_AUTO_RESTART_A1)),
+    ("Auto Restart Audio Engine (All Device)", Act::Switch(ID_AUTO_RESTART_ALL)),
     ("Eject Cassette (release audio file)", Act::Eject),
     ("", Act::Sep),
     ("Load Settings...", Act::Load),
-    ("Load Settings on Startup:", Act::Grey),
+    ("Load Settings on Startup:", Act::Forward(ID_LOAD_ON_START)),
     (STARTUP_FILE, Act::Grey),
     ("Save Settings...", Act::Save),
     ("", Act::Sep),
     ("Reset Settings (Re-Initialization)", Act::Reset),
     ("", Act::Sep),
-    ("System Tray", Act::Grey),
-    ("Run on Windows Startup", Act::Grey),
-    ("Show App On Startup", Act::Grey),
-    ("Set as Always Visible", Act::Grey),
+    ("System Tray", Act::Switch(ID_SYSTEM_TRAY)),
+    ("Run on Windows Startup", Act::Switch(ID_WINDOWS_STARTUP)),
+    ("Show App On Startup", Act::Switch(ID_SHOW_ON_START)),
+    ("Set as Always Visible", Act::Switch(ID_ALWAYS_VISIBLE)),
     (LOCK_CAPTION, Act::Lock),
     ("", Act::Sep),
-    ("Run MacroButtons on Voicemeeter start", Act::Grey),
-    ("Run Streamer View on Voicemeeter start", Act::Grey),
+    ("Run MacroButtons on Voicemeeter start", Act::Switch(ID_MACRO_ON_START)),
+    ("Run Streamer View on Voicemeeter start", Act::Switch(ID_STREAMER_ON_START)),
     ("Run other Voicemeeter tools...", Act::Sub(TOOLS)),
     ("", Act::Sep),
     ("Shortcut Key (Hook)...", Act::Sub(HOOKS)),
-    ("Limit Remote Gain to 0 dBfs", Act::Grey),
+    ("Limit Remote Gain to 0 dBfs", Act::Switch(ID_LIMIT_REMOTE)),
     ("", Act::Sep),
-    ("Show Contextual Help In Caption", Act::Grey),
-    ("Show Preset Scene On Startup", Act::Grey),
+    ("Show Contextual Help In Caption", Act::Switch(ID_CONTEXT_HELP)),
+    ("Show Preset Scene On Startup", Act::Switch(ID_SCENE_ON_START)),
     ("Preset Scene...\t[CTRL+4]", Act::Forward(ID_PRESET_SCENE)),
     ("System Settings...\t[CTRL+',']", Act::Forward(ID_SYSTEM_SETTINGS)),
     ("Tape Recorder Options...\t[CTRL+5]", Act::Forward(ID_TAPE_OPTIONS)),
@@ -192,14 +210,17 @@ pub struct MenuState {
 
 /// The running Voicemeeter main window, only when it is the version the command numbers were read from.
 pub unsafe fn original(vm: Option<&Vm>) -> Option<HWND> {
+    // Inside the host the original's window is the deck's own parent: nothing is searched for. Only
+    // when that window is the mixer's (by its class); otherwise the callers use their own fallbacks.
+    // The version is read from the program file itself, so nothing here waits for the Remote API.
+    if crate::embed::on() {
+        static KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let known = *KNOWN.get_or_init(|| std::env::current_exe().is_ok_and(|exe| crate::apps::version_string(&exe.to_string_lossy(), "FileVersion").replace(' ', "") == "3,1,3,0"));
+        let known = known || vm.and_then(|vm| vm.version()) == Some(KNOWN_VERSION);
+        return (known && crate::embed::measured_host()).then(crate::embed::parent);
+    }
     if vm?.version()? != KNOWN_VERSION {
         return None;
-    }
-    // Inside the host the original's window is the deck's own parent: nothing is searched for. Only
-    // when that window is the mixer's (by its class) and still has the width the positions were
-    // measured at; otherwise the callers use their own fallbacks.
-    if crate::embed::on() {
-        return crate::embed::measured_host().then(crate::embed::parent);
     }
     FindWindowW(ORIGINAL_CLASS, PCWSTR::null()).ok().filter(|h| !h.0.is_null())
 }
@@ -211,7 +232,7 @@ unsafe fn let_forward(target: HWND) {
     let _ = AllowSetForegroundWindow(pid);
 }
 
-unsafe fn forward(target: HWND, id: usize) {
+pub unsafe fn forward(target: HWND, id: usize) {
     // Inside the host its window is in front already and opens its dialogs in front by itself.
     if crate::embed::on() {
         let _ = PostMessageW(target, WM_COMMAND, WPARAM(id), LPARAM(0));
@@ -313,45 +334,32 @@ unsafe fn bring_dialog(target: HWND) {
     }
 }
 
-/// `theirs`: the entries of Voicemeeter's own main menu as they are right now (empty when they could not be
-/// read). An entry found there by its caption takes its tick from it, and an option the Remote API cannot
-/// reach (`Act::Grey`) becomes that entry's menu command.
-unsafe fn build(items: &'static [(&'static str, Act)], acts: &mut Vec<Act>, can_forward: bool, live: bool, state: &MenuState, theirs: &[Item]) -> Option<HMENU> {
+unsafe fn build(items: &'static [(&'static str, Act)], acts: &mut Vec<Act>, can_forward: bool, live: bool, state: &MenuState) -> Option<HMENU> {
     let menu = CreatePopupMenu().ok()?;
     for (caption, act) in items {
-        let their = theirs.iter().find(|t| t.text == *caption);
-        // The settings file loaded at start-up is named by the entry itself.
-        let startup_file = theirs.iter().find(|t| t.id == ID_STARTUP_FILE).filter(|_| *caption == STARTUP_FILE);
-        let text = HSTRING::from(startup_file.map_or(*caption, |t| t.text.as_str()));
+        let text = if matches!(act, Act::Switch(_)) { HSTRING::from(format!("{caption}  (on/off)")) } else { HSTRING::from(*caption) };
         match act {
             Act::Sep => {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             }
             Act::Sub(children) => {
-                if let Some(sub) = build(children, acts, can_forward, live, state, theirs) {
+                if let Some(sub) = build(children, acts, can_forward, live, state) {
                     let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &text);
                 }
             }
             _ => {
-                let act = match (act, their) {
-                    (Act::Grey, Some(t)) if t.usable() => Act::Forward(t.id as usize),
-                    _ => *act,
-                };
                 let enabled = match act {
                     Act::Grey => false,
-                    Act::Forward(_) => can_forward,
+                    Act::Forward(_) | Act::Switch(_) => can_forward,
                     Act::NoImage => state.image,
                     Act::Shell(..) | Act::CloseDeck | Act::Image | Act::ResetSize | Act::OutlineColor | Act::TextColor | Act::ResetColors | Act::Lines(_) | Act::Bright(_) | Act::Panels => true,
                     _ => live,
                 };
                 let mut flags = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
-                if matches!(act, Act::Lines(n) if n == state.lines) || matches!(act, Act::Bright(n) if n == state.bright) {
+                if matches!(act, Act::Lines(n) if *n == state.lines) || matches!(act, Act::Bright(n) if *n == state.bright) || (matches!(act, Act::Lock) && state.locked) {
                     flags |= MF_CHECKED;
                 }
-                if (matches!(act, Act::Lock) && state.locked) || (!matches!(act, Act::Lock) && their.is_some_and(|t| t.checked())) {
-                    flags |= MF_CHECKED;
-                }
-                acts.push(act);
+                acts.push(*act);
                 let _ = AppendMenuW(menu, flags, acts.len(), &text);
             }
         }
@@ -364,13 +372,7 @@ pub unsafe fn main_menu(hwnd: HWND, vm: Option<&Vm>, state: &mut MenuState, x: f
     let live = vm.is_some_and(|v| v.kind().is_some());
     let target = original(vm);
     let mut acts = Vec::new();
-    // Voicemeeter's own menu as it is now: which options are ticked, and their command numbers.
-    // Not read from the Voicemeeter window any more: opening its menu to copy it flashed on screen.
-    let theirs: Vec<Item> = Vec::new();
-    if let Some(lock) = theirs.iter().find(|t| t.text == LOCK_CAPTION) {
-        state.locked = lock.checked();
-    }
-    let Some(menu) = build(MENU, &mut acts, target.is_some(), live, state, &theirs) else { return Done::Nothing };
+    let Some(menu) = build(MENU, &mut acts, target.is_some(), live, state) else { return Done::Nothing };
     let mut pt = POINT { x: x as i32, y: y as i32 };
     let _ = ClientToScreen(hwnd, &mut pt);
     let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, None).0;
@@ -390,7 +392,7 @@ pub unsafe fn main_menu(hwnd: HWND, vm: Option<&Vm>, state: &mut MenuState, x: f
         (Act::NoImage, _) => return Done::ClearImage,
         (Act::ResetSize, _) => return Done::ResetSize,
         (Act::Shell(file, args), _) => shell(hwnd, file, args),
-        (Act::Forward(id), _) => {
+        (Act::Forward(id) | Act::Switch(id), _) => {
             if let Some(target) = target {
                 forward(target, id);
             }
@@ -466,6 +468,65 @@ pub unsafe fn vban(vm: Option<&Vm>) {
     }
 }
 
+/// A right click on the VBAN button: the original opens its VBAN Chat window.
+pub unsafe fn vban_chat(vm: Option<&Vm>) {
+    match (original(vm), vm) {
+        (Some(target), _) => forward(target, ID_VBAN_CHAT),
+        (None, Some(vm)) => {
+            vm.set_named("Command.DialogShow.VBANCHAT", 1.0);
+        }
+        _ => {}
+    }
+}
+
+/// A right click on the cassette: the original opens its "Recorder Options".
+pub unsafe fn tape_options(vm: Option<&Vm>) {
+    match original(vm) {
+        Some(target) => forward(target, ID_TAPE_OPTIONS),
+        None => show_original(vm),
+    }
+}
+
+/// The names of a virtual input's sixteen multichannel modes (`Strip[i].Mode` 0 to 15), as the original's
+/// menu shows them.
+const PAN_MODES: [&str; 16] = [
+    "Normal", "MONO", "Repeat Mono", "Repeat Stereo", "Mix-Down A", "Mix-Down B", "UP-MIX TV", "UP-MIX 2.1", "UP-MIX 4.1", "UP-MIX 6.1", "LEFT Only", "RIGHT Only", "CENTER Only", "LFE Only", "REAR LEFT Only", "REAR RIGHT Only",
+];
+
+/// What was chosen in the menu of a virtual input's name.
+pub enum Virtual {
+    Nothing,
+    Rename,
+    Mode(usize),
+    /// The original's own menu of the strip, and of its sample rate and latency.
+    Strip,
+    Latency,
+}
+
+/// The menu of a virtual input's name, at a screen position. `mode`: its multichannel mode now.
+/// `original`: the original's own menus can be opened.
+pub unsafe fn virtual_menu(hwnd: HWND, at: POINT, mode: Option<usize>, original: bool) -> Virtual {
+    let (Ok(menu), Ok(modes)) = (CreatePopupMenu(), CreatePopupMenu()) else { return Virtual::Nothing };
+    for (k, name) in PAN_MODES.iter().enumerate() {
+        let _ = AppendMenuW(modes, if mode == Some(k) { MF_STRING | MF_CHECKED } else { MF_STRING }, 100 + k, &HSTRING::from(*name));
+    }
+    let theirs = if original { MF_STRING } else { MF_STRING | MF_GRAYED };
+    let _ = AppendMenuW(menu, MF_STRING, 1, w!("Rename..."));
+    let _ = AppendMenuW(menu, MF_POPUP, modes.0 as usize, w!("Multichannel mode"));
+    let _ = AppendMenuW(menu, theirs, 2, w!("Sample rate and latency..."));
+    let _ = AppendMenuW(menu, theirs, 3, w!("Strip menu (reset, copy, paste, save, load)..."));
+    let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, hwnd, None).0;
+    // Its submenu goes with it.
+    let _ = DestroyMenu(menu);
+    match picked {
+        1 => Virtual::Rename,
+        2 => Virtual::Latency,
+        3 => Virtual::Strip,
+        100..=115 => Virtual::Mode(picked as usize - 100),
+        _ => Virtual::Nothing,
+    }
+}
+
 /// Fallback when the dialog cannot be opened directly: bring the Voicemeeter window forward.
 fn show_original(vm: Option<&Vm>) {
     if let Some(vm) = vm {
@@ -477,9 +538,9 @@ unsafe fn shell(hwnd: HWND, file: &str, args: &str) {
     ShellExecuteW(hwnd, w!("open"), &HSTRING::from(file), &HSTRING::from(args), PCWSTR::null(), SW_SHOWNORMAL);
 }
 
-const SETTINGS_FILTER: &str = "Voicemeeter settings (*.xml)\0*.xml\0All files (*.*)\0*.*\0";
+pub const SETTINGS_FILTER: &str = "Voicemeeter settings (*.xml)\0*.xml\0All files (*.*)\0*.*\0";
 
-fn settings_dir() -> String {
+pub fn settings_dir() -> String {
     std::env::var("USERPROFILE").map(|home| format!(r"{home}\Documents\Voicemeeter")).unwrap_or_default()
 }
 

@@ -20,7 +20,7 @@
 //!  * it never logs out when the deck goes away.
 
 use std::ffi::{c_char, CStr, CString};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -123,9 +123,14 @@ struct Link {
     /// A parameter Voicemeeter refuses to change even over a fresh login (a locked or limited control),
     /// and when that was found: further writes to it do not cause another login for a while.
     refused: Option<(CString, Instant)>,
+    /// When something last showed that Voicemeeter serves this client (see `alive`).
+    alive: Option<Instant>,
 }
 
-static LINK: Mutex<Link> = Mutex::new(Link { pending: Vec::new(), queue: Vec::new(), last_login: None, refused: None });
+static LINK: Mutex<Link> = Mutex::new(Link { pending: Vec::new(), queue: Vec::new(), last_login: None, refused: None, alive: None });
+/// Voicemeeter's type and version as last read, for the moments when nothing can be asked (0: never read).
+static KIND: AtomicU32 = AtomicU32::new(0);
+static VERSION: AtomicU32 = AtomicU32::new(0);
 /// A helper thread is logging out and in (embedded edition): nothing else may call the Remote DLL.
 static RENEWING: AtomicBool = AtomicBool::new(false);
 /// A failed login was written to the log already.
@@ -142,6 +147,8 @@ const GIVE_UP: Duration = Duration::from_millis(700);
 /// One-shot writes within this time of a login trust the link without logging in again.
 const FRESH: Duration = Duration::from_millis(1500);
 const REFUSED_FOR: Duration = Duration::from_secs(3);
+/// Embedded edition: a sign of life this recent lets a one-shot write go out at once, without a new login.
+const ALIVE: Duration = Duration::from_millis(300);
 
 fn same(a: f32, b: f32) -> bool {
     (a - b).abs() <= 0.0005 * (1.0 + a.abs().max(b.abs()))
@@ -224,19 +231,29 @@ impl Vm {
     /// 1 = Voicemeeter, 2 = Banana, 3 = Potato. `None` while Voicemeeter is not running.
     pub fn kind(&self) -> Option<i32> {
         if self.busy() {
-            return None;
+            return Some(KIND.load(Ordering::Relaxed) as i32).filter(|t| *t != 0);
         }
         let mut t = 0;
-        (unsafe { (self.vtype)(&mut t) } == 0).then_some(t)
+        let found = (unsafe { (self.vtype)(&mut t) } == 0).then_some(t);
+        KIND.store(found.unwrap_or(0) as u32, Ordering::Relaxed);
+        found
     }
 
     /// Voicemeeter's version as 0xAABBCCDD for a.b.c.d (3.1.3.0 = 0x03010300). `None` while it is not running.
     pub fn version(&self) -> Option<u32> {
         if self.busy() {
-            return None;
+            return Some(VERSION.load(Ordering::Relaxed)).filter(|v| *v != 0);
         }
         let mut v = 0;
-        (unsafe { (self.version)(&mut v) } == 0).then_some(v as u32)
+        let found = (unsafe { (self.version)(&mut v) } == 0).then_some(v as u32);
+        VERSION.store(found.unwrap_or(0), Ordering::Relaxed);
+        found
+    }
+
+    /// Call when a level has changed since the last look: a client that Voicemeeter has stopped serving
+    /// sees every level stand still (measured), so this one is served and its writes are taken.
+    pub fn alive(&self) {
+        LINK.lock().unwrap_or_else(|e| e.into_inner()).alive = Some(Instant::now());
     }
 
     /// True while the helper thread is logging out and in (embedded edition only): every call answers
@@ -330,7 +347,8 @@ impl Vm {
     /// A write whose arrival cannot be checked. The standalone program logs in again first when the
     /// last login is not fresh (see the top of this file) and reports whether Voicemeeter accepted the
     /// write. The embedded edition hands the write to the helper thread when a new login is due or
-    /// running (and then reports true), and sends it at once otherwise.
+    /// running (and then reports true), and sends it at once otherwise: also when the link has just
+    /// shown that it is served, however old its login is.
     fn one_shot(&self, job: Job) -> bool {
         if crate::embed::loaded() {
             let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
@@ -338,7 +356,8 @@ impl Vm {
                 link.queue.push(job);
                 return true;
             }
-            if link.last_login.map_or(true, |t| t.elapsed() > EMBED_GAP) {
+            let served = link.alive.is_some_and(|t| t.elapsed() < ALIVE);
+            if !served && link.last_login.map_or(true, |t| t.elapsed() > EMBED_GAP) {
                 link.queue.push(job);
                 if self.renew_apart(&mut link, EMBED_GAP) {
                     return true;

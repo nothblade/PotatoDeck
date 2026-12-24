@@ -37,6 +37,8 @@ use crate::vm::Vm;
 const TIMER: usize = 1;
 /// Posted by the value box to its editor: wparam 1 = Enter (use the text), 0 = Escape or focus lost.
 const WM_EDIT_DONE: u32 = WM_APP + 1;
+/// Posted to the editor by its Load and Save buttons (wparam 1 = save): a file dialog runs its own message loop.
+const WM_FILE: u32 = WM_APP + 2;
 /// How long a value written here wins over what Voicemeeter reports back.
 const HOLD: Duration = Duration::from_millis(350);
 const H: f32 = 650.0;
@@ -89,6 +91,10 @@ enum Hit {
     ChCopy,
     CopyAll,
     Paste,
+    /// The equalizer itself on or off.
+    Switch,
+    Load,
+    Save,
     On(usize),
     Type(usize, usize),
     Knob(Knob),
@@ -114,6 +120,8 @@ struct Eq {
     gfx: Option<Gfx>,
     vm: Option<Vm>,
     bus: bool,
+    /// Which bus or strip.
+    index: usize,
     channels: usize,
     w: f32,
     /// Per channel: 30 cell values, trim, delay. Then EQ.on and EQ.AB.
@@ -180,6 +188,12 @@ pub fn open(owner: HWND, d2d: &ID2D1Factory, dwrite: &IDWriteFactory, vm: Option
         let _ = AdjustWindowRectEx(&mut rc, style, false, WINDOW_EX_STYLE(0));
         // The original opens a strip's editor at its EQ button and a bus editor over the master section.
         let mut at = if bus { POINT { x: 870, y: 14 } } else { POINT { x: 160 * index as i32 + 123, y: 106 } };
+        // The deck may be shown larger or smaller than its 1645 units.
+        let mut deck = RECT::default();
+        if GetClientRect(owner, &mut deck).is_ok() && deck.right > 0 {
+            let zoom = deck.right as f32 / crate::layout::W;
+            at = POINT { x: (at.x as f32 * zoom) as i32, y: (at.y as f32 * zoom) as i32 };
+        }
         let _ = ClientToScreen(owner, &mut at);
         let (ww, wh) = (rc.right - rc.left, rc.bottom - rc.top);
         let x = at.x.min(GetSystemMetrics(SM_CXVIRTUALSCREEN) + GetSystemMetrics(SM_XVIRTUALSCREEN) - ww).max(GetSystemMetrics(SM_XVIRTUALSCREEN));
@@ -207,6 +221,7 @@ pub fn open(owner: HWND, d2d: &ID2D1Factory, dwrite: &IDWriteFactory, vm: Option
             gfx: None,
             vm,
             bus,
+            index,
             channels,
             w: width,
             p,
@@ -517,10 +532,12 @@ impl Eq {
 
     /// Top bar buttons: (x, width, what, caption).
     fn bar(&self) -> Vec<(f32, f32, Hit, String)> {
-        let mut list = vec![(10.0, 50.0, Hit::Flat, "FLAT".to_string()), (80.0, 30.0, Hit::Ab(0), "A".into()), (120.0, 30.0, Hit::Ab(1), "B".into()), (300.0, 30.0, Hit::Chan(0), "All".into())];
+        let mut list = vec![(10.0, 50.0, Hit::Flat, "FLAT".to_string()), (80.0, 30.0, Hit::Ab(0), "A".into()), (120.0, 30.0, Hit::Ab(1), "B".into()), (165.0, 40.0, Hit::Switch, "ON".into()), (300.0, 30.0, Hit::Chan(0), "All".into())];
         for ch in 1..=self.channels {
             list.push((305.0 + 30.0 * ch as f32, 25.0, Hit::Chan(ch), ch.to_string()));
         }
+        list.push((self.w - 335.0, 45.0, Hit::Load, "Load".into()));
+        list.push((self.w - 280.0, 45.0, Hit::Save, "Save".into()));
         list.push((self.w - 220.0, 70.0, Hit::ChCopy, "Ch.Copy".into()));
         list.push((self.w - 140.0, 70.0, Hit::CopyAll, "Copy All".into()));
         list.push((self.w - 60.0, 50.0, Hit::Paste, "Paste".into()));
@@ -571,6 +588,13 @@ impl Eq {
                 }
             }
             Hit::Ab(side) => self.write(self.idx_ab(), side as f32),
+            Hit::Switch => {
+                let on = self.p[self.idx_on()].val > 0.5;
+                self.write(self.idx_on(), if on { 0.0 } else { 1.0 });
+            }
+            Hit::Load | Hit::Save => {
+                let _ = PostMessageW(self.hwnd, WM_FILE, WPARAM(matches!(hit, Hit::Save) as usize), LPARAM(0));
+            }
             Hit::Chan(ch) => {
                 self.sel = ch;
                 self.tick();
@@ -726,6 +750,7 @@ impl Eq {
             let lit = match hit {
                 Hit::Ab(side) => side == ab,
                 Hit::Chan(ch) => ch == self.sel,
+                Hit::Switch => self.p[self.idx_on()].val > 0.5,
                 _ => false,
             };
             g.rr(x, 10.0, w, 20.0, 4.0, if lit { LIT } else { BTN }, 1.0);
@@ -883,6 +908,18 @@ unsafe fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
+    // Load or save the whole equalizer as a file, as the original does. Nothing of the editor is held
+    // while the file dialog is open: its timer goes on.
+    if msg == WM_FILE {
+        let (vm, bus, index) = ((*ptr).vm, (*ptr).bus, (*ptr).index);
+        let save = wparam.0 == 1;
+        let title = format!("{} {}", if save { "Save" } else { "Load" }, if bus { "BUS EQ" } else { "Strip EQ" });
+        let path = crate::menu::file_dialog(hwnd, &title, crate::menu::SETTINGS_FILTER, &crate::menu::settings_dir(), save.then_some("xml"));
+        if let (Some(vm), Some(path)) = (vm, path) {
+            vm.set_string(&format!("Command.{}{}[{index}]", if save { "Save" } else { "Load" }, if bus { "BUSEQ" } else { "StripEQ" }), &path);
+        }
+        return LRESULT(0);
+    }
     let eq = &mut *ptr;
     let mouse = || ((lparam.0 & 0xFFFF) as i16 as f32, (lparam.0 >> 16 & 0xFFFF) as i16 as f32);
     match msg {
@@ -925,7 +962,8 @@ unsafe fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             let _ = ReleaseCapture();
         }
         WM_CAPTURECHANGED => eq.end_drag(),
-        WM_RBUTTONDOWN => {
+        // The second of two quick clicks arrives as a double click.
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
             let (x, y) = mouse();
             eq.right(x, y);
         }

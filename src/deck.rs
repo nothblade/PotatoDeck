@@ -31,12 +31,18 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::draw::*;
 use crate::layout::*;
 use crate::vm::Vm;
-use crate::{apps, embed, eq, menu, pace, panelwin, recorder, theme, valedit};
+use crate::{apps, detail, embed, eq, host, menu, pace, panelwin, recorder, theme, valedit};
 
 const TIMER: usize = 1;
 /// For testing the embedded edition only: with the environment variable PD_EMBED_TEST set, this message
 /// makes the window procedure fail on purpose, to check that the failure stays inside the deck.
 const WM_TEST_FAIL: u32 = WM_APP + 0x7E;
+/// Posted by the timer: a click that had to wait for the link can be carried out now (`App::waiting`).
+const WM_WAITED: u32 = WM_APP + 0x53;
+/// What the value box is editing, besides a parameter (its index): names from here on (8 strips, then
+/// 8 buses), and the values of the detailed parameters.
+const EDIT_LABEL: usize = 0x1_0000;
+const EDIT_DETAIL: usize = 0x2_0000;
 /// Left and right edge of the first virtual input's column.
 const VIRT_COLUMN: (f32, f32) = (798.0, 906.0);
 /// How long a value written here wins over what Voicemeeter reports back.
@@ -54,18 +60,47 @@ enum After {
     Nothing,
     /// A drag began: follow the mouse outside the window too.
     Capture,
-    MoveWindow,
+    /// The empty header was pressed there: the window moves, and a plain click counts for what is there.
+    MoveWindow { x: f32, y: f32 },
     Minimize,
     Close,
     /// The cassette label: choose an audio file.
     Cassette,
     /// The main menu, at these client coordinates.
     MainMenu { x: f32, y: f32 },
+    /// The same, always PotatoDeck's own copy of it.
+    OwnMenu { x: f32, y: f32 },
+    /// The menu the original opens for a right click at this place, shown under the mouse.
+    OriginalMenu { x: f32, y: f32 },
+    /// A plain click for the original at this place (it opens no menu there).
+    OriginalClick { x: f32, y: f32 },
+    /// The menu of a virtual input's name (0 to 2), under the mouse.
+    Virtual { k: usize, x: f32, y: f32 },
+    /// The box to type a name (see `EDIT_LABEL`).
+    Label(usize),
+    /// The box to type a value: where, the text and what it is for.
+    Value { x: f32, y: f32, text: String, tag: usize },
+    /// The dialogs of the original behind a right click on VBAN and on the cassette.
+    VbanChat,
+    TapeOptions,
     /// The menu of the Reverb or the Delay box ("Reverb", "Delay"), at these client coordinates.
     Fx { fx: &'static str, x: f32, y: f32 },
     /// Device selection for `target` ("Bus[0]", "Strip[2]"). (x, y): where the click was;
     /// `at`: where the original puts its dialog, in client coordinates.
     Device { target: String, output: bool, x: f32, y: f32, at: (i32, i32) },
+}
+
+/// A click for the original, passed on when the mouse button is let go: the original's menus take the
+/// state of the real button into account.
+struct Held {
+    /// The button that is down on the deck.
+    right: bool,
+    x: f32,
+    y: f32,
+    /// The mouse on the screen.
+    mouse: POINT,
+    /// The menu that opens (none: a plain click), and where on the screen.
+    menu: Option<(POINT, bool)>,
 }
 
 struct Drag {
@@ -142,6 +177,22 @@ struct App {
     header: menu::Header,
     menu: menu::MenuState,
     recorder: recorder::Recorder,
+    /// The open panels of detailed compressor, gate and denoiser values.
+    details: detail::Details,
+    /// Ctrl and Shift as the last mouse message reported them.
+    ctrl: bool,
+    shift: bool,
+    /// The strips' gain on each bus (`Strip[i].GainLayer[k]`), and the buses' SEL buttons.
+    layers: [[usize; 8]; 8],
+    sel: [usize; 8],
+    /// Several SEL are on: their sub-mix faders keep their distance (the original's slider mode).
+    relative: bool,
+    bus_label: [String; 8],
+    /// The limiter type of each input strip and each physical bus: true = the second one (green).
+    limit_type: [bool; 13],
+    /// A click to pass on when the button is released, and one that waits for the link.
+    held: Option<Held>,
+    waiting: Option<After>,
     /// Background picture and window size.
     theme: theme::Theme,
     /// The corner grip is being dragged: window width minus mouse X, and window height minus mouse Y, at the grab.
@@ -180,6 +231,7 @@ impl App {
 
     /// Writes what `follow` left to write. `last`: all of it now, whenever the last write was.
     fn send(&mut self, last: bool) {
+        self.details.send(last, self.vm.as_ref());
         let now = Instant::now();
         for (id, v) in self.outbox.take(now, last) {
             self.params.touched[id] = Some(now);
@@ -189,13 +241,15 @@ impl App {
         }
     }
 
-    /// The one or two parameters of the control being dragged. They are the user's until the button is up.
-    fn held(&self) -> [usize; 2] {
-        let Some(wd) = self.drag.as_ref().and_then(|d| self.widgets.get(d.widget)) else { return [NONE; 2] };
+    /// The parameters of the control being dragged. They are the user's until the button is up.
+    fn held(&self) -> Vec<usize> {
+        let Some(wd) = self.drag.as_ref().and_then(|d| self.widgets.get(d.widget)) else { return Vec::new() };
         match &wd.kind {
-            Kind::Pad { strip, px, py } => [px[self.panel[*strip]], py[self.panel[*strip]]],
-            Kind::Surround { py } => [wd.param, *py],
-            _ => [wd.param, NONE],
+            Kind::Pad { strip, px, py } => vec![px[self.panel[*strip]], py[self.panel[*strip]]],
+            Kind::Surround { py } => vec![wd.param, *py],
+            // While SEL is on, the gains on the selected buses.
+            Kind::Fader { .. } => self.fader_ids(wd),
+            _ => vec![wd.param],
         }
     }
 
@@ -236,10 +290,10 @@ impl App {
     fn step(&mut self) -> bool {
         self.aimed();
         self.send(false);
-        if self.drag.is_some() {
+        if self.dragging() {
             self.read_some();
         }
-        !self.outbox.is_empty()
+        !self.outbox.is_empty() || self.details.unsent()
     }
 
     fn val(&self, id: usize) -> f32 {
@@ -298,7 +352,7 @@ impl App {
             self.unread = true;
             self.strings_due = true;
         }
-        if self.drag.is_some() {
+        if self.dragging() {
             self.read_some();
         } else {
             // A round of reads broken off by the end of a drag begins again as a whole.
@@ -310,7 +364,7 @@ impl App {
             }
             self.scanned = Instant::now();
         }
-        let gap = if self.drag.is_some() { STRINGS_GAP_DRAG } else { STRINGS_GAP };
+        let gap = if self.dragging() { STRINGS_GAP_DRAG } else { STRINGS_GAP };
         if self.strings_due && (self.ticks < 15 || self.strings_at.elapsed() >= gap) {
             self.strings_due = false;
             self.strings_at = Instant::now();
@@ -323,6 +377,20 @@ impl App {
             self.out_device = vm.get_string("Bus[0].device.name");
             self.out_rate = vm.get(&CString::new("Bus[0].device.sr").unwrap_or_default()).unwrap_or(0.0);
             self.header.refresh(&vm, &self.out_device, self.out_rate);
+        }
+        // The names of the buses and the limiter types: one of them on every fourth look.
+        if self.ticks % 4 == 0 {
+            match (self.ticks / 4 % 21) as usize {
+                k @ 0..=7 => self.bus_label[k] = vm.get_string(&format!("Bus[{k}].Label")),
+                k => {
+                    let i = k - 8;
+                    let name = if i < 8 { format!("Option.LimTypeIn[{i}]") } else { format!("Option.LimTypeOut[{}]", i - 8) };
+                    self.limit_type[i] = vm.get_named(&name).unwrap_or(0.0) > 0.5;
+                }
+            }
+        }
+        if self.ticks % 3 == 0 {
+            self.details.read(Some(&vm));
         }
         let before = (self.in_levels, self.out_levels);
         for (ch, level) in self.in_levels.iter_mut().enumerate() {
@@ -348,6 +416,7 @@ impl App {
         let stuck = before.0.iter().zip(&self.in_levels).all(|(a, b)| a.to_bits() == b.to_bits())
             && before.1.iter().zip(&self.out_levels).all(|(a, b)| a.to_bits() == b.to_bits());
         if !stuck {
+            vm.alive();
             self.moving = Instant::now();
         }
         let silent = self.in_levels.iter().chain(&self.out_levels).all(|v| *v == 0.0);
@@ -405,6 +474,7 @@ impl App {
                 Kind::Pad { strip, .. } => (*strip, 0),
                 Kind::Surround { .. } => (theme::HANDLES, 0),
                 Kind::Fader { .. } => (look, 1),
+                Kind::Limit { .. } => (look, 2),
                 // Buttons that light up, and the knobs: the lit colours.
                 Kind::Toggle { .. } | Kind::Knob { .. } => (look, 4),
                 _ => (look, 0),
@@ -432,21 +502,38 @@ impl App {
         self.apps.place == apps::Place::Top && w.x >= VIRT_COLUMN.0 && w.x + w.w <= VIRT_COLUMN.1 && w.y >= 105.0 && w.y < 345.0
     }
 
+    /// Remembers Ctrl and Shift from a mouse message.
+    fn keys(&mut self, wparam: WPARAM) {
+        self.shift = wparam.0 & 0x4 != 0;
+        self.ctrl = wparam.0 & 0x8 != 0;
+    }
+
     unsafe fn down(&mut self, x: f32, y: f32, double: bool) -> After {
+        self.held = None;
+        // What the wheel left to write goes out before the click changes anything.
+        self.send(true);
         // The application list takes its own clicks.
         if self.apps.down(x, y) {
             return After::Capture;
+        }
+        // So do the open panels of detailed values.
+        if self.details.at(x, y).is_some() {
+            return if self.details.down(x, y, double, self.vm.as_ref()) { After::Capture } else { After::Nothing };
         }
         // The cassette label opens the file dialog.
         if recorder::Recorder::hit(x, y) {
             return After::Cassette;
         }
+        // The strip of tape: the original goes to that place in the file.
+        if recorder::Recorder::tape(x, y) {
+            return After::OriginalClick { x, y };
+        }
         let Some(i) = self.hit(x, y) else {
             // Empty part of the header: drag the window.
-            return if y < HEADER_H { After::MoveWindow } else { After::Nothing };
+            return if y < HEADER_H { After::MoveWindow { x, y } } else { After::Nothing };
         };
         let wd = self.widgets[i].clone();
-        let v = self.val(wd.param);
+        let v = self.shown(&wd);
         match wd.kind {
             Kind::Knob { def, .. } => {
                 if double {
@@ -459,7 +546,7 @@ impl App {
             // Like the original: a click on the track does not jump, the knob follows the drag from where it is.
             Kind::Fader { .. } => {
                 if double {
-                    self.set(wd.param, 0.0);
+                    self.set_fader(&wd, 0.0, false);
                 } else {
                     self.grab(Drag { widget: i, y0: y, v0: v });
                     return After::Capture;
@@ -467,7 +554,24 @@ impl App {
             }
             // Like the original, the VBAN button opens the VBAN dialog; it does not switch VBAN.
             Kind::Toggle { style: Tog::Vban, .. } => menu::vban(self.vm.as_ref()),
+            Kind::Toggle { label: "SEL", .. } => self.select(wd.param),
+            // With Ctrl, a gain of the value view is typed.
+            Kind::Toggle { style: Tog::Bus, .. } if self.ctrl && self.route_values && self.layer_of.contains_key(&wd.param) => {
+                let layer = self.layer_of[&wd.param];
+                return After::Value { x: wd.x + wd.w / 2.0, y: wd.y, text: format!("{:.1}", self.val(layer)), tag: layer };
+            }
             Kind::Toggle { states, .. } => self.set(wd.param, ((v.round() as i32 + 1) % states) as f32),
+            // The limiter of a meter: Ctrl changes its type, a double click switches it off.
+            Kind::Limit { .. } => {
+                if double {
+                    self.set(wd.param, LIMIT_OFF);
+                } else if self.ctrl {
+                    self.limit_kind(wd.param);
+                } else {
+                    self.grab(Drag { widget: i, y0: y, v0: v });
+                    return After::Capture;
+                }
+            }
             Kind::Pad { strip, px, py } => {
                 if double {
                     self.set(px[self.panel[strip]], 0.0);
@@ -482,6 +586,10 @@ impl App {
                 if double {
                     self.set(wd.param, 0.0);
                     self.set(py, 0.0);
+                    // The original goes back to the normal multichannel mode too.
+                    if let (Some(vm), Some(strip)) = (&self.vm, self.strip_of(wd.param)) {
+                        vm.set(&CString::new(format!("Strip[{strip}].Mode")).unwrap_or_default(), 0.0);
+                    }
                 } else {
                     self.grab(Drag { widget: i, y0: 0.0, v0: 0.0 });
                     self.moved(x, y);
@@ -492,6 +600,10 @@ impl App {
                 let next = (self.mode_of(&ids) + 1) % ids.len();
                 self.pick_mode(&ids, next);
             }
+            // The record button once more: the original pauses, and goes on.
+            Kind::Action { icon: Icon::Record } if self.val_named("Recorder.record") > 0.5 || self.val_named("Recorder.pause") > 0.5 => {
+                return After::OriginalClick { x: wd.x + wd.w / 2.0, y: wd.y + wd.h / 2.0 };
+            }
             Kind::Action { .. } => {
                 if let Some(vm) = &self.vm {
                     vm.fire(&self.params.names[wd.param]);
@@ -500,7 +612,7 @@ impl App {
             // The original opens its dialog over its own window at these places (measured).
             Kind::DeviceOut { bus } => return After::Device { target: format!("Bus[{bus}]"), output: true, x: wd.x + wd.w / 2.0, y: wd.y + wd.h / 2.0, at: (1041, 42) },
             Kind::DeviceIn { strip } => {
-                return After::Device { target: format!("Strip[{strip}]"), output: false, x: wd.x + 57.0, y: wd.y + 9.0, at: (wd.x as i32, 98) }
+                return After::Device { target: format!("Strip[{strip}]"), output: false, x: wd.x + 57.0, y: wd.y + 31.0, at: (wd.x as i32, 98) }
             }
             Kind::Win(WinBtn::Minimize) => return After::Minimize,
             Kind::Win(WinBtn::Close) => return After::Close,
@@ -524,6 +636,7 @@ impl App {
         }
         self.drag = None;
         self.apps.up();
+        self.details.up();
     }
 
     fn grab(&mut self, drag: Drag) {
@@ -534,11 +647,12 @@ impl App {
 
     /// Something follows the mouse.
     fn dragging(&self) -> bool {
-        self.drag.is_some() || self.apps.dragging()
+        self.drag.is_some() || self.apps.dragging() || self.details.dragging()
     }
 
     fn moved(&mut self, x: f32, y: f32) {
         self.apps.moved(x);
+        self.details.moved(x, self.shift);
         let Some(d) = &self.drag else { return };
         let (y0, v0) = (d.y0, d.v0);
         let wd = self.widgets[d.widget].clone();
@@ -550,7 +664,13 @@ impl App {
             }
             // Measured fader law (layout::fader_y / fader_db) and INTELLIPAN handle travel.
             Kind::Fader { zero_y, px_db, .. } => {
-                self.follow(wd.param, fader_db(zero_y, px_db, fader_y(zero_y, px_db, v0) + (y - y0)));
+                self.set_fader(&wd, fader_db(zero_y, px_db, fader_y(zero_y, px_db, v0) + (y - y0)), true);
+            }
+            // A bare click on a meter changes nothing: the limit follows the mouse once it has moved.
+            Kind::Limit { strip, top, h } => {
+                if (y - y0).abs() >= 3.0 || self.val(wd.param) != v0 {
+                    self.follow(wd.param, meter_db(strip, top, h, y).clamp(self.range_of(wd.param).0, LIMIT_OFF));
+                }
             }
             Kind::Pad { strip, px, py } => {
                 let k = self.panel[strip];
@@ -568,27 +688,65 @@ impl App {
     }
 
     fn wheel(&mut self, x: f32, y: f32, notches: f32) {
+        if self.details.at(x, y).is_some() {
+            return self.details.wheel(x, y, notches);
+        }
+        if self.apps.wheel(x, y, notches) {
+            return;
+        }
         let Some(i) = self.hit(x, y) else { return };
         let wd = self.widgets[i].clone();
         if matches!(wd.kind, Kind::Knob { .. } | Kind::Fader { .. }) && self.drag.is_none() {
             self.hot = i;
         }
-        let v = self.val(wd.param);
+        let v = self.shown(&wd);
+        // Whole notches go to whole decibels; the small steps of a fine wheel or a touchpad count as they are.
+        let step_db = |v: f32| if notches.abs() >= 1.0 { (v + notches).round() } else { ((v + notches) * 10.0).round() / 10.0 };
         match wd.kind {
+            Kind::Toggle { style: Tog::Bus, .. } if self.route_values && self.layer_of.contains_key(&wd.param) => {
+                let layer = self.layer_of[&wd.param];
+                self.follow(layer, step_db(self.val(layer)).clamp(GAIN_MIN, GAIN_MAX));
+            }
             Kind::Knob { min, max, .. } => {
                 let step = if max - min > 20.0 { 0.5 } else { (max - min) / 50.0 };
                 self.follow(wd.param, (v + notches * step).clamp(min, max));
             }
-            Kind::Fader { .. } => self.follow(wd.param, (v + notches).round().clamp(-60.0, 12.0)),
+            Kind::Fader { .. } => self.set_fader(&wd, step_db(v).clamp(GAIN_MIN, GAIN_MAX), true),
             _ => {}
         }
     }
 
     // Right-click behaviour checked on the original: the INTELLIPAN panel changes type, a fader opens a
     // box to type the gain, a bus mono button and a bus mode button step backwards, a routing button
-    // switches all routing buttons between bus names and gain values. (The original also opens context
-    // menus on captions and panners; those are not copied.)
+    // switches all routing buttons between bus names and gain values, the Comp, Gate and Denoiser knobs
+    // open their detailed values, a meter's limit is typed, and captions have the original's own menus.
     fn right(&mut self, x: f32, y: f32) -> After {
+        self.held = None;
+        self.send(true);
+        if self.details.at(x, y).is_some() {
+            return match self.details.right(x, y) {
+                Some((which, text, (x, y))) => After::Value { x: x + 30.0, y, text, tag: EDIT_DETAIL + which },
+                None => After::Nothing,
+            };
+        }
+        // The name of a virtual input.
+        if x >= VIRT_COLUMN.0 && x < 1133.0 && (46.0..105.0).contains(&y) {
+            let k = if x < 906.0 { 0 } else if x < 1019.0 { 1 } else { 2 };
+            return After::Virtual { k, x, y };
+        }
+        // The INTELLIPAN caption: the strip's menu (reset, copy, paste, save, load).
+        if (105.0..125.0).contains(&y) && STRIP_X.iter().any(|x0| x >= x0 + 7.0 && x < x0 + 120.0) {
+            return After::OriginalMenu { x, y: 114.0 };
+        }
+        if recorder::Recorder::shell(x, y) {
+            return After::TapeOptions;
+        }
+        // A bus's name beside its fader.
+        if let Some(bus) = BUS_METER_X.iter().position(|m| x >= m - 2.0 && x < m + 17.0 && (576.0..604.0).contains(&y)) {
+            return After::Label(8 + bus);
+        }
+        // The captions of the three knobs count as the knobs.
+        let y = if (262.0..290.0).contains(&y) && x < VIRT_COLUMN.0 { 310.0 } else { y };
         // A right-click on the application list, or on the equalizer knobs above it, switches the first
         // virtual input between its two views: application list alone, or equalizer and panner with the
         // list under them. (What switches the view in the original was not found; it has both views.)
@@ -599,7 +757,7 @@ impl App {
         }
         let Some(i) = self.hit(x, y) else { return After::Nothing };
         let wd = self.widgets[i].clone();
-        let v = self.val(wd.param);
+        let v = self.shown(&wd);
         // The Reverb and the Delay box of the SPECIAL FX section have a menu.
         if let Kind::Toggle { label, style: Tog::Box, .. } = &wd.kind {
             if let Some(fx) = ["Reverb", "Delay"].into_iter().find(|f| f == label) {
@@ -615,13 +773,31 @@ impl App {
                 }
             }
             Kind::Fader { .. } => {
-                let z = unsafe { zoom_of(self.hwnd) };
-                let mut pt = POINT { x: ((wd.x + wd.w / 2.0) * z) as i32 - valedit::WIDTH / 2 + 4, y: (wd.y * z) as i32 - 2 };
-                unsafe {
-                    let _ = ClientToScreen(self.hwnd, &mut pt);
-                    valedit::open(self.hwnd, pt.x, pt.y, &format!("{v:.1}"), wd.param);
+                // The bottom end of a fader is for the name of its strip or bus, the rest for its value.
+                if y >= wd.y + wd.h - 17.0 {
+                    if let Some(k) = self.strip_of(wd.param).or(self.bus_of(wd.param).map(|bus| 8 + bus)) {
+                        return After::Label(k);
+                    }
+                }
+                return After::Value { x: wd.x + wd.w / 2.0, y: wd.y, text: format!("{v:.1}"), tag: wd.param };
+            }
+            Kind::Limit { .. } => return After::Value { x: wd.x + wd.w / 2.0, y: wd.y, text: format!("{v:.1}"), tag: wd.param },
+            Kind::Knob { .. } => {
+                let part = self.params.names[wd.param].to_string_lossy().rsplit('.').next().and_then(|name| match name {
+                    "Comp" => Some(detail::Part::Comp),
+                    "Gate" => Some(detail::Part::Gate),
+                    "Denoiser" => Some(detail::Part::Denoiser),
+                    _ => None,
+                });
+                match (part, self.strip_of(wd.param)) {
+                    (Some(part), Some(strip)) => self.details.toggle(strip, part, self.vm.as_ref()),
+                    _ => return After::Value { x: wd.x + wd.w / 2.0, y: wd.y, text: format!("{v:.1}"), tag: wd.param },
                 }
             }
+            // The device list, under the mouse. On the title and the device line of an input, too.
+            Kind::DeviceIn { strip } => return After::Device { target: format!("Strip[{strip}]"), output: false, x: x + 14.0, y: y - 18.0, at: (0, 0) },
+            Kind::DeviceOut { bus } => return After::Device { target: format!("Bus[{bus}]"), output: true, x: x + 14.0, y: y - 18.0, at: (0, 0) },
+            Kind::Toggle { style: Tog::Vban, .. } => return After::VbanChat,
             // Right-click on an EQ button opens its parametric EQ editor, as in Voicemeeter.
             Kind::Toggle { label: "EQ", .. } => {
                 let name = self.params.names[wd.param].to_string_lossy().into_owned();
@@ -630,7 +806,8 @@ impl App {
                 }
             }
             Kind::Toggle { style: Tog::Bus, .. } if self.layer_of.contains_key(&wd.param) => self.route_values = !self.route_values,
-            Kind::Toggle { states, .. } if states == 3 => self.set(wd.param, ((v.round() as i32 + states - 1) % states) as f32),
+            // Buttons with more than two states step backwards.
+            Kind::Toggle { states, .. } if states > 2 => self.set(wd.param, ((v.round() as i32 + states - 1) % states) as f32),
             Kind::Mode { ids } => {
                 let previous = (self.mode_of(&ids) + ids.len() - 1) % ids.len();
                 self.pick_mode(&ids, previous);
@@ -638,6 +815,112 @@ impl App {
             _ => {}
         }
         After::Nothing
+    }
+
+    /// The input strip a parameter belongs to (`Strip[3].Gain`: 3).
+    fn strip_of(&self, id: usize) -> Option<usize> {
+        index_in(self.params.names.get(id)?.to_bytes(), b"Strip[")
+    }
+
+    fn bus_of(&self, id: usize) -> Option<usize> {
+        index_in(self.params.names.get(id)?.to_bytes(), b"Bus[")
+    }
+
+    /// The gains a fader moves: its own, or, while SEL is on for one or more buses, those the strip has
+    /// on these buses (the original's faders then show the mix of the selected bus).
+    fn fader_ids(&self, wd: &Widget) -> Vec<usize> {
+        let layers: Vec<usize> = match self.strip_of(wd.param) {
+            Some(strip) => (0..8).filter(|&bus| self.val(self.sel[bus]) > 0.5).map(|bus| self.layers[strip][bus]).collect(),
+            None => Vec::new(),
+        };
+        if layers.is_empty() { vec![wd.param] } else { layers }
+    }
+
+    /// The value a control shows. A fader over several sub-mixes shows the highest, as in the original.
+    fn shown(&self, wd: &Widget) -> f32 {
+        match wd.kind {
+            Kind::Fader { .. } => self.fader_ids(wd).into_iter().map(|id| self.val(id)).fold(f32::NEG_INFINITY, f32::max),
+            _ => self.val(wd.param),
+        }
+    }
+
+    /// `follows`: the value follows the mouse or the wheel (see `follow`).
+    fn set_fader(&mut self, wd: &Widget, v: f32, follows: bool) {
+        let put = if follows { Self::follow } else { Self::set };
+        let ids = self.fader_ids(wd);
+        if ids.len() == 1 {
+            return put(self, ids[0], v);
+        }
+        // Several sub-mixes: all to the same gain, or all by the same amount in the "relative" slider mode.
+        let by = v - self.shown(wd);
+        for id in ids {
+            let to = if self.relative { self.val(id) + by } else { v };
+            put(self, id, (to.clamp(GAIN_MIN, GAIN_MAX) * 10.0).round() / 10.0);
+        }
+    }
+
+    /// A click on a SEL button: this bus alone, or none when it already was the only one. With Ctrl it is
+    /// added or taken away.
+    fn select(&mut self, id: usize) {
+        self.relative = self.vm.as_ref().and_then(|vm| vm.get_named("Option.SliderMode")).unwrap_or(0.0) > 0.5;
+        let on = self.val(id) > 0.5;
+        let others: Vec<usize> = self.sel.iter().copied().filter(|&other| other != id && self.val(other) > 0.5).collect();
+        if self.ctrl {
+            return self.set(id, if on { 0.0 } else { 1.0 });
+        }
+        if on && !others.is_empty() {
+            // It stays, the others go.
+        } else {
+            self.set(id, if on { 0.0 } else { 1.0 });
+        }
+        for other in others {
+            self.set(other, 0.0);
+        }
+    }
+
+    /// Ctrl and a click on a meter: the other of the two limiter types.
+    fn limit_kind(&mut self, id: usize) {
+        let (i, name) = match (self.strip_of(id), self.bus_of(id)) {
+            (Some(strip), _) => (strip, format!("Option.LimTypeIn[{strip}]")),
+            (_, Some(bus)) if bus < 5 => (8 + bus, format!("Option.LimTypeOut[{bus}]")),
+            _ => return,
+        };
+        self.limit_type[i] = !self.limit_type[i];
+        if let Some(vm) = &self.vm {
+            vm.set(&CString::new(name).unwrap_or_default(), if self.limit_type[i] { 1.0 } else { 0.0 });
+        }
+    }
+
+    /// The lowest and highest value of a parameter, for what is typed.
+    fn range_of(&self, id: usize) -> (f32, f32) {
+        match self.widgets.iter().find(|wd| wd.param == id).map(|wd| &wd.kind) {
+            Some(Kind::Knob { min, max, .. }) => (*min, *max),
+            Some(Kind::Limit { .. }) => (if self.strip_of(id).is_some() { STRIP_LIMIT_MIN } else { BUS_LIMIT_MIN }, LIMIT_OFF),
+            _ => (GAIN_MIN, GAIN_MAX),
+        }
+    }
+
+    /// What was typed in the value box.
+    fn typed(&mut self, tag: usize, text: &str) {
+        if let Some(k) = (EDIT_LABEL..EDIT_LABEL + 16).contains(&tag).then(|| tag - EDIT_LABEL) {
+            let (name, shown) = if k < 8 { (format!("Strip[{k}].Label"), &mut self.strip_label[k]) } else { (format!("Bus[{}].Label", k - 8), &mut self.bus_label[k - 8]) };
+            *shown = text.to_string();
+            if let Some(vm) = &self.vm {
+                vm.set_string(&name, text);
+            }
+            return;
+        }
+        let Some(value) = valedit::number(text) else { return };
+        if tag >= EDIT_DETAIL {
+            return self.details.typed(tag - EDIT_DETAIL, value, self.vm.as_ref());
+        }
+        let (low, high) = self.range_of(tag);
+        let value = (value.clamp(low, high) * 10.0).round() / 10.0;
+        // A fader's value goes where the fader goes.
+        match self.widgets.iter().find(|wd| wd.param == tag && matches!(wd.kind, Kind::Fader { .. })).cloned() {
+            Some(wd) => self.set_fader(&wd, value, false),
+            None => self.set(tag, value),
+        }
     }
 
     fn pick_mode(&mut self, ids: &[usize; MODE_COUNT], mode: usize) {
@@ -720,6 +1003,9 @@ impl App {
         self.apps.draw(g);
         g.texts();
         self.draw_meters(g);
+        self.draw_limits(g);
+        self.details.draw(g);
+        g.texts();
         // The resize grip: three strokes in the bottom right corner.
         for k in 0..3 {
             let d = 4.0 + 4.0 * k as f32;
@@ -991,6 +1277,10 @@ impl App {
             g.text("R", c + 17.0, 425.0, 13.0, 15.0, 11.0, CT, 0x5B7A96, CENTER);
             g.text("D", c + 17.0, 470.0, 13.0, 15.0, 11.0, CT, 0x5B7A96, CENTER);
             g.text_sx(BUS_NAMES[bus], BUS_METER_X[bus] + 2.0, 588.0, 24.0, 16.0, 14.0, 0, DIM, LEFT, 0.82);
+            // The name the user gave the bus.
+            if !self.bus_label[bus].is_empty() {
+                g.text(&self.bus_label[bus], c - 29.0, 576.0, 59.0, 12.0, 9.5, CT, 0xC8D2DA, CENTER);
+            }
             if bus > 0 {
                 let x = (BUS_X[bus - 1] + c) / 2.0 + if bus == 5 { 2.0 } else { 1.0 };
                 g.sep_line(x, 310.0, 1.0, 23.0, 0x4D6377);
@@ -1016,7 +1306,7 @@ impl App {
             if !which(n) || self.hidden(wd) {
                 continue;
             }
-            let v = self.val(wd.param);
+            let v = self.shown(wd);
             match &wd.kind {
                 Kind::Knob { min, max, def, style } => knob(g, wd, v, *min, *max, *def, *style),
                 Kind::Fader { zero_y, px_db, r, half } => fader(g, wd, v, *zero_y, *px_db, *r, *half),
@@ -1045,7 +1335,8 @@ impl App {
                     action(g, wd, *icon, lit);
                 }
                 Kind::DeviceOut { bus } => device_out(g, wd, *bus),
-                Kind::DeviceIn { .. } => {}
+                // Drawn over the meters, by `draw_limits`.
+                Kind::DeviceIn { .. } | Kind::Limit { .. } => {}
                 Kind::Win(button) => win_button(g, wd, *button),
             }
         }
@@ -1053,6 +1344,22 @@ impl App {
 
     fn val_named(&self, name: &str) -> f32 {
         self.params.names.iter().position(|n| n.to_bytes() == name.as_bytes()).map_or(0.0, |i| self.params.vals[i])
+    }
+
+    /// The limit line of every meter whose limiter is set.
+    fn draw_limits(&self, g: &Gfx) {
+        for wd in &self.widgets {
+            let Kind::Limit { strip, top, h } = wd.kind else { continue };
+            let v = self.val(wd.param);
+            // A bus's limiter counts as 0 dB from there up: only below that it is set.
+            let bus = self.bus_of(wd.param);
+            if self.hidden(wd) || v >= if bus.is_some() { 0.0 } else { LIMIT_OFF - 0.05 } {
+                continue;
+            }
+            let second = self.strip_of(wd.param).or(bus.filter(|b| *b < 5).map(|b| 8 + b)).is_some_and(|i| self.limit_type[i]);
+            let y = meter_y(strip, top, h, v).clamp(wd.y + 1.0, wd.y + wd.h - 3.0);
+            g.fill(wd.x + 1.0, y, wd.w - 2.0, 2.0, if second { GREEN } else { YELLOW }, 1.0);
+        }
     }
 
     fn draw_meters(&self, g: &Gfx) {
@@ -1070,6 +1377,12 @@ impl App {
             thin_meter(g, *x, 604.0, 143.0, 2.0, &self.out_shown[bus * 8..bus * 8 + 8]);
         }
     }
+}
+
+/// The number between the brackets of a parameter name that begins with `start`.
+fn index_in(name: &[u8], start: &[u8]) -> Option<usize> {
+    let digit = name.strip_prefix(start)?.first()?;
+    digit.is_ascii_digit().then(|| (digit - b'0') as usize)
 }
 
 /// Which INTELLIPAN panel each hardware input showed when Voicemeeter last saved its settings.
@@ -1222,6 +1535,8 @@ pub(crate) unsafe fn run() -> Result<()> {
             }
         }
     }
+    let layers = std::array::from_fn(|strip| std::array::from_fn(|bus| params.id(&format!("Strip[{strip}].GainLayer[{bus}]"))));
+    let sel = std::array::from_fn(|bus| params.id(&format!("Bus[{bus}].Sel")));
     let app = Box::new(RefCell::new(App {
         hwnd,
         d2d,
@@ -1258,6 +1573,16 @@ pub(crate) unsafe fn run() -> Result<()> {
         header: menu::Header::default(),
         menu: menu::MenuState::default(),
         recorder: recorder::Recorder::new(),
+        details: detail::Details::default(),
+        ctrl: false,
+        shift: false,
+        layers,
+        sel,
+        relative: false,
+        bus_label: Default::default(),
+        limit_type: [false; 13],
+        held: None,
+        waiting: None,
         theme,
         resize: None,
         started: Instant::now(),
@@ -1395,19 +1720,59 @@ unsafe fn popup(hwnd: HWND, items: &[(String, bool)], x: f32, y: f32) -> Option<
     (picked > 0).then(|| picked as usize - 1)
 }
 
-/// Device selection without the original's dialog (another Voicemeeter version, or its dialog did not
-/// open): the device list of the Remote API as a menu, the current device ticked.
-unsafe fn device_menu(hwnd: HWND, vm: &Vm, target: &str, output: bool, x: f32, y: f32) {
+/// What is left to do after the device list closed.
+enum Listed {
+    Done,
+    Rename,
+    /// The original's own device window, and its strip menu.
+    Window,
+    Strip,
+}
+
+/// The device list of the Remote API as a menu, the current device ticked. For an input the entry to
+/// rename it follows. `original`: the original's own window and strip menu can be opened from here.
+unsafe fn device_menu(hwnd: HWND, vm: &Vm, target: &str, output: bool, original: bool, x: f32, y: f32) -> Listed {
     let devices = vm.devices(output);
     let current = vm.get_string(&format!("{target}.device.name"));
     let mut items: Vec<(String, bool)> = devices.iter().map(|d| (format!("{}: {}", d.driver.to_uppercase(), d.name), !current.is_empty() && d.name == current)).collect();
-    items.push((String::new(), false));
-    items.push(("- remove device selection -".into(), false));
-    let Some(picked) = popup(hwnd, &items, x, y) else { return };
+    // With no list there is nothing to choose, and a click must not land on "remove" instead.
+    if !devices.is_empty() {
+        items.push((String::new(), false));
+        items.push(("- remove device selection -".into(), false));
+        items.push((String::new(), false));
+    }
+    let more = items.len();
+    let mut extra = Vec::new();
+    if !output {
+        extra.push(("Rename...", Listed::Rename));
+    }
+    if original {
+        extra.push(("Voicemeeter's own device window...", Listed::Window));
+        if !output {
+            extra.push(("Strip menu (reset, copy, paste, save, load)...", Listed::Strip));
+        }
+    }
+    items.extend(extra.iter().map(|(caption, _)| (caption.to_string(), false)));
+    let Some(picked) = popup(hwnd, &items, x, y) else { return Listed::Done };
+    if picked >= more {
+        return extra.into_iter().nth(picked - more).map_or(Listed::Done, |(_, what)| what);
+    }
     match devices.get(picked) {
         Some(d) => vm.set_string(&format!("{target}.device.{}", d.driver), &d.name),
         None => vm.set_string(&format!("{target}.device.wdm"), ""),
     };
+    Listed::Done
+}
+
+/// Passes a click to the original at this place of the 1645x770 units, now. `menu`: it opens a menu
+/// there, which shall appear at this screen position (and whether it is the main menu).
+unsafe fn pass_on(hwnd: HWND, vm: Option<&Vm>, x: f32, y: f32, right: bool, menu: Option<(POINT, bool)>) {
+    let Some(target) = host::ready(vm) else { return };
+    let (x, y) = (x.round() as i32, y.round() as i32);
+    match menu {
+        Some((at, main)) => host::open_menu(hwnd, target, right, x, y, at, main),
+        None => host::click(target, right, x, y),
+    }
 }
 
 /// How many of `all` parameters are read when `since` has passed (see `SCAN`).
@@ -1430,17 +1795,97 @@ unsafe fn show_now(hwnd: HWND) {
 /// Carries out what a click left to do, with nothing of the `App` borrowed (see `After`).
 unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
     let vm = cell.try_borrow().ok().and_then(|app| app.vm);
+    let hold = |right: bool, x: f32, y: f32, menu: Option<(POINT, bool)>| {
+        let mut mouse = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut mouse);
+        }
+        if let Ok(mut app) = cell.try_borrow_mut() {
+            app.held = Some(Held { right, x, y, mouse, menu });
+        }
+    };
+    // A place of the deck on the screen.
+    let on_screen = |x: f32, y: f32| {
+        let z = unsafe { zoom_of(hwnd) };
+        let mut pt = POINT { x: (x * z) as i32, y: (y * z) as i32 };
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut pt);
+        }
+        pt
+    };
     match after {
         After::Nothing => {}
+        After::OriginalMenu { x, y } => hold(true, x, y, Some((on_screen(x, y), false))),
+        After::OriginalClick { x, y } => {
+            if host::ready(vm.as_ref()).is_some() {
+                hold(false, x, y, None);
+            } else if let Some(vm) = vm.filter(|_| y > 250.0) {
+                // The record button, without the original's window.
+                vm.set_named("Recorder.pause", 1.0);
+            }
+        }
+        After::VbanChat => menu::vban_chat(vm.as_ref()),
+        After::TapeOptions => menu::tape_options(vm.as_ref()),
+        After::Label(k) => {
+            let text = cell.try_borrow().map(|app| if k < 8 { app.strip_label[k].clone() } else { app.bus_label[k - 8].clone() }).unwrap_or_default();
+            let (x, y) = match k {
+                0..=4 => (STRIP_X[k] + 4.0, 46.0),
+                5..=7 => ([809.0, 919.0, 1029.0][k - 5], 58.0),
+                _ => (BUS_METER_X[k - 8] - 2.0, 570.0),
+            };
+            let mut at = on_screen(x, y);
+            let edge = on_screen(W, 0.0).x - valedit::LABEL_WIDTH - 4;
+            at.x = at.x.min(edge);
+            valedit::open(hwnd, at.x, at.y, valedit::LABEL_WIDTH, &text, EDIT_LABEL + k);
+        }
+        After::Value { x, y, text, tag } => {
+            let mut at = on_screen(x, y);
+            let edge = on_screen(W, 0.0).x - valedit::WIDTH - 4;
+            at.x = (at.x - valedit::WIDTH / 2 + 4).min(edge);
+            valedit::open(hwnd, at.x, at.y - 2, valedit::WIDTH, &text, tag);
+        }
+        After::Virtual { k, x, y } => {
+            let mode = format!("Strip[{}].Mode", 5 + k);
+            let now = vm.and_then(|vm| vm.get_named(&mode)).map(|v| v.round().max(0.0) as usize);
+            let at = on_screen(x, y);
+            match menu::virtual_menu(hwnd, at, now, host::ready(vm.as_ref()).is_some()) {
+                menu::Virtual::Nothing => {}
+                menu::Virtual::Rename => run_after(hwnd, cell, After::Label(5 + k)),
+                menu::Virtual::Mode(n) => {
+                    if let Some(vm) = vm {
+                        vm.set(&CString::new(mode).unwrap_or_default(), n as f32);
+                    }
+                }
+                // The original's menus on "EQUALIZER" and on the line with the sample rate, under the name.
+                menu::Virtual::Strip => pass_on(hwnd, vm.as_ref(), VIRT_EQ_X[k] + 18.0, 112.0, true, Some((at, false))),
+                menu::Virtual::Latency => pass_on(hwnd, vm.as_ref(), [850.0, 960.0, 1070.0][k], 86.0, true, Some((at, false))),
+            }
+        }
         After::Capture => {
             SetCapture(hwnd);
             pace::tune(hwnd);
             show_now(hwnd);
         }
-        After::MoveWindow => {
+        After::MoveWindow { x, y } => {
             // Inside a host it is the host's window that moves.
             let _ = ReleaseCapture();
-            SendMessageW(embed::top(hwnd), WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+            let window = embed::top(hwnd);
+            let (mut before, mut now) = (RECT::default(), RECT::default());
+            let _ = GetWindowRect(window, &mut before);
+            SendMessageW(window, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+            // The window stayed where it was: a plain click. The original's product name opens its About
+            // box, and its "A" lists the programs connected to its audio callback.
+            let _ = GetWindowRect(window, &mut now);
+            if before != now {
+                return;
+            }
+            if (12.0..224.0).contains(&x) && (2.0..44.0).contains(&y) {
+                if let Some(target) = menu::original(vm.as_ref()) {
+                    menu::forward(target, menu::ID_ABOUT);
+                }
+            } else if (314.0..332.0).contains(&x) && (12.0..29.0).contains(&y) {
+                pass_on(hwnd, vm.as_ref(), 323.0, 20.0, false, Some((on_screen(314.0, 30.0), false)));
+            }
         }
         After::Minimize => {
             if embed::on() {
@@ -1466,7 +1911,9 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
                 }
             }
         }
-        After::MainMenu { x, y } => {
+        // Inside the mixer: its own main menu, with its own ticks, under this Menu button.
+        After::MainMenu { x, y } if host::ready(vm.as_ref()).is_some() => hold(false, 1503.0, 24.0, Some((on_screen(x, y), true))),
+        After::MainMenu { x, y } | After::OwnMenu { x, y } => {
             let Ok(mut state) = cell.try_borrow().map(|app| menu::MenuState { lines: app.theme.lines, bright: app.theme.bright, image: app.theme.has_image(), ..app.menu }) else { return };
             let z = zoom_of(hwnd);
             let done = menu::main_menu(hwnd, vm.as_ref(), &mut state, x * z, y * z);
@@ -1571,9 +2018,25 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
         }
         After::Device { target, output, x, y, at } => {
             let Some(vm) = vm else { return };
-            // PotatoDeck's own device list: nothing is clicked in the Voicemeeter window.
+            // A new login is under way (a third of a second): the list is not there to read. The click waits.
+            if vm.busy() {
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.waiting = Some(After::Device { target, output, x, y, at });
+                }
+                return;
+            }
             let _ = at;
-            device_menu(hwnd, &vm, &target, output, x - 14.0, y + 18.0);
+            let k = index_in(target.as_bytes(), if output { b"Bus[" } else { b"Strip[" }).unwrap_or(0);
+            let there = on_screen(x - 14.0, y + 18.0);
+            match device_menu(hwnd, &vm, &target, output, host::ready(Some(&vm)).is_some(), x - 14.0, y + 18.0) {
+                Listed::Done => {}
+                Listed::Rename => run_after(hwnd, cell, After::Label(k)),
+                Listed::Window => {
+                    let (x, y) = if output { [(1160.0, 23.0), (1193.0, 23.0), (1226.0, 23.0), (1193.0, 68.0), (1226.0, 68.0)][k.min(4)] } else { (STRIP_X[k.min(4)] + 61.0, 77.0) };
+                    pass_on(hwnd, Some(&vm), x, y, false, None);
+                }
+                Listed::Strip => pass_on(hwnd, Some(&vm), STRIP_X[k.min(4)] + 76.0, 114.0, true, Some((there, false))),
+            }
         }
     }
 }
@@ -1623,7 +2086,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
     if embed::on() {
         match msg {
             // The child takes the keyboard focus on a click, so that the wheel arrives here.
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
                 if GetFocus() != hwnd {
                     let _ = SetFocus(hwnd);
                 }
@@ -1639,9 +2102,25 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                 embed::set_deck(HWND::default());
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
+            // A click for the original is passed on now that the button is up again, unless the mouse was
+            // taken elsewhere meanwhile.
+            WM_RBUTTONUP | WM_LBUTTONUP => {
+                let held = cell.try_borrow_mut().ok().and_then(|mut app| app.held.take()).filter(|held| held.right == (msg == WM_RBUTTONUP));
+                if let Some(held) = held {
+                    let mut mouse = POINT::default();
+                    let _ = GetCursorPos(&mut mouse);
+                    if (mouse.x - held.mouse.x).abs() < 30 && (mouse.y - held.mouse.y).abs() < 30 {
+                        let vm = cell.try_borrow().ok().and_then(|app| app.vm);
+                        pass_on(hwnd, vm.as_ref(), held.x, held.y, held.menu.is_some_and(|(_, main)| !main), held.menu);
+                    }
+                }
+                if msg == WM_RBUTTONUP {
+                    return LRESULT(0);
+                }
+            }
             // A child's default answer hands these on to its parent, here the mixer under the deck (a
-            // right button-up becomes WM_CONTEXTMENU there). They end at the deck.
-            WM_RBUTTONUP | WM_CONTEXTMENU | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK | WM_MOUSEHWHEEL | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK => return LRESULT(0),
+            // right button-up, handled above, becomes WM_CONTEXTMENU there). They end at the deck.
+            WM_CONTEXTMENU | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK | WM_MOUSEHWHEEL => return LRESULT(0),
             // A child window is never sized by its frame.
             WM_SIZING => return LRESULT(0),
             WM_TEST_FAIL if embed::testing() => panic!("failure asked for by PD_EMBED_TEST"),
@@ -1735,6 +2214,33 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             }
             let _ = RedrawWindow(hwnd, None, None, RDW_UPDATENOW);
         }
+        // The original's menu had its time to open. The main menu that did not come is shown from here.
+        WM_TIMER if wparam.0 == host::WAIT_TIMER => {
+            let _ = KillTimer(hwnd, host::WAIT_TIMER);
+            if host::missed() {
+                embed::note("the original's main menu did not open: PotatoDeck's own is shown");
+                run_after(hwnd, cell, After::OwnMenu { x: 1462.0, y: 36.0 });
+            }
+        }
+        // An entry of the original's main menu was chosen.
+        host::WM_PICKED => match wparam.0 {
+            host::PICK_SETTINGS => {
+                let _ = PostMessageW(hwnd, panelwin::WM_PANEL_OPEN, WPARAM(0), LPARAM(0));
+            }
+            host::PICK_CLOSE => remove_deck(hwnd),
+            menu::ID_EJECT => {
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.recorder.eject();
+                }
+            }
+            _ => {}
+        },
+        WM_WAITED => {
+            let after = cell.try_borrow_mut().ok().and_then(|mut app| app.waiting.take());
+            if let Some(after) = after {
+                run_after(hwnd, cell, after);
+            }
+        }
         WM_TIMER | pace::WM_BEAT => {
             // The timer is there for the times when a menu or a dialog runs its own message loop.
             if msg == WM_TIMER && !pace::beat(true) {
@@ -1749,6 +2255,10 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                 app.aimed();
                 app.send(false);
                 app.tick();
+                // Posted, not run here: a menu runs its own message loop.
+                if app.waiting.is_some() && app.vm.is_some_and(|vm| !vm.busy()) {
+                    let _ = PostMessageW(hwnd, WM_WAITED, WPARAM(0), LPARAM(0));
+                }
                 sleep_after = app.theme.sleep_after as u64;
             }
             // Minimized: nothing is drawn. The user is working in another program: the deck goes on
@@ -1787,7 +2297,10 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                 return LRESULT(0);
             }
             let (x, y) = mouse();
-            let after = cell.try_borrow_mut().map_or(After::Nothing, |mut app| app.down(x, y, msg == WM_LBUTTONDBLCLK));
+            let after = cell.try_borrow_mut().map_or(After::Nothing, |mut app| {
+                app.keys(wparam);
+                app.down(x, y, msg == WM_LBUTTONDBLCLK)
+            });
             run_after(hwnd, cell, after);
         }
         WM_MOUSEMOVE => {
@@ -1811,6 +2324,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             }
             let (x, y) = mouse();
             if let Ok(mut app) = cell.try_borrow_mut() {
+                app.keys(wparam);
                 if app.dragging() {
                     app.aim = Some((x, y));
                     pace::want(hwnd);
@@ -2010,9 +2524,9 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             }
         }
         valedit::WM_VALEDIT => {
-            if let Some((id, value)) = valedit::finish(wparam.0, lparam.0) {
+            if let Some((tag, text)) = valedit::finish(wparam.0, lparam.0) {
                 if let Ok(mut app) = cell.try_borrow_mut() {
-                    app.set(id, (value.clamp(GAIN_MIN, GAIN_MAX) * 10.0).round() / 10.0);
+                    app.typed(tag, &text);
                 }
             }
             // The box was a child of the deck: the focus it held comes back to the deck.
@@ -2022,16 +2536,20 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
         }
         WM_CTLCOLOREDIT => return valedit::colors(wparam, lparam).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
         // A middle click opens the settings of what is under the mouse.
-        WM_MBUTTONDOWN => {
+        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
             let (x, y) = mouse();
             let found = cell.try_borrow().ok().map(|app| (app.settings_for(x, y), panelwin::Row::all(&app.theme)));
             if let Some(((place, tab), rows)) = found {
                 panelwin::open_at(hwnd, &rows, place, tab);
             }
         }
-        WM_RBUTTONDOWN => {
+        // The second of two quick right clicks arrives as a double click: it counts like the first.
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
             let (x, y) = mouse();
-            let after = cell.try_borrow_mut().map_or(After::Nothing, |mut app| app.right(x, y));
+            let after = cell.try_borrow_mut().map_or(After::Nothing, |mut app| {
+                app.keys(wparam);
+                app.right(x, y)
+            });
             run_after(hwnd, cell, after);
         }
         WM_MOUSEWHEEL => {

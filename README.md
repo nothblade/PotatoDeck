@@ -38,6 +38,13 @@ Voicemeeter starts with Windows, it starts with its original interface; close it
 ## Using it
 
 - Everything works as in the original: left click, right click, drag, mouse wheel.
+- **Right click** on an input's name or device: the device list, "Rename..." and the strip menu (reset, copy,
+  paste, save, load). On a virtual input's name: rename, multichannel mode, latency, strip menu. On Comp.,
+  Gate or Denoiser: their detailed values. On a fader: type its value (at its bottom end: the name). On
+  VBAN: the chat room. On the cassette: the recorder options.
+- Drag in a level meter to set its limiter, double click to switch it off.
+- **SEL** on a master bus turns the input faders to that bus's own mix; Ctrl+click selects several.
+- The **Menu** button opens Voicemeeter's own menu, with PotatoDeck's entries added.
 - **Menu - PotatoDeck settings...** opens the settings window. A middle click on any part of the
   interface opens the settings page for that part.
 - Drag the three lines in the bottom right corner to resize the window.
