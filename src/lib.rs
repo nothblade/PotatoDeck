@@ -12,6 +12,7 @@ mod eq;
 mod layout;
 mod menu;
 mod mirror;
+mod pace;
 mod panelwin;
 mod recorder;
 mod theme;

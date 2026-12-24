@@ -131,21 +131,25 @@ impl Apps {
             {
                 let mut w = Worker::default();
                 let mut n = 0u32;
+                let mut due = Instant::now();
                 loop {
                     if STOP.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
                     // 20 times a second: commands, volumes, levels. Once a second: the list itself.
-                    match rx.recv_timeout(Duration::from_millis(50)) {
+                    // A command is carried out at once, but does not bring the rest forward: the row
+                    // dragged shows the value set here meanwhile.
+                    match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
                         Ok(cmd) => {
                             w.run(cmd);
-                            while let Ok(cmd) = rx.try_recv() {
-                                w.run(cmd);
+                            if Instant::now() < due {
+                                continue;
                             }
                         }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
+                    due = Instant::now() + Duration::from_millis(50);
                     if n % 20 == 0 {
                         w.refresh();
                     }
@@ -186,6 +190,10 @@ impl Apps {
 
     fn set_vol(&mut self, id: u64, v: f32) {
         let v = (v.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        // The mouse moved, but not by a whole step.
+        if self.held.get(&id).is_some_and(|h| h.0 == Some(v) && h.2.elapsed() < HOLD) {
+            return;
+        }
         let entry = self.held.entry(id).or_insert((None, None, Instant::now()));
         entry.0 = Some(v);
         entry.2 = Instant::now();
@@ -224,6 +232,11 @@ impl Apps {
         if let Some((id, off)) = self.drag {
             self.set_vol(id, (x - off - TRACK_X) / TRACK_W);
         }
+    }
+
+    /// A volume follows the mouse.
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
     }
 
     pub fn up(&mut self) {

@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use windows::core::{Result, HSTRING};
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U};
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES};
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_BITMAP_PROPERTIES};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnDemand,
@@ -730,7 +730,7 @@ impl Theme {
             if !rounded {
                 g.clip(x, y, w, h);
             }
-            g.t.DrawBitmap(bitmap, Some(&dest), panel.opacity as f32 / 100.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            g.picture(bitmap, [frames.frames[shown].as_ptr() as u64, (fit[3] as u64) << 32 | fit[4] as u32 as u64], &dest, panel.opacity as f32 / 100.0, None);
             if rounded {
                 g.unclip_round();
             } else {
@@ -807,7 +807,7 @@ impl Theme {
             let (sx, sy) = ((size.width - sw) / 2.0, (size.height - sh) / 2.0);
             let source = D2D_RECT_F { left: sx, top: sy, right: sx + sw, bottom: sy + sh };
             let dest = D2D_RECT_F { left: 0.0, top: 0.0, right: W, bottom: H };
-            g.t.DrawBitmap(bitmap, Some(&dest), self.opacity as f32 / 100.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&source));
+            g.picture(bitmap, [frames.frames[shown].as_ptr() as u64, 0], &dest, self.opacity as f32 / 100.0, Some(&source));
         }
         // Brightness: a black or a white layer over the picture, under everything else.
         if self.bright != 100 {

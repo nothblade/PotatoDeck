@@ -5,17 +5,19 @@ use std::collections::HashMap;
 
 use windows::core::{w, Interface, Result};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1Layer, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+    ID2D1Bitmap, ID2D1BitmapRenderTarget, ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1Layer, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
     D2D1_TEXT_ANTIALIAS_MODE_ALIASED, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteFactory, IDWriteRenderingParams, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_GDI_CLASSIC, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_PIXEL_GEOMETRY_RGB,
+    IDWriteFactory, IDWriteRenderingParams, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MATRIX, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_PIXEL_GEOMETRY_RGB,
     DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_GDI_CLASSIC, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use crate::layout::*;
 
@@ -45,8 +47,25 @@ pub const DIM: u32 = 0x5F7889;
 pub const TITLE: u32 = 0x6E8FAF;
 pub const METER_ON: u32 = 0x84AFB8;
 
+/// A text laid out and ready, with everything needed to draw it.
+struct Line {
+    /// See `text_mode`.
+    mode: u8,
+    m: Matrix3x2,
+    x: f32,
+    y: f32,
+    hex: u32,
+    layout: IDWriteTextLayout,
+}
+
+/// What a text's layout depends on: the text, font flags, alignment, size, box, and scaling.
+type LayoutKey = (String, u8, u8, u32, [u32; 4]);
+
+/// Layouts kept at most; then the store is emptied (values that change leave old ones behind).
+const LAYOUTS: usize = 2000;
+
 pub struct Gfx {
-    pub t: ID2D1HwndRenderTarget,
+    pub t: ID2D1RenderTarget,
     b: ID2D1SolidColorBrush,
     dw: IDWriteFactory,
     fonts: RefCell<HashMap<(u8, u32), IDWriteTextFormat>>,
@@ -107,6 +126,52 @@ pub struct Gfx {
     handle_seen: RefCell<Vec<(f32, f32, f32)>>,
     /// The user's colours for what is lit, in place of Voicemeeter's `LIT` colours.
     lit: Cell<[Option<u32>; 9]>,
+    /// The transform set now, and how many clips are open.
+    now: Cell<Matrix3x2>,
+    clips: Cell<u32>,
+    layouts: RefCell<HashMap<LayoutKey, IDWriteTextLayout>>,
+    /// Text is kept back in `lines` until `texts`: shapes and the kinds of text drawn in turn cost many
+    /// times as much as all of one kind together.
+    hold: Cell<bool>,
+    lines: RefCell<Vec<Line>>,
+    /// A see-through target: ClearType and aliased text cannot be drawn on it and stays in `lines`.
+    see_through_target: bool,
+    /// Nothing is drawn: every drawing call only goes into the number `noted` (see `note`).
+    noting: Cell<bool>,
+    noted: Cell<u64>,
+}
+
+/// A bitmap to draw on, of the window's size, that keeps what was drawn while its `key` stays the same.
+pub struct Sheet {
+    pub g: Gfx,
+    pub key: Cell<Option<(u64, u64)>>,
+    target: ID2D1BitmapRenderTarget,
+}
+
+impl Sheet {
+    /// `solid`: with a background of its own (ClearType needs that), else see-through.
+    pub fn new(window: &Gfx, solid: bool) -> Result<Sheet> {
+        let alpha: D2D1_ALPHA_MODE = if solid { D2D1_ALPHA_MODE_IGNORE } else { D2D1_ALPHA_MODE_PREMULTIPLIED };
+        let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: alpha };
+        let target = unsafe { window.t.CreateCompatibleRenderTarget(None, None, Some(&format), D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE)? };
+        let mut g = Gfx::new(&target, window.dw.clone())?;
+        g.see_through_target = !solid;
+        g.hold.set(true);
+        Ok(Sheet { g, key: Cell::new(None), target })
+    }
+
+    /// Draws the sheet anew with `body`.
+    pub unsafe fn draw(&self, key: (u64, u64), body: impl FnOnce(&Gfx)) -> Result<()> {
+        self.key.set(None);
+        self.g.lines.borrow_mut().clear();
+        self.g.t.BeginDraw();
+        self.g.t.Clear(self.g.see_through_target.then_some(&D2D1_COLOR_F::default() as *const _).or(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })));
+        body(&self.g);
+        self.g.texts();
+        self.g.t.EndDraw(None, None)?;
+        self.key.set(Some(key));
+        Ok(())
+    }
 }
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
@@ -114,22 +179,56 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
 }
 
 impl Gfx {
-    pub fn new(t: ID2D1HwndRenderTarget, dw: IDWriteFactory) -> Result<Gfx> {
+    pub fn new(t: &impl Interface, dw: IDWriteFactory) -> Result<Gfx> {
+        let t: ID2D1RenderTarget = t.cast()?;
         let b = unsafe { t.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, None)? };
         // Three text set-ups, picked per call by the PIXEL and CT flags (see `text_mode`).
         let factory = unsafe { t.GetFactory().ok() };
         let classic = unsafe { dw.CreateCustomRenderingParams(1.8, 0.5, 1.0, DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_GDI_CLASSIC).ok() };
         let aliased = unsafe { dw.CreateCustomRenderingParams(1.8, 0.0, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_ALIASED).ok() };
-        let g = Gfx { t, b, dw, fonts: RefCell::new(HashMap::new()), factory, classic, aliased, base: Cell::new(1.0), see_through: Cell::new(false), tints: Cell::new((None, None)), thick: Cell::new(1.0), fader_colour: Cell::new((None, None)), meter_colour: Cell::new((None, None)), fader_text: Cell::new(None), meter_frame: Cell::new(None), meter_bars: Cell::new(false), meter_look: Cell::new((None, 1.0, 100)), meter_top: Cell::new(None), handle: Cell::new(None), handle_pic: Cell::new(false), handle_spots: RefCell::new(Vec::new()), sep: Cell::new((None, true)), tape_btn: Cell::new((None, true)), handle_look: Cell::new((1.0, true)), handle_seen: RefCell::new(Vec::new()), lit: Cell::new([None; 9]), sep_look: Cell::new((1.0, 1.0)), surround_look: Cell::new([true; 3]), arrows: Cell::new(true), marks: Cell::new(None) };
+        let g = Gfx { t, b, dw, fonts: RefCell::new(HashMap::new()), factory, classic, aliased, base: Cell::new(1.0), see_through: Cell::new(false), tints: Cell::new((None, None)), thick: Cell::new(1.0), fader_colour: Cell::new((None, None)), meter_colour: Cell::new((None, None)), fader_text: Cell::new(None), meter_frame: Cell::new(None), meter_bars: Cell::new(false), meter_look: Cell::new((None, 1.0, 100)), meter_top: Cell::new(None), handle: Cell::new(None), handle_pic: Cell::new(false), handle_spots: RefCell::new(Vec::new()), sep: Cell::new((None, true)), tape_btn: Cell::new((None, true)), handle_look: Cell::new((1.0, true)), handle_seen: RefCell::new(Vec::new()), lit: Cell::new([None; 9]), sep_look: Cell::new((1.0, 1.0)), surround_look: Cell::new([true; 3]), arrows: Cell::new(true), marks: Cell::new(None), now: Cell::new(Matrix3x2::identity()), clips: Cell::new(0), layouts: RefCell::new(HashMap::new()), hold: Cell::new(false), lines: RefCell::new(Vec::new()), see_through_target: false, noting: Cell::new(false), noted: Cell::new(0) };
         g.text_mode(2);
         Ok(g)
+    }
+
+    /// The window has a new size (the target is a window's).
+    pub fn resize(&self, width: u32, height: u32) -> Result<()> {
+        unsafe { self.t.cast::<ID2D1HwndRenderTarget>()?.Resize(&D2D_SIZE_U { width, height }) }
+    }
+
+    /// Runs `body` without drawing anything, and gives a number made from every drawing call in it. The
+    /// same number as last time means the same picture. It costs a small part of the drawing itself.
+    pub fn note(&self, body: impl FnOnce()) -> u64 {
+        self.noted.set(0);
+        self.noting.set(true);
+        body();
+        self.noting.set(false);
+        self.noted.get()
+    }
+
+    fn mix(&self, n: u64) {
+        self.noted.set((self.noted.get().rotate_left(23) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    }
+
+    /// While noting: takes the call in, and true (the caller then draws nothing).
+    fn noted(&self, call: u8, numbers: &[f32]) -> bool {
+        if self.noting.get() {
+            self.mix(call as u64);
+            for n in numbers {
+                self.mix(n.to_bits() as u64);
+            }
+        }
+        self.noting.get()
     }
 
     /// Sets a transform on top of the window's zoom.
     fn xf(&self, m: Matrix3x2) {
         let s = self.base.get();
         let m = Matrix3x2 { M11: m.M11 * s, M12: m.M12 * s, M21: m.M21 * s, M22: m.M22 * s, M31: m.M31 * s, M32: m.M32 * s };
-        unsafe { self.t.SetTransform(&m) };
+        self.now.set(m);
+        if !self.noted(1, &[m.M11, m.M12, m.M21, m.M22, m.M31, m.M32]) {
+            unsafe { self.t.SetTransform(&m) };
+        }
     }
 
     /// Call after BeginDraw: s = window width / 1645.
@@ -169,6 +268,10 @@ impl Gfx {
             Some(n) => self.lit.get()[n].unwrap_or(hex),
             None => hex,
         };
+        if self.noting.get() {
+            self.mix((hex as u64) << 32 | a.to_bits() as u64);
+            return;
+        }
         let c = D2D1_COLOR_F { r: (hex >> 16 & 255) as f32 / 255.0, g: (hex >> 8 & 255) as f32 / 255.0, b: (hex & 255) as f32 / 255.0, a };
         unsafe { self.b.SetColor(&c) };
     }
@@ -372,11 +475,17 @@ impl Gfx {
         if !self.area(hex, a) {
             return;
         }
+        if self.noted(2, &[x, y, w, h]) {
+            return;
+        }
         unsafe { self.t.FillRectangle(&rect(x, y, w, h), &self.b) };
     }
 
     pub fn rr(&self, x: f32, y: f32, w: f32, h: f32, r: f32, hex: u32, a: f32) {
         if !self.area(hex, a) {
+            return;
+        }
+        if self.noted(3, &[x, y, w, h, r]) {
             return;
         }
         unsafe { self.t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(x, y, w, h), radiusX: r, radiusY: r }, &self.b) };
@@ -385,6 +494,9 @@ impl Gfx {
     /// Outline of a rounded rectangle, kept on pixel centres so thin strokes stay sharp.
     pub fn rr_o(&self, x: f32, y: f32, w: f32, h: f32, r: f32, sw: f32, hex: u32, a: f32) {
         self.col(self.stroke(hex), a);
+        if self.noted(4, &[x, y, w, h, r, sw * self.thick.get()]) {
+            return;
+        }
         let rc = rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0);
         unsafe { self.t.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rc, radiusX: r, radiusY: r }, &self.b, sw * self.thick.get(), None) };
     }
@@ -393,30 +505,50 @@ impl Gfx {
         if !self.area(hex, a) {
             return;
         }
+        if self.noted(5, &[cx, cy, r]) {
+            return;
+        }
         unsafe { self.t.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r }, &self.b) };
     }
 
     pub fn ellipse_o(&self, cx: f32, cy: f32, rx: f32, ry: f32, sw: f32, hex: u32, a: f32) {
         self.col(self.stroke(hex), a);
+        if self.noted(6, &[cx, cy, rx, ry, sw * self.thick.get()]) {
+            return;
+        }
         unsafe { self.t.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: rx, radiusY: ry }, &self.b, sw * self.thick.get(), None) };
     }
 
     pub fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, sw: f32, hex: u32, a: f32) {
         self.col(self.stroke(hex), a);
+        if self.noted(7, &[x1, y1, x2, y2, sw * self.thick.get()]) {
+            return;
+        }
         unsafe { self.t.DrawLine(D2D_POINT_2F { x: x1, y: y1 }, D2D_POINT_2F { x: x2, y: y2 }, &self.b, sw * self.thick.get(), None) };
     }
 
     pub fn clip(&self, x: f32, y: f32, w: f32, h: f32) {
+        if self.noted(8, &[x, y, w, h]) {
+            return;
+        }
+        self.clips.set(self.clips.get() + 1);
         unsafe { self.t.PushAxisAlignedClip(&rect(x, y, w, h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
     }
 
     pub fn unclip(&self) {
+        if self.noted(9, &[]) {
+            return;
+        }
+        self.clips.set(self.clips.get() - 1);
         unsafe { self.t.PopAxisAlignedClip() };
     }
 
     /// Clips to a rounded rectangle. True when it did: then end it with `unclip_round`.
     pub fn clip_round(&self, x: f32, y: f32, w: f32, h: f32, r: f32) -> bool {
         let Some(factory) = &self.factory else { return false };
+        if self.noted(10, &[x, y, w, h, r]) {
+            return true;
+        }
         unsafe {
             let shape = D2D1_ROUNDED_RECT { rect: rect(x, y, w, h), radiusX: r, radiusY: r };
             let Ok(geo) = factory.CreateRoundedRectangleGeometry(&shape) else { return false };
@@ -437,7 +569,34 @@ impl Gfx {
     }
 
     pub fn unclip_round(&self) {
+        if self.noted(11, &[]) {
+            return;
+        }
         unsafe { self.t.PopLayer() };
+    }
+
+    /// A picture, or its part `source`, drawn into `dest`. `id`: tells its pixels from those of another
+    /// picture that got the same place in memory.
+    pub fn picture(&self, bitmap: &ID2D1Bitmap, id: [u64; 2], dest: &D2D_RECT_F, alpha: f32, source: Option<&D2D_RECT_F>) {
+        let from = source.copied().unwrap_or_default();
+        if self.noted(12, &[dest.left, dest.top, dest.right, dest.bottom, alpha, from.left, from.top, from.right, from.bottom]) {
+            for n in [bitmap.as_raw() as u64, id[0], id[1]] {
+                self.mix(n);
+            }
+            return;
+        }
+        unsafe { self.t.DrawBitmap(bitmap, Some(dest), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, source.map(|r| r as *const _)) };
+    }
+
+    /// Copies a sheet over the whole target, pixel for pixel.
+    pub fn sheet(&self, sheet: &Sheet) -> Result<()> {
+        unsafe {
+            let bitmap = sheet.target.GetBitmap()?;
+            self.t.SetTransform(&Matrix3x2::identity());
+            self.t.DrawBitmap(&bitmap, None, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+            self.t.SetTransform(&self.now.get());
+        }
+        Ok(())
     }
 
     fn font(&self, size: f32, flags: u8) -> Option<IDWriteTextFormat> {
@@ -468,26 +627,114 @@ impl Gfx {
 
     /// Text in a box, vertically centred and clipped to the box.
     pub fn text(&self, s: &str, x: f32, y: f32, w: f32, h: f32, size: f32, flags: u8, hex: u32, align: u8) {
-        let Some(f) = self.font(size, flags) else { return };
+        let hex = self.ink(hex);
+        if self.noted(13, &[x, y, w, h, size]) {
+            self.col(hex, 1.0);
+            self.mix((flags as u64) << 8 | align as u64);
+            self.mix(s.len() as u64);
+            for part in s.as_bytes().chunks(8) {
+                self.mix(part.iter().fold(0, |n, b| n << 8 | *b as u64));
+            }
+            return;
+        }
+        let mode = if flags & PIXEL != 0 {
+            1
+        } else if flags & CT != 0 && self.classic.is_some() {
+            0
+        } else {
+            2
+        };
+        let Some(layout) = self.layout(s, w, h, size, flags, align, mode) else { return };
+        let line = Line { mode, m: self.now.get(), x, y, hex, layout };
+        // Under a clip the text belongs between the shapes around it (the caption under a fader's knob).
+        if (self.see_through_target && mode != 2) || (self.hold.get() && self.clips.get() == 0) {
+            self.lines.borrow_mut().push(line);
+            return;
+        }
+        if mode != 2 {
+            self.text_mode(mode);
+        }
+        self.draw_line(&line);
+        if mode != 2 {
+            self.text_mode(2);
+        }
+    }
+
+    /// The text laid out, from the store when it was there before.
+    #[allow(clippy::too_many_arguments)]
+    fn layout(&self, s: &str, w: f32, h: f32, size: f32, flags: u8, align: u8, mode: u8) -> Option<IDWriteTextLayout> {
+        let m = self.now.get();
+        let key = (s.to_string(), flags, align, (size * 4.0) as u32, [w.to_bits(), h.to_bits(), m.M11.to_bits(), m.M12.to_bits()]);
+        let mut all = self.layouts.borrow_mut();
+        if let Some(layout) = all.get(&key) {
+            return Some(layout.clone());
+        }
+        let f = self.font(size, flags)?;
         let wide: Vec<u16> = s.encode_utf16().collect();
-        self.col(self.ink(hex), 1.0);
-        unsafe {
+        let layout = unsafe {
             let _ = f.SetTextAlignment(match align {
                 CENTER => DWRITE_TEXT_ALIGNMENT_CENTER,
                 RIGHT => DWRITE_TEXT_ALIGNMENT_TRAILING,
                 _ => DWRITE_TEXT_ALIGNMENT_LEADING,
             });
-            // GDI-classic rendering only accepts GDI-classic measuring (anything else fails the whole frame).
-            let special = flags & (PIXEL | CT) != 0 && (flags & PIXEL != 0 || self.classic.is_some());
-            if special {
-                self.text_mode(if flags & PIXEL != 0 { 1 } else { 0 });
+            if mode == 2 {
+                self.dw.CreateTextLayout(&wide, &f, w, h).ok()?
+            } else {
+                // GDI-classic rendering only accepts GDI-classic measuring (anything else fails the whole
+                // frame), and that depends on the size the text has on the screen.
+                let scaled = DWRITE_MATRIX { m11: m.M11, m12: m.M12, m21: m.M21, m22: m.M22, dx: 0.0, dy: 0.0 };
+                self.dw.CreateGdiCompatibleTextLayout(&wide, &f, w, h, 1.0, Some(&scaled), false).ok()?
             }
-            let measuring = if special { DWRITE_MEASURING_MODE_GDI_CLASSIC } else { DWRITE_MEASURING_MODE_NATURAL };
-            self.t.DrawText(&wide, &f, &rect(x, y, w, h), &self.b, D2D1_DRAW_TEXT_OPTIONS_CLIP, measuring);
-            if special {
+        };
+        if all.len() >= LAYOUTS {
+            all.clear();
+        }
+        all.insert(key, layout.clone());
+        Some(layout)
+    }
+
+    fn draw_line(&self, line: &Line) {
+        self.col(line.hex, 1.0);
+        unsafe { self.t.DrawTextLayout(D2D_POINT_2F { x: line.x, y: line.y }, &line.layout, &self.b, D2D1_DRAW_TEXT_OPTIONS_CLIP) };
+    }
+
+    /// Keeps text back until `texts` is called (at the latest before EndDraw).
+    pub fn hold_texts(&self) {
+        self.hold.set(true);
+    }
+
+    /// Draws the text kept back, one kind after the other. On a see-through target the kinds that need a
+    /// background stay, for `texts_of`.
+    pub fn texts(&self) {
+        let mut lines = std::mem::take(&mut *self.lines.borrow_mut());
+        self.draw_lines(&lines, if self.see_through_target { &[2] } else { &[2, 0, 1] });
+        if self.see_through_target {
+            lines.retain(|line| line.mode != 2);
+            *self.lines.borrow_mut() = lines;
+        }
+    }
+
+    /// Draws the text a see-through sheet could not take.
+    pub fn texts_of(&self, sheet: &Sheet) {
+        self.draw_lines(&sheet.g.lines.borrow(), &[0, 1]);
+    }
+
+    fn draw_lines(&self, lines: &[Line], modes: &[u8]) {
+        for mode in modes {
+            let mut set = false;
+            for line in lines.iter().filter(|line| line.mode == *mode) {
+                if !set && *mode != 2 {
+                    self.text_mode(*mode);
+                }
+                set = true;
+                unsafe { self.t.SetTransform(&line.m) };
+                self.draw_line(line);
+            }
+            if set && *mode != 2 {
                 self.text_mode(2);
             }
         }
+        unsafe { self.t.SetTransform(&self.now.get()) };
     }
 
     /// Like `text`, with the glyphs squeezed horizontally by `sx` (the original's condensed captions).
@@ -514,6 +761,12 @@ impl Gfx {
     pub fn poly(&self, pts: &[(f32, f32)], hex: u32, a: f32) {
         let Some(factory) = &self.factory else { return };
         if pts.len() < 3 || !self.area(hex, a) {
+            return;
+        }
+        if self.noting.get() {
+            for p in pts {
+                self.noted(14, &[p.0, p.1]);
+            }
             return;
         }
         unsafe {

@@ -73,8 +73,40 @@ struct Pending {
     /// First and newest write of this run.
     first: Instant,
     last: Instant,
+    /// Something else than `base` was read since: the link takes writes. `base` is no sign of anything
+    /// any more then; a fader moved to and fro passes over it again and again.
+    alive: bool,
     /// How often it was repeated after a new login.
     retries: u8,
+}
+
+/// What a read of a written parameter means (see `Vm::check_link`).
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    /// It arrived, or is none of our business: no longer followed.
+    Done,
+    Wait,
+    /// The write never arrived.
+    Lost,
+}
+
+impl Pending {
+    fn judge(&mut self, read: f32, now: Instant) -> Verdict {
+        if same(read, self.value) {
+            return Verdict::Done;
+        }
+        if !same(read, self.base) {
+            self.alive = true;
+        }
+        if self.alive {
+            return if now.duration_since(self.last) < GIVE_UP { Verdict::Wait } else { Verdict::Done };
+        }
+        if now.duration_since(self.first) < SETTLE {
+            Verdict::Wait
+        } else {
+            Verdict::Lost
+        }
+    }
 }
 
 /// A one-shot write waiting for the helper thread's new login (embedded edition).
@@ -391,7 +423,7 @@ impl Vm {
             }
             None => {
                 if let Some(base) = self.get(name) {
-                    link.pending.push(Pending { name: name.to_owned(), value, base, first: now, last: now, retries: 0 });
+                    link.pending.push(Pending { name: name.to_owned(), value, base, first: now, last: now, alive: false, retries: 0 });
                 }
             }
         }
@@ -421,16 +453,13 @@ impl Vm {
         let known = link.refused.as_ref().map(|r| r.0.clone());
         let mut dead = false;
         let mut refused = None;
-        link.pending.retain(|p| {
+        let now = Instant::now();
+        link.pending.retain_mut(|p| {
             let Some(v) = self.get(&p.name) else { return false };
-            if same(v, p.value) {
-                return false;
-            }
-            if !same(v, p.base) {
-                return p.last.elapsed() < GIVE_UP;
-            }
-            if p.first.elapsed() < SETTLE {
-                return true;
+            match p.judge(v, now) {
+                Verdict::Done => return false,
+                Verdict::Wait => return true,
+                Verdict::Lost => {}
             }
             // A control Voicemeeter is known to refuse just now is no reason for a new login.
             if known.as_ref() == Some(&p.name) {
@@ -516,5 +545,43 @@ impl Vm {
             }
         }
         list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn written(value: f32, base: f32, at: Instant) -> Pending {
+        Pending { name: CString::default(), value, base, first: at, last: at, alive: false, retries: 0 }
+    }
+
+    #[test]
+    fn a_value_that_never_left_its_place_is_lost() {
+        let t = Instant::now();
+        let mut p = written(-10.0, 0.0, t);
+        assert_eq!(p.judge(0.0, t + SETTLE / 2), Verdict::Wait);
+        assert_eq!(p.judge(0.0, t + SETTLE), Verdict::Lost);
+        assert_eq!(p.judge(-10.0, t + SETTLE), Verdict::Done);
+    }
+
+    #[test]
+    fn passing_over_the_first_value_again_is_no_dead_link() {
+        let t = Instant::now();
+        let mut p = written(-10.0, 0.0, t);
+        assert_eq!(p.judge(-4.0, t + SETTLE / 5), Verdict::Wait);
+        // Still being dragged, a second later: back over the value it began at.
+        p.value = 3.0;
+        p.last = t + SETTLE * 4;
+        assert_eq!(p.judge(0.0, t + SETTLE * 4), Verdict::Wait);
+        assert_eq!(p.judge(3.0, t + SETTLE * 4), Verdict::Done);
+    }
+
+    #[test]
+    fn a_value_changed_by_someone_else_is_left_alone_in_the_end() {
+        let t = Instant::now();
+        let mut p = written(-10.0, 0.0, t);
+        assert_eq!(p.judge(5.0, t + GIVE_UP / 2), Verdict::Wait);
+        assert_eq!(p.judge(5.0, t + GIVE_UP), Verdict::Done);
     }
 }

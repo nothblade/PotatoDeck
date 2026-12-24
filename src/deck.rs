@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::draw::*;
 use crate::layout::*;
 use crate::vm::Vm;
-use crate::{apps, embed, eq, menu, panelwin, recorder, theme, valedit};
+use crate::{apps, embed, eq, menu, pace, panelwin, recorder, theme, valedit};
 
 const TIMER: usize = 1;
 /// For testing the embedded edition only: with the environment variable PD_EMBED_TEST set, this message
@@ -41,6 +41,11 @@ const WM_TEST_FAIL: u32 = WM_APP + 0x7E;
 const VIRT_COLUMN: (f32, f32) = (798.0, 906.0);
 /// How long a value written here wins over what Voicemeeter reports back.
 const HOLD: Duration = Duration::from_millis(350);
+/// While something is dragged, the parameters are read a few at a time: once round in this time.
+const SCAN: Duration = Duration::from_millis(45);
+/// The least time between two reads of the names and devices, and the same during a drag.
+const STRINGS_GAP: Duration = Duration::from_millis(250);
+const STRINGS_GAP_DRAG: Duration = Duration::from_millis(1000);
 
 /// What is left to do after a mouse click was handled. These steps run their own message loop (a menu, a
 /// dialog, moving the window) or send messages back to this window, so they are carried out by
@@ -70,11 +75,42 @@ struct Drag {
     v0: f32,
 }
 
+/// The parts of a frame that seldom change, each drawn anew only when it did (see `App::bake`).
+struct Sheets {
+    /// Captions and controls, on a see-through ground.
+    top: Sheet,
+    /// The pictures with `top` over them: all of the window but what moves.
+    base: Sheet,
+}
+
+/// Which pictures `draw_pictures` found to draw.
+#[derive(Default)]
+struct Pictured {
+    /// The background or a section has one.
+    any: bool,
+    pads: [bool; 5],
+}
+
 struct App {
     hwnd: HWND,
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     gfx: Option<Gfx>,
+    sheets: Option<Sheets>,
+    /// The control last moved with the mouse or the wheel. It is drawn on every frame, over the sheets.
+    hot: usize,
+    /// During a drag: the newest mouse position, not yet worked in.
+    aim: Option<(f32, f32)>,
+    /// Values of the control being moved, on their way to Voicemeeter.
+    outbox: pace::Outbox,
+    /// Voicemeeter changed something that is not read yet.
+    unread: bool,
+    /// During a drag: how far the current round of reads has come, and when it last went on.
+    cursor: usize,
+    scanned: Instant,
+    /// The same for the names and devices, and when they were read.
+    strings_due: bool,
+    strings_at: Instant,
     vm: Option<Vm>,
     /// Voicemeeter is running and answering.
     live: bool,
@@ -123,11 +159,87 @@ impl App {
         if id == NONE {
             return;
         }
+        self.outbox.forget(id);
         self.params.vals[id] = v;
         self.params.touched[id] = Some(Instant::now());
         if let Some(vm) = &self.vm {
             vm.set(&self.params.names[id], v);
         }
+    }
+
+    /// Like `set`, for a value that follows the mouse or the wheel: shown at once, written at a pace
+    /// Voicemeeter can use (`send`).
+    fn follow(&mut self, id: usize, v: f32) {
+        if id == NONE || self.params.vals[id] == v {
+            return;
+        }
+        self.params.vals[id] = v;
+        self.params.touched[id] = Some(Instant::now());
+        self.outbox.put(id, v);
+    }
+
+    /// Writes what `follow` left to write. `last`: all of it now, whenever the last write was.
+    fn send(&mut self, last: bool) {
+        let now = Instant::now();
+        for (id, v) in self.outbox.take(now, last) {
+            self.params.touched[id] = Some(now);
+            if let Some(vm) = &self.vm {
+                vm.set(&self.params.names[id], v);
+            }
+        }
+    }
+
+    /// The one or two parameters of the control being dragged. They are the user's until the button is up.
+    fn held(&self) -> [usize; 2] {
+        let Some(wd) = self.drag.as_ref().and_then(|d| self.widgets.get(d.widget)) else { return [NONE; 2] };
+        match &wd.kind {
+            Kind::Pad { strip, px, py } => [px[self.panel[*strip]], py[self.panel[*strip]]],
+            Kind::Surround { py } => [wd.param, *py],
+            _ => [wd.param, NONE],
+        }
+    }
+
+    fn read_params(&mut self, vm: Vm, from: usize, to: usize) {
+        let held = self.held();
+        for i in from..to {
+            if held.contains(&i) || self.params.touched[i].is_some_and(|t| t.elapsed() < HOLD) {
+                continue;
+            }
+            if let Some(v) = vm.get(&self.params.names[i]) {
+                self.params.vals[i] = v;
+            }
+        }
+    }
+
+    /// During a drag nearly every tick finds something changed (the drag's own writes), so the reads are
+    /// spread over the frames: `SCAN` for all parameters. What changes elsewhere still shows in time.
+    fn read_some(&mut self) {
+        let Some(vm) = self.vm.filter(|vm| !vm.busy()) else { return };
+        let since = std::mem::replace(&mut self.scanned, Instant::now()).elapsed();
+        if self.cursor == 0 && !std::mem::take(&mut self.unread) {
+            return;
+        }
+        let all = self.params.names.len();
+        let to = (self.cursor + share(all, since)).min(all);
+        self.read_params(vm, self.cursor, to);
+        self.cursor = if to == all { 0 } else { to };
+    }
+
+    /// Brings in the newest mouse position of a drag.
+    fn aimed(&mut self) {
+        if let Some((x, y)) = self.aim.take() {
+            self.moved(x, y);
+        }
+    }
+
+    /// One step of a drag, right before its frame. True when something is left to write.
+    fn step(&mut self) -> bool {
+        self.aimed();
+        self.send(false);
+        if self.drag.is_some() {
+            self.read_some();
+        }
+        !self.outbox.is_empty()
     }
 
     fn val(&self, id: usize) -> f32 {
@@ -165,7 +277,7 @@ impl App {
                 self.vm = Vm::connect();
             }
         }
-        let Some(vm) = &self.vm else { return };
+        let Some(vm) = self.vm else { return };
         // Inside a host a new login runs on a helper thread: until it is done nothing is read, and the
         // values and meters stay as they are.
         if vm.busy() {
@@ -183,14 +295,25 @@ impl App {
         vm.check_link();
         // Besides Voicemeeter's own change flag: a full read at start-up and every two seconds.
         if dirty || self.ticks < 15 || self.ticks % 60 == 0 {
-            for i in 0..self.params.names.len() {
-                if self.params.touched[i].is_some_and(|t| t.elapsed() < HOLD) {
-                    continue;
-                }
-                if let Some(v) = vm.get(&self.params.names[i]) {
-                    self.params.vals[i] = v;
-                }
+            self.unread = true;
+            self.strings_due = true;
+        }
+        if self.drag.is_some() {
+            self.read_some();
+        } else {
+            // A round of reads broken off by the end of a drag begins again as a whole.
+            if std::mem::take(&mut self.cursor) != 0 {
+                self.unread = true;
             }
+            if std::mem::take(&mut self.unread) {
+                self.read_params(vm, 0, self.params.names.len());
+            }
+            self.scanned = Instant::now();
+        }
+        let gap = if self.drag.is_some() { STRINGS_GAP_DRAG } else { STRINGS_GAP };
+        if self.strings_due && (self.ticks < 15 || self.strings_at.elapsed() >= gap) {
+            self.strings_due = false;
+            self.strings_at = Instant::now();
             for i in 0..8 {
                 self.strip_label[i] = vm.get_string(&format!("Strip[{i}].Label"));
                 if i < 5 {
@@ -199,7 +322,7 @@ impl App {
             }
             self.out_device = vm.get_string("Bus[0].device.name");
             self.out_rate = vm.get(&CString::new("Bus[0].device.sr").unwrap_or_default()).unwrap_or(0.0);
-            self.header.refresh(vm, &self.out_device, self.out_rate);
+            self.header.refresh(&vm, &self.out_device, self.out_rate);
         }
         let before = (self.in_levels, self.out_levels);
         for (ch, level) in self.in_levels.iter_mut().enumerate() {
@@ -264,7 +387,7 @@ impl App {
     fn settings_for(&self, x: f32, y: f32) -> (usize, usize) {
         let look = panelwin::LOOK;
         // A panel's handle: its own page, before the panel around it.
-        if self.gfx.as_ref().is_some_and(|g| g.handle_near(x, y)) {
+        if self.gfx.iter().chain(self.sheets.as_ref().map(|s| &s.top.g)).any(|g| g.handle_near(x, y)) {
             return (theme::HANDLES, 0);
         }
         // The level meters.
@@ -329,7 +452,7 @@ impl App {
                 if double {
                     self.set(wd.param, def);
                 } else {
-                    self.drag = Some(Drag { widget: i, y0: y, v0: v });
+                    self.grab(Drag { widget: i, y0: y, v0: v });
                     return After::Capture;
                 }
             }
@@ -338,7 +461,7 @@ impl App {
                 if double {
                     self.set(wd.param, 0.0);
                 } else {
-                    self.drag = Some(Drag { widget: i, y0: y, v0: v });
+                    self.grab(Drag { widget: i, y0: y, v0: v });
                     return After::Capture;
                 }
             }
@@ -350,7 +473,7 @@ impl App {
                     self.set(px[self.panel[strip]], 0.0);
                     self.set(py[self.panel[strip]], 0.0);
                 } else {
-                    self.drag = Some(Drag { widget: i, y0: 0.0, v0: 0.0 });
+                    self.grab(Drag { widget: i, y0: 0.0, v0: 0.0 });
                     self.moved(x, y);
                     return After::Capture;
                 }
@@ -360,7 +483,7 @@ impl App {
                     self.set(wd.param, 0.0);
                     self.set(py, 0.0);
                 } else {
-                    self.drag = Some(Drag { widget: i, y0: 0.0, v0: 0.0 });
+                    self.grab(Drag { widget: i, y0: 0.0, v0: 0.0 });
                     self.moved(x, y);
                     return After::Capture;
                 }
@@ -391,8 +514,27 @@ impl App {
     /// The mouse was taken away in the middle of a drag (another window came to the front, a menu
     /// opened): the drag is over. Without this the control would go on following the bare cursor.
     fn end_drag(&mut self) {
+        // Where the mouse was last still counts, and the last value is written whatever the pace.
+        self.aimed();
+        self.send(true);
+        for id in self.held() {
+            if id != NONE {
+                self.params.touched[id] = Some(Instant::now());
+            }
+        }
         self.drag = None;
         self.apps.up();
+    }
+
+    fn grab(&mut self, drag: Drag) {
+        self.hot = drag.widget;
+        self.aim = None;
+        self.drag = Some(drag);
+    }
+
+    /// Something follows the mouse.
+    fn dragging(&self) -> bool {
+        self.drag.is_some() || self.apps.dragging()
     }
 
     fn moved(&mut self, x: f32, y: f32) {
@@ -404,22 +546,22 @@ impl App {
             Kind::Knob { min, max, .. } => {
                 // 150 px of vertical travel covers the whole range.
                 let v = (v0 + (y0 - y) * (max - min) / 150.0).clamp(min, max);
-                self.set(wd.param, (v * 10.0).round() / 10.0);
+                self.follow(wd.param, (v * 10.0).round() / 10.0);
             }
             // Measured fader law (layout::fader_y / fader_db) and INTELLIPAN handle travel.
             Kind::Fader { zero_y, px_db, .. } => {
-                self.set(wd.param, fader_db(zero_y, px_db, fader_y(zero_y, px_db, v0) + (y - y0)));
+                self.follow(wd.param, fader_db(zero_y, px_db, fader_y(zero_y, px_db, v0) + (y - y0)));
             }
             Kind::Pad { strip, px, py } => {
                 let k = self.panel[strip];
                 let (cx, home) = pad_centre(&wd);
-                self.set(px[k], (((x - cx) / PAD_PX_X).clamp(-0.5, 0.5) * 100.0).round() / 100.0);
-                self.set(py[k], (((home - y) / PAD_PX_Y).clamp(0.0, 1.0) * 100.0).round() / 100.0);
+                self.follow(px[k], (((x - cx) / PAD_PX_X).clamp(-0.5, 0.5) * 100.0).round() / 100.0);
+                self.follow(py[k], (((home - y) / PAD_PX_Y).clamp(0.0, 1.0) * 100.0).round() / 100.0);
             }
             Kind::Surround { py } => {
                 let (cx, cy) = (wd.x + wd.w / 2.0, wd.y + wd.h / 2.0);
-                self.set(wd.param, (((x - cx) / (wd.w - 15.0)).clamp(-0.5, 0.5) * 100.0).round() / 100.0);
-                self.set(py, (((cy - y) / (wd.h - 14.0)).clamp(-0.5, 0.5) * 100.0).round() / 100.0);
+                self.follow(wd.param, (((x - cx) / (wd.w - 15.0)).clamp(-0.5, 0.5) * 100.0).round() / 100.0);
+                self.follow(py, (((cy - y) / (wd.h - 14.0)).clamp(-0.5, 0.5) * 100.0).round() / 100.0);
             }
             _ => {}
         }
@@ -428,13 +570,16 @@ impl App {
     fn wheel(&mut self, x: f32, y: f32, notches: f32) {
         let Some(i) = self.hit(x, y) else { return };
         let wd = self.widgets[i].clone();
+        if matches!(wd.kind, Kind::Knob { .. } | Kind::Fader { .. }) && self.drag.is_none() {
+            self.hot = i;
+        }
         let v = self.val(wd.param);
         match wd.kind {
             Kind::Knob { min, max, .. } => {
                 let step = if max - min > 20.0 { 0.5 } else { (max - min) / 50.0 };
-                self.set(wd.param, (v + notches * step).clamp(min, max));
+                self.follow(wd.param, (v + notches * step).clamp(min, max));
             }
-            Kind::Fader { .. } => self.set(wd.param, (v + notches).round().clamp(-60.0, 12.0)),
+            Kind::Fader { .. } => self.follow(wd.param, (v + notches).round().clamp(-60.0, 12.0)),
             _ => {}
         }
     }
@@ -526,12 +671,101 @@ impl App {
                 ..Default::default()
             };
             let target = self.d2d.CreateHwndRenderTarget(&props, &hwnd_props)?;
-            self.gfx = Some(Gfx::new(target, self.dwrite.clone())?);
+            let g = Gfx::new(&target, self.dwrite.clone())?;
+            g.hold_texts();
+            self.gfx = Some(g);
+            self.sheets = None;
             self.apps.new_target();
             self.theme.new_target();
         }
+        if self.sheets.is_none() {
+            let sheets = self.gfx.as_ref().and_then(|g| Some(Sheets { top: Sheet::new(g, false).ok()?, base: Sheet::new(g, true).ok()? }));
+            self.sheets = sheets;
+        }
         let Some(g) = self.gfx.as_ref() else { return Ok(false) };
+        let under = self.sheets.as_ref().map(|sheets| (sheets, self.bake(sheets)));
         g.t.BeginDraw();
+        self.look(g);
+        let (pictured, handles, baked) = match under {
+            Some((sheets, Ok(pictured))) => {
+                let copied = g.sheet(&sheets.base).is_ok();
+                g.see_through(pictured.any);
+                g.handle_pic(self.theme.handle_pictured());
+                self.draw_widgets(g, &pictured, |n| n == self.hot);
+                (pictured, sheets.top.g.handle_spots(), copied)
+            }
+            Some((_, Err(_))) => (Pictured::default(), Vec::new(), false),
+            // No room for the sheets: everything goes straight to the window.
+            None => {
+                g.t.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }));
+                let pictured = self.draw_pictures(g);
+                self.draw_frame(g, &pictured);
+                g.texts();
+                g.handle_pic(self.theme.handle_pictured());
+                self.draw_widgets(g, &pictured, |_| true);
+                (pictured, Vec::new(), true)
+            }
+        };
+        g.texts();
+        g.see_through(false);
+        self.recorder.draw_reels(g);
+        g.see_through(pictured.any);
+        // The handles' picture, where the handles would have been drawn.
+        for (cx, cy, half, (px, py, pw, ph)) in g.handle_spots().into_iter().chain(handles) {
+            // Made larger, it stays inside its panel.
+            g.clip(px + 1.0, py + 1.0, pw - 2.0, ph - 2.0);
+            self.theme.draw_handle(g, cx, cy, half);
+            g.unclip();
+        }
+        self.apps.draw(g);
+        g.texts();
+        self.draw_meters(g);
+        // The resize grip: three strokes in the bottom right corner.
+        for k in 0..3 {
+            let d = 4.0 + 4.0 * k as f32;
+            g.line(W - 2.0, H - d, W - d, H - 2.0, 1.3, 0xAEBBC6, 0.8);
+        }
+        // A failed EndDraw (device lost) means a new target next time.
+        if g.t.EndDraw(None, None).is_err() || !baked {
+            self.gfx = None;
+            self.sheets = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Brings the two sheets up to date. What goes on them is first only noted, which is quick, and drawn
+    /// only when that differs from what they show; so nothing has to be kept in step with it by hand.
+    unsafe fn bake(&self, sheets: &Sheets) -> Result<Pictured> {
+        let (base, top) = (&sheets.base.g, &sheets.top.g);
+        self.look(base);
+        self.look(top);
+        let mut pictured = Pictured::default();
+        let under = base.note(|| pictured = self.draw_pictures(base));
+        let controls = |g: &Gfx| {
+            self.draw_frame(g, &pictured);
+            self.draw_widgets(g, &pictured, |n| n != self.hot);
+        };
+        top.handle_pic(self.theme.handle_pictured());
+        let over = top.note(|| controls(top));
+        if sheets.top.key.get() != Some((over, 0)) {
+            top.handle_pic(self.theme.handle_pictured());
+            sheets.top.draw((over, 0), controls)?;
+        }
+        if sheets.base.key.get() != Some((under, over)) {
+            let mut copied = Ok(());
+            sheets.base.draw((under, over), |g| {
+                self.draw_pictures(g);
+                copied = g.sheet(&sheets.top);
+                g.texts_of(&sheets.top);
+            })?;
+            copied?;
+        }
+        Ok(pictured)
+    }
+
+    /// The zoom and the user's colours and sizes.
+    unsafe fn look(&self, g: &Gfx) {
         g.zoom(zoom_of(self.hwnd));
         g.tints(self.theme.outlines, self.theme.text);
         g.fader_colour(self.theme.fader, self.theme.fader_line);
@@ -550,45 +784,10 @@ impl App {
         g.tape_btn(self.theme.tape_btn, self.theme.shown[2]);
         g.meter_look(self.theme.meter_mid, self.theme.meter_opacity, self.theme.meter_bright);
         g.thickness(self.theme.lines as f32 / 100.0);
-        g.t.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }));
-        self.draw_frame(g);
-        g.handle_pic(self.theme.handle_pictured());
-        self.draw_widgets(g);
-        // The handles' picture, where the handles would have been drawn.
-        for (cx, cy, half, (px, py, pw, ph)) in g.handle_spots() {
-            // Made larger, it stays inside its panel.
-            g.clip(px + 1.0, py + 1.0, pw - 2.0, ph - 2.0);
-            self.theme.draw_handle(g, cx, cy, half);
-            g.unclip();
-        }
-        self.apps.draw(g);
-        self.draw_meters(g);
-        // Inside a host whose client area is taller than the deck's shape: the rest takes the background colour.
-        if embed::on() {
-            let mut rc = RECT::default();
-            let _ = GetClientRect(self.hwnd, &mut rc);
-            let bottom = rc.bottom as f32 / zoom_of(self.hwnd);
-            if bottom > H {
-                let was = g.see_through(false);
-                g.fill(0.0, H, W, bottom - H + 1.0, BG, 1.0);
-                g.see_through(was);
-            }
-        }
-        // The resize grip: three strokes in the bottom right corner.
-        for k in 0..3 {
-            let d = 4.0 + 4.0 * k as f32;
-            g.line(W - 2.0, H - d, W - d, H - 2.0, 1.3, 0xAEBBC6, 0.8);
-        }
-        // A failed EndDraw (device lost) means a new target next time.
-        if g.t.EndDraw(None, None).is_err() {
-            self.gfx = None;
-            return Ok(true);
-        }
-        Ok(false)
     }
 
-    /// Background, separators and every fixed caption.
-    fn draw_frame(&self, g: &Gfx) {
+    /// The background and every picture that lies under the captions and controls.
+    fn draw_pictures(&self, g: &Gfx) -> Pictured {
         // With a background picture the two flat background colours become a veil over it.
         // A picture that is not solid lies over the deck's own two colours.
         g.see_through(false);
@@ -608,8 +807,31 @@ impl App {
         for (k, (x, y, w, h)) in theme::SECTIONS.iter().enumerate() {
             sectioned |= self.theme.draw_panel(g, 5 + k, *x, *y, *w, *h, 0.0);
         }
+        let mut found = Pictured { any: pictured || sectioned, pads: [false; 5] };
+        // Each INTELLIPAN panel's own picture lies under the panel's drawing.
+        for wd in &self.widgets {
+            if let Kind::Pad { strip, .. } = &wd.kind {
+                found.pads[*strip] = !self.hidden(wd) && self.theme.draw_panel(g, *strip, wd.x, wd.y, wd.w, wd.h, 8.0);
+            }
+        }
+        // Inside a host whose client area is taller than the deck's shape: the rest takes the background colour.
+        if embed::on() {
+            let mut rc = RECT::default();
+            let bottom = unsafe {
+                let _ = GetClientRect(self.hwnd, &mut rc);
+                rc.bottom as f32 / zoom_of(self.hwnd)
+            };
+            if bottom > H {
+                g.fill(0.0, H, W, bottom - H + 1.0, BG, 1.0);
+            }
+        }
+        found
+    }
+
+    /// Separators and every fixed caption.
+    fn draw_frame(&self, g: &Gfx, pictured: &Pictured) {
         // With any picture shown, the dark panel fills are left out so it is not covered.
-        g.see_through(pictured || sectioned);
+        g.see_through(pictured.any);
         g.fill(0.0, 0.0, W, 1.0, 0x40586F, 1.0);
         g.fill(0.0, 0.0, 1.0, HEADER_H, 0x40586F, 1.0);
         let sep = 0x5A6D7E;
@@ -786,11 +1008,12 @@ impl App {
         g.fill(0.0, H - 3.0, W, 2.0, 0x000000, 1.0);
     }
 
-    fn draw_widgets(&self, g: &Gfx) {
+    /// The controls `which` picks, by their place in `widgets`.
+    fn draw_widgets(&self, g: &Gfx, pictured: &Pictured, which: impl Fn(usize) -> bool) {
         let playing = self.val_named("Recorder.play") > 0.5;
         let recording = self.val_named("Recorder.record") > 0.5;
-        for wd in &self.widgets {
-            if self.hidden(wd) {
+        for (n, wd) in self.widgets.iter().enumerate() {
+            if !which(n) || self.hidden(wd) {
                 continue;
             }
             let v = self.val(wd.param);
@@ -805,9 +1028,8 @@ impl App {
                     // The three squares: colour, FX and 3D panel away from rest.
                     let k = self.panel[*strip];
                     let away = |n: usize| self.val(px[n]).abs() > 0.001 || self.val(py[n]).abs() > 0.001;
-                    // The panel's own picture lies under its drawing; its dark fill is then left out.
-                    let pictured = self.theme.draw_panel(g, *strip, wd.x, wd.y, wd.w, wd.h, 8.0);
-                    let was = if pictured { g.see_through(true) } else { g.pictured() };
+                    // Over the panel's own picture its dark fill is left out.
+                    let was = if pictured.pads[*strip] { g.see_through(true) } else { g.pictured() };
                     pad(g, wd, k, self.val(px[k]), self.val(py[k]), [away(1), away(2), away(0)]);
                     g.see_through(was);
                 }
@@ -1005,6 +1227,15 @@ pub(crate) unsafe fn run() -> Result<()> {
         d2d,
         dwrite,
         gfx: None,
+        sheets: None,
+        hot: NONE,
+        aim: None,
+        outbox: pace::Outbox::default(),
+        unread: false,
+        cursor: 0,
+        scanned: Instant::now(),
+        strings_due: false,
+        strings_at: Instant::now(),
         vm,
         live: false,
         params,
@@ -1053,11 +1284,7 @@ pub(crate) unsafe fn run() -> Result<()> {
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
 
-    let mut msg = MSG::default();
-    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-        let _ = TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
+    pace::run(hwnd);
     // Inside a host the process lives on: the deck's state is given back. No window procedure of the
     // deck is running any more at this point. (The standalone program simply ends.)
     if embedded && !embed::failed() {
@@ -1183,11 +1410,22 @@ unsafe fn device_menu(hwnd: HWND, vm: &Vm, target: &str, output: bool, x: f32, y
     };
 }
 
+/// How many of `all` parameters are read when `since` has passed (see `SCAN`).
+fn share(all: usize, since: Duration) -> usize {
+    ((all as f32 * since.as_secs_f32() / SCAN.as_secs_f32()).ceil() as usize).clamp(1, all.max(1))
+}
+
 /// A value of the mixer changed since the last look: the deck draws once even while it sleeps.
 static CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// How fast the meters fall after a peak, in dB per second.
 const METER_FALL: f32 = 26.0;
+
+/// Something changed outside the beat: it is drawn with the next frame.
+unsafe fn show_now(hwnd: HWND) {
+    let _ = InvalidateRect(hwnd, None, false);
+    pace::want(hwnd);
+}
 
 /// Carries out what a click left to do, with nothing of the `App` borrowed (see `After`).
 unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
@@ -1196,6 +1434,8 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
         After::Nothing => {}
         After::Capture => {
             SetCapture(hwnd);
+            pace::tune(hwnd);
+            show_now(hwnd);
         }
         After::MoveWindow => {
             // Inside a host it is the host's window that moves.
@@ -1445,9 +1685,10 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             if width > 0 && height > 0 {
                 if let Ok(mut app) = cell.try_borrow_mut() {
                     // A target that cannot be resized is made anew at the next paint.
-                    if app.gfx.as_ref().is_some_and(|g| g.t.Resize(&D2D_SIZE_U { width, height }).is_err()) {
+                    if app.gfx.as_ref().is_some_and(|g| g.resize(width, height).is_err()) {
                         app.gfx = None;
                     }
+                    app.sheets = None;
                     // Inside a host the saved width is the one the user chose with the grip, not whatever
                     // size the host gives its own window.
                     if !embed::on() {
@@ -1481,12 +1722,32 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             }
         }
         WM_ERASEBKGND => return LRESULT(1),
-        WM_TIMER => {
+        // The next frame of something that follows the mouse (see pace.rs). It is only drawn when there is
+        // something new; a value may just wait for its turn to be written.
+        pace::WM_FRAME => {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                if app.aim.is_some() {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                if app.step() {
+                    pace::want(hwnd);
+                }
+            }
+            let _ = RedrawWindow(hwnd, None, None, RDW_UPDATENOW);
+        }
+        WM_TIMER | pace::WM_BEAT => {
+            // The timer is there for the times when a menu or a dialog runs its own message loop.
+            if msg == WM_TIMER && !pace::beat(true) {
+                return LRESULT(0);
+            }
             if embed::on() {
                 follow_host(hwnd);
             }
             let mut sleep_after = 0u64;
             if let Ok(mut app) = cell.try_borrow_mut() {
+                // What a drag or the wheel left, when no frame came to it.
+                app.aimed();
+                app.send(false);
                 app.tick();
                 sleep_after = app.theme.sleep_after as u64;
             }
@@ -1507,7 +1768,9 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             let changed = CHANGED.swap(false, std::sync::atomic::Ordering::Relaxed);
             // Inside a host it is the host's window that is minimized, hidden or in front.
             let shown = !embed::on() || IsWindowVisible(hwnd).as_bool();
-            if !IsIconic(embed::top(hwnd)).as_bool() && shown && (awake || changed) {
+            let shown = shown && !IsIconic(embed::top(hwnd)).as_bool();
+            pace::awake(shown && awake);
+            if shown && (awake || changed) {
                 let _ = InvalidateRect(hwnd, None, false);
             }
         }
@@ -1548,7 +1811,10 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             }
             let (x, y) = mouse();
             if let Ok(mut app) = cell.try_borrow_mut() {
-                app.moved(x, y);
+                if app.dragging() {
+                    app.aim = Some((x, y));
+                    pace::want(hwnd);
+                }
             }
         }
         WM_LBUTTONUP => {
@@ -1557,6 +1823,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                     app.theme.save();
                 }
                 app.end_drag();
+                show_now(hwnd);
             }
             // Inside a host the capture is shared with the host's thread: only the deck's own is released.
             if !embed::on() || GetCapture() == hwnd {
@@ -1776,6 +2043,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             let notches = (wparam.0 >> 16 & 0xFFFF) as i16 as f32 / 120.0;
             if let Ok(mut app) = cell.try_borrow_mut() {
                 app.wheel(pt.x as f32 / zoom, pt.y as f32 / zoom, notches);
+                show_now(hwnd);
             }
         }
         WM_DESTROY => {
@@ -1797,4 +2065,21 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
         _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drag_reads_all_parameters_in_one_scan() {
+        // At any pace of frames, one round takes about SCAN and no frame reads nearly everything.
+        for frame in [Duration::from_micros(4166), Duration::from_micros(6944), Duration::from_micros(16_666)] {
+            let part = share(468, frame);
+            let rounds = 468usize.div_ceil(part) as u32;
+            assert!(frame * rounds <= SCAN + frame && part < 200, "{frame:?}: {part}");
+        }
+        assert_eq!(share(468, Duration::from_secs(5)), 468);
+        assert_eq!(share(468, Duration::ZERO), 1);
+    }
 }
