@@ -7,7 +7,7 @@ use windows::core::{w, Interface, Result};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1BitmapRenderTarget, ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1Layer, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    ID2D1Bitmap, ID2D1BitmapRenderTarget, ID2D1Brush, ID2D1Factory, ID2D1PathGeometry, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BRUSH_PROPERTIES, D2D1_EXTEND_MODE_CLAMP, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1Layer, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
     D2D1_TEXT_ANTIALIAS_MODE_ALIASED, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
@@ -19,6 +19,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
+use crate::knobs;
 use crate::layout::*;
 
 pub const BOLD: u8 = 1;
@@ -117,6 +118,8 @@ pub struct Gfx {
     surround_look: Cell<[bool; 3]>,
     /// The small arrows of the routing buttons (A1..B3) are drawn.
     arrows: Cell<bool>,
+    /// The shape of the faders' knobs, and the look of the small arrows.
+    knob_look: Cell<knobs::Look>,
     /// The user's colour for the three small marks above each INTELLIPAN panel (the red ones stay red).
     marks: Cell<Option<u32>>,
     tape_btn: Cell<(Option<u32>, bool)>,
@@ -186,7 +189,7 @@ impl Gfx {
         let factory = unsafe { t.GetFactory().ok() };
         let classic = unsafe { dw.CreateCustomRenderingParams(1.8, 0.5, 1.0, DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_GDI_CLASSIC).ok() };
         let aliased = unsafe { dw.CreateCustomRenderingParams(1.8, 0.0, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_ALIASED).ok() };
-        let g = Gfx { t, b, dw, fonts: RefCell::new(HashMap::new()), factory, classic, aliased, base: Cell::new(1.0), see_through: Cell::new(false), tints: Cell::new((None, None)), thick: Cell::new(1.0), fader_colour: Cell::new((None, None)), meter_colour: Cell::new((None, None)), fader_text: Cell::new(None), meter_frame: Cell::new(None), meter_bars: Cell::new(false), meter_look: Cell::new((None, 1.0, 100)), meter_top: Cell::new(None), handle: Cell::new(None), handle_pic: Cell::new(false), handle_spots: RefCell::new(Vec::new()), sep: Cell::new((None, true)), tape_btn: Cell::new((None, true)), handle_look: Cell::new((1.0, true)), handle_seen: RefCell::new(Vec::new()), lit: Cell::new([None; 9]), sep_look: Cell::new((1.0, 1.0)), surround_look: Cell::new([true; 3]), arrows: Cell::new(true), marks: Cell::new(None), now: Cell::new(Matrix3x2::identity()), clips: Cell::new(0), layouts: RefCell::new(HashMap::new()), hold: Cell::new(false), lines: RefCell::new(Vec::new()), see_through_target: false, noting: Cell::new(false), noted: Cell::new(0) };
+        let g = Gfx { t, b, dw, fonts: RefCell::new(HashMap::new()), factory, classic, aliased, base: Cell::new(1.0), see_through: Cell::new(false), tints: Cell::new((None, None)), thick: Cell::new(1.0), fader_colour: Cell::new((None, None)), meter_colour: Cell::new((None, None)), fader_text: Cell::new(None), meter_frame: Cell::new(None), meter_bars: Cell::new(false), meter_look: Cell::new((None, 1.0, 100)), meter_top: Cell::new(None), handle: Cell::new(None), handle_pic: Cell::new(false), handle_spots: RefCell::new(Vec::new()), sep: Cell::new((None, true)), tape_btn: Cell::new((None, true)), handle_look: Cell::new((1.0, true)), handle_seen: RefCell::new(Vec::new()), lit: Cell::new([None; 9]), sep_look: Cell::new((1.0, 1.0)), surround_look: Cell::new([true; 3]), arrows: Cell::new(true), knob_look: Cell::new(knobs::Look::default()), marks: Cell::new(None), now: Cell::new(Matrix3x2::identity()), clips: Cell::new(0), layouts: RefCell::new(HashMap::new()), hold: Cell::new(false), lines: RefCell::new(Vec::new()), see_through_target: false, noting: Cell::new(false), noted: Cell::new(0) };
         g.text_mode(2);
         Ok(g)
     }
@@ -303,6 +306,34 @@ impl Gfx {
 
     pub fn arrows(&self, shown: bool) {
         self.arrows.set(shown);
+    }
+
+    pub fn set_knob_look(&self, look: knobs::Look) {
+        self.knob_look.set(look);
+    }
+
+    pub fn knob_look(&self) -> knobs::Look {
+        self.knob_look.get()
+    }
+
+    /// The user's thickness for lines, 1.0 = Voicemeeter's.
+    pub fn line_factor(&self) -> f32 {
+        self.thick.get()
+    }
+
+    /// Window pixels per unit.
+    pub fn scale(&self) -> f32 {
+        self.base.get()
+    }
+
+    /// What `body` draws keeps its own colours: none of the user's tints and lit colours takes their place,
+    /// and no filled area is left out over a picture.
+    pub fn own(&self, body: impl FnOnce()) {
+        let (tints, lit, was) = (self.tints.replace((None, None)), self.lit.replace([None; 9]), self.see_through.replace(false));
+        body();
+        self.see_through.set(was);
+        self.lit.set(lit);
+        self.tints.set(tints);
     }
 
     pub fn surround_look(&self, parts: [bool; 3]) {
@@ -588,6 +619,73 @@ impl Gfx {
         unsafe { self.t.DrawBitmap(bitmap, Some(dest), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, source.map(|r| r as *const _)) };
     }
 
+    /// A shape of the faders' knobs, filled.
+    pub fn shape(&self, o: &knobs::Outline, hex: u32, a: f32) {
+        match (o.shape, o.corners()) {
+            (_, Some(corners)) => self.poly(&corners, hex, a),
+            (knobs::Shape::Circle, _) => self.circ(o.cx, o.cy, o.hw, hex, a),
+            _ => self.rr(o.cx - o.hw, o.cy - o.hh, o.hw * 2.0, o.hh * 2.0, o.round, hex, a),
+        }
+    }
+
+    /// The same as a line around it, `sw` wide, half of it to each side.
+    pub fn shape_o(&self, o: &knobs::Outline, sw: f32, hex: u32, a: f32) {
+        match (o.shape, o.corners()) {
+            (_, Some(corners)) => {
+                self.col(self.stroke(hex), a);
+                let sw = sw * self.thick.get();
+                if self.noting.get() {
+                    self.noted(20, &[sw]);
+                    for p in &corners {
+                        self.noted(20, &[p.0, p.1]);
+                    }
+                    return;
+                }
+                if let Some(path) = self.path(&corners) {
+                    unsafe { self.t.DrawGeometry(&path, &self.b, sw, None) };
+                }
+            }
+            (knobs::Shape::Circle, _) => self.ellipse_o(o.cx, o.cy, o.hw, o.hh, sw, hex, a),
+            // `rr_o` draws half a unit inside the place it is given.
+            _ => self.rr_o(o.cx - o.hw - 0.5, o.cy - o.hh - 0.5, o.hw * 2.0 + 1.0, o.hh * 2.0 + 1.0, o.round, sw, hex, a),
+        }
+    }
+
+    /// A picture placed at `dest`, but only what of it lies inside the shape. The shape is painted with the
+    /// picture as its brush: that costs no layer, however many knobs show it.
+    pub fn picture_in(&self, o: &knobs::Outline, bitmap: &ID2D1Bitmap, id: [u64; 2], dest: &D2D_RECT_F, alpha: f32) {
+        if self.noted(21, &[o.shape as usize as f32, o.cx, o.cy, o.hw, o.hh, o.round, dest.left, dest.top, dest.right, dest.bottom, alpha]) {
+            for n in [bitmap.as_raw() as u64, id[0], id[1]] {
+                self.mix(n);
+            }
+            return;
+        }
+        unsafe {
+            let size = bitmap.GetSize();
+            let place = Matrix3x2 { M11: (dest.right - dest.left) / size.width, M12: 0.0, M21: 0.0, M22: (dest.bottom - dest.top) / size.height, M31: dest.left, M32: dest.top };
+            let how = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
+            let Ok(brush) = self.t.CreateBitmapBrush(bitmap, Some(&how), Some(&D2D1_BRUSH_PROPERTIES { opacity: alpha, transform: place })) else { return };
+            let Ok(brush) = brush.cast::<ID2D1Brush>() else { return };
+            // Beyond the picture's own edges the brush would repeat them.
+            let whole = dest.left <= o.cx - o.hw && dest.right >= o.cx + o.hw && dest.top <= o.cy - o.hh && dest.bottom >= o.cy + o.hh;
+            if !whole {
+                self.clip(dest.left, dest.top, dest.right - dest.left, dest.bottom - dest.top);
+            }
+            match (o.shape, o.corners()) {
+                (_, Some(corners)) => {
+                    if let Some(path) = self.path(&corners) {
+                        self.t.FillGeometry(&path, &brush, None);
+                    }
+                }
+                (knobs::Shape::Circle, _) => self.t.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: o.cx, y: o.cy }, radiusX: o.hw, radiusY: o.hh }, &brush),
+                _ => self.t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(o.cx - o.hw, o.cy - o.hh, o.hw * 2.0, o.hh * 2.0), radiusX: o.round, radiusY: o.round }, &brush),
+            }
+            if !whole {
+                self.unclip();
+            }
+        }
+    }
+
     /// Copies a sheet over the whole target, pixel for pixel.
     pub fn sheet(&self, sheet: &Sheet) -> Result<()> {
         unsafe {
@@ -759,8 +857,7 @@ impl Gfx {
 
     /// Filled polygon.
     pub fn poly(&self, pts: &[(f32, f32)], hex: u32, a: f32) {
-        let Some(factory) = &self.factory else { return };
-        if pts.len() < 3 || !self.area(hex, a) {
+        if self.factory.is_none() || pts.len() < 3 || !self.area(hex, a) {
             return;
         }
         if self.noting.get() {
@@ -769,16 +866,22 @@ impl Gfx {
             }
             return;
         }
+        if let Some(path) = self.path(pts) {
+            unsafe { self.t.FillGeometry(&path, &self.b, None) };
+        }
+    }
+
+    /// The closed figure with these corners.
+    fn path(&self, pts: &[(f32, f32)]) -> Option<ID2D1PathGeometry> {
         unsafe {
-            let Ok(geo) = factory.CreatePathGeometry() else { return };
-            let Ok(sink) = geo.Open() else { return };
+            let geo = self.factory.as_ref()?.CreatePathGeometry().ok()?;
+            let sink = geo.Open().ok()?;
             sink.BeginFigure(D2D_POINT_2F { x: pts[0].0, y: pts[0].1 }, D2D1_FIGURE_BEGIN_FILLED);
             let rest: Vec<D2D_POINT_2F> = pts[1..].iter().map(|p| D2D_POINT_2F { x: p.0, y: p.1 }).collect();
             sink.AddLines(&rest);
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            if sink.Close().is_ok() {
-                self.t.FillGeometry(&geo, &self.b, None);
-            }
+            sink.Close().ok()?;
+            Some(geo)
         }
     }
 
@@ -827,8 +930,19 @@ pub fn knob(g: &Gfx, wd: &Widget, v: f32, min: f32, max: f32, def: f32, style: K
     }
 }
 
-/// `half`: distance from the centre line to the middle of the track outline.
-pub fn fader(g: &Gfx, wd: &Widget, v: f32, zero_y: f32, px_db: f32, r: f32, half: f32) {
+/// What of a control is drawn. Only the faders are ever drawn in two parts.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Part {
+    Nothing,
+    All,
+    /// A fader without its knob, and the knob alone.
+    Track,
+    Knob,
+}
+
+/// `half`: distance from the centre line to the middle of the track outline. `picture`: see `knobs::knob`.
+#[allow(clippy::too_many_arguments)]
+pub fn fader(g: &Gfx, wd: &Widget, v: f32, zero_y: f32, px_db: f32, r: f32, half: f32, part: Part, picture: impl Fn(&knobs::Outline) -> bool) {
     let cx = wd.x + wd.w / 2.0;
     let (top, h) = (wd.y, wd.h);
     let bottom = top + h;
@@ -845,7 +959,22 @@ pub fn fader(g: &Gfx, wd: &Widget, v: f32, zero_y: f32, px_db: f32, r: f32, half
         (None, None) => (DIM, DIM),
     };
     let ky = fader_y(zero_y, px_db, v);
-    g.rr_o(cx - half - 0.5, top, half * 2.0 + 1.0, h, half + 0.5, 1.5, line, 1.0);
+    if part == Part::Knob {
+        return knobs::knob(g, cx, ky, r, v, ring, picture);
+    }
+    let track = || g.rr_o(cx - half - 0.5, top, half * 2.0 + 1.0, h, half + 0.5, 1.5, line, 1.0);
+    match g.knob_look().shape.tag(ky, r) {
+        // The value stands over the knob: the track leaves a gap for it.
+        Some((gap, high)) => {
+            g.clip(cx - half - 4.0, top - 4.0, half * 2.0 + 8.0, gap - top + 4.0);
+            track();
+            g.unclip();
+            g.clip(cx - half - 4.0, gap + high, half * 2.0 + 8.0, bottom - gap - high + 4.0);
+            track();
+            g.unclip();
+        }
+        None => track(),
+    }
     // Filled from the knob down, with the caption written along it.
     let fw = half - 0.5;
     g.clip(cx - half - 2.0, ky, half * 2.0 + 4.0, bottom - ky + 1.0);
@@ -868,21 +997,8 @@ pub fn fader(g: &Gfx, wd: &Widget, v: f32, zero_y: f32, px_db: f32, r: f32, half
         g.vtext("Fader Gain", cx, bottom - 45.5, 90.0, 14.0, BOLD, caption);
     }
     g.unclip();
-    // The knob: translucent disc with a lighter diagonal band, a ring in the fader colour, and the value.
-    // Over a background picture the disc is left out: only the ring and the value remain.
-    if !g.pictured() {
-        g.circ(cx, ky, r - 1.0, 0x6F7D89, 0.90);
-        let (bh, bw, lean) = (r - 4.0, r * 0.26, r * 0.36);
-        g.poly(&[(cx + lean - bw * 0.2, ky - bh), (cx + lean + bw, ky - bh), (cx - lean + bw * 0.2, ky + bh), (cx - lean - bw, ky + bh)], 0xFFFFFF, 0.10);
-    }
-    g.ellipse_o(cx, ky, r - 1.5, r - 1.5, 3.0, ring, 1.0);
-    let label = if v.abs() < 0.05 { "0dB".to_string() } else { format!("{v:.1}") };
-    if big {
-        g.rr(cx - 18.5, ky - 8.5, 38.0, 17.0, 6.0, 0x586876, 1.0);
-        g.text(&label, cx - 22.0, ky - 9.0, 45.0, 17.0, 12.0, BOLD | CT, 0xFFFFFF, CENTER);
-    } else {
-        g.rr(cx - 14.5, ky - 6.5, 30.0, 13.0, 5.0, 0x586876, 1.0);
-        g.text(&label, cx - 20.0, ky - 8.5, 41.0, 16.0, 11.0, BOLD | CT, 0xFFFFFF, CENTER);
+    if part != Part::Track {
+        knobs::knob(g, cx, ky, r, v, ring, picture);
     }
 }
 
@@ -911,7 +1027,11 @@ pub fn toggle(g: &Gfx, wd: &Widget, v: f32, label: &str, style: Tog, color: u32)
             let cy = y + h / 2.0;
             let (ax, ah) = if small { (x + 5.0, 5.0) } else { (x + 7.0, 5.5) };
             if g.arrows.get() {
-                g.poly(&[(ax, cy - ah), (ax, cy + ah), (ax + ah * 1.25, cy)], c, 1.0);
+                let arrow = [(ax, cy - ah), (ax, cy + ah), (ax + ah * 1.25, cy)];
+                match g.knob_look.get().arrows[0] {
+                    Some(own) => g.own(|| g.poly(&arrow, own, 1.0)),
+                    None => g.poly(&arrow, c, 1.0),
+                }
                 let tx = if small { 13.0 } else { 17.0 };
                 g.text(label, x + tx, y, w - tx, h, if small { 14.0 } else { 15.0 }, 0, c, LEFT);
             } else {
@@ -1164,9 +1284,18 @@ pub fn device_out(g: &Gfx, wd: &Widget, bus: usize) {
     let (x, y, w, h) = (wd.x, wd.y, wd.w, wd.h);
     g.fill(x, y, w, h, 0x3C5267, 1.0);
     g.rr_o(x, y, w, h, 0.0, 1.0, 0x5B6C76, 1.0);
+    let look = g.knob_look.get();
+    if !look.out_arrows {
+        // Without the arrow the name sits in the middle of the box.
+        return g.text_sx(BUS_NAMES[bus], x, y, w, h, 17.0, BOLD, 0xDCE3E9, CENTER, 0.74);
+    }
     g.text_sx(BUS_NAMES[bus], x, y + 3.0, w, 19.0, 17.0, BOLD, 0xDCE3E9, CENTER, 0.74);
     let (cx, ty) = (x + w / 2.0, y + 23.0);
-    g.poly(&[(cx - 6.5, ty), (cx + 6.5, ty), (cx, ty + 5.5)], 0xB8C4CE, 1.0);
+    let arrow = [(cx - 6.5, ty), (cx + 6.5, ty), (cx, ty + 5.5)];
+    match look.arrows[1] {
+        Some(own) => g.own(|| g.poly(&arrow, own, 1.0)),
+        None => g.poly(&arrow, 0xB8C4CE, 1.0),
+    }
 }
 
 /// Menu, settings and the three window buttons of the top bar.

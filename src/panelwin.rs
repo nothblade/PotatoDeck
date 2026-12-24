@@ -34,6 +34,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, Tr
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::draw::{Gfx, BOLD, CENTER, LEFT, RIGHT};
+use crate::knobs;
 use crate::layout::{GREEN, LIT};
 use crate::theme::{FitOf, Theme};
 
@@ -125,7 +126,7 @@ pub const SIZE_MIN: isize = 10;
 pub const SIZE_MAX: isize = 400;
 
 /// The picture places, in the order of `Theme::panels`.
-pub const LABELS: [&str; 14] = [
+pub const LABELS: [&str; 15] = [
     "INTELLIPAN panel 1",
     "INTELLIPAN panel 2",
     "INTELLIPAN panel 3",
@@ -140,9 +141,12 @@ pub const LABELS: [&str; 14] = [
     "Stereo Input 4 strip",
     "Stereo Input 5 strip",
     "Panel handles (the small squares)",
+    "Fader knobs (inside their shape)",
 ];
 /// The handles' place: listed with the INTELLIPAN panels.
 const HANDLES: usize = crate::theme::HANDLES;
+/// The place inside the faders' knobs, listed below it.
+const KNOBS: usize = crate::theme::KNOBS;
 pub const COUNT: usize = LABELS.len();
 /// Two more entries of the list, which are not picture places: the main background picture, and the
 /// colours and line thickness of the whole deck.
@@ -153,7 +157,7 @@ pub const TOTAL: usize = COUNT + 2;
 /// The five panels are one entry of the list, and so are the five strips: which of the five is picked
 /// with the numbers beside the title.
 /// The list on the left, from top to bottom: the place an entry opens, and for "Colours and lines" its section.
-const LIST: [(usize, usize); 14] = [(BACKGROUND, 0), (LOOK, 0), (LOOK, 1), (LOOK, 2), (LOOK, 3), (LOOK, 4), (LOOK, 5), (LOOK, 6), (0, 0), (HANDLES, 0), (5, 0), (6, 0), (7, 0), (8, 0)];
+const LIST: [(usize, usize); 15] = [(BACKGROUND, 0), (LOOK, 0), (LOOK, 1), (LOOK, 2), (LOOK, 3), (LOOK, 4), (LOOK, 5), (LOOK, 6), (0, 0), (HANDLES, 0), (KNOBS, 0), (5, 0), (6, 0), (7, 0), (8, 0)];
 
 fn list_rect(n: usize) -> Rc {
     let y = match n {
@@ -236,6 +240,7 @@ const SHORT: [&str; COUNT] = [
     "Stereo Input 4",
     "Stereo Input 5",
     "Handles (squares)",
+    "Fader knobs",
 ];
 /// The groups of the list: heading, first place, Y of its first entry.
 const GROUPS: [(&str, f32); 3] = [("General", 46.0), ("Colours and lines", 106.0), ("Pictures", 346.0)];
@@ -294,17 +299,20 @@ const LOOK_COLOURS: [(&str, &str); 24] = [
 /// One control of a section of the "Colours and lines" page: colour n, slider k, or a button.
 #[derive(Clone, Copy)]
 enum Item {
+    /// (The colours from `knobs::COLOUR_FIRST` on are those of knobs.rs.)
     Colour(usize),
+    /// The choice of the knobs' shape.
+    Shapes,
     Slide(usize),
     Btn(Hit),
 }
 /// The sections of that page: the tab's name, what it holds from top to bottom, and a note below.
 const TABS: [(&str, &[Item], &str); 7] = [
     ("Text and outlines", &[Item::Colour(1), Item::Colour(0), Item::Slide(0), Item::Colour(11), Item::Btn(Hit::Toggle(0)), Item::Slide(4), Item::Slide(5)], "Text, the outlines of buttons and knobs, and the separator lines between the strips\nand beside the section titles. Lit buttons keep their own colours."),
-    ("Faders", &[Item::Colour(2), Item::Colour(3), Item::Colour(4)], "The Fader Gain sliders of every strip and bus."),
+    ("Faders", &[Item::Colour(2), Item::Colour(3), Item::Colour(4), Item::Shapes, Item::Btn(Hit::KnobValue)], "The Fader Gain sliders of every strip and bus."),
     ("Meters", &[Item::Colour(5), Item::Colour(6), Item::Colour(7), Item::Colour(8), Item::Colour(9), Item::Slide(1), Item::Slide(2), Item::Slide(6), Item::Btn(Hit::Style)], "Meter background 0 % = no background. Fall speed: how fast a meter drops when the sound stops."),
     ("Handles", &[Item::Colour(10), Item::Colour(23), Item::Slide(3), Item::Btn(Hit::Toggle(3)), Item::Btn(Hit::Surround(0)), Item::Btn(Hit::Surround(1)), Item::Btn(Hit::Surround(2))], "The small squares of the panels. Hidden handles still work when dragged."),
-    ("Lit buttons", &[Item::Colour(14), Item::Colour(15), Item::Colour(16), Item::Colour(17), Item::Colour(18), Item::Colour(19), Item::Colour(20), Item::Colour(21), Item::Colour(22), Item::Btn(Hit::Surround(3))], "The colours of what is switched on."),
+    ("Lit buttons", &[Item::Colour(14), Item::Colour(15), Item::Colour(16), Item::Colour(17), Item::Colour(18), Item::Colour(19), Item::Colour(20), Item::Colour(21), Item::Colour(22), Item::Colour(100), Item::Colour(101)], "The colours of what is switched on, and the small arrows of the buttons."),
     ("Header", &[Item::Btn(Hit::Brand(0)), Item::Btn(Hit::Brand(1)), Item::Btn(Hit::Brand(2)), Item::Btn(Hit::Brand(3)), Item::Btn(Hit::Brand(4)), Item::Btn(Hit::Brand(5))], "The pieces of the strip at the top of the deck."),
     ("Cassette", &[Item::Colour(12), Item::Btn(Hit::Toggle(1)), Item::Colour(13), Item::Btn(Hit::Toggle(2))], "Hidden cassette buttons still work when clicked."),
 ];
@@ -320,6 +328,7 @@ fn tab_layout(tab: usize) -> (Vec<(Item, f32)>, f32) {
             Item::Colour(_) => 44.0,
             Item::Slide(_) => 38.0,
             Item::Btn(_) => 40.0,
+            Item::Shapes => 100.0,
         };
     }
     (out, y)
@@ -333,10 +342,25 @@ const BOX_REMOVE: Rc = (RX + 360.0, BOX_Y + 52.0, 166.0, 30.0);
 const BOX_PREV: Rc = (RX + 186.0, BOX_Y + 90.0, 34.0, 28.0);
 const BOX_NEXT: Rc = (RX + 226.0, BOX_Y + 90.0, 34.0, 28.0);
 const BOX_MORE: Rc = (RX + 268.0, BOX_Y + 90.0, 258.0, 28.0);
-/// The section that holds it.
+/// The section that holds it, and the one with the same box for the picture in the knobs.
 const HANDLES_TAB: usize = 3;
+const FADERS_TAB: usize = 1;
 
-/// On the handles' picture page: the button to their colour, size and show / hide.
+/// The place whose picture the box of a section is for.
+fn boxed(tab: usize) -> Option<usize> {
+    match tab {
+        HANDLES_TAB => Some(HANDLES),
+        FADERS_TAB => Some(KNOBS),
+        _ => None,
+    }
+}
+
+/// The knobs' shapes, side by side; `top`: of their item.
+fn shape_rect(k: usize, top: f32) -> Rc {
+    (RX + 76.0 * k as f32, top + 26.0, 70.0, 62.0)
+}
+
+/// On the picture pages of the handles and the knobs: the button to their section of "Colours and lines".
 const JUMP_BTN: Rc = (RX, 590.0, 360.0, 30.0);
 
 fn button_rect(y: f32) -> Rc {
@@ -348,6 +372,7 @@ const LOOK_SET: [(usize, u32); 24] = [(OUTLINES, crate::draw::DIM), (TEXT_COLOUR
 /// Colour `n` of the "Colours and lines" row (-1 = none of the user's).
 fn look_colour(row: &Row, n: usize) -> i32 {
     match n {
+        knobs::COLOUR_FIRST.. => row.knob.arrows[(n - knobs::COLOUR_FIRST).min(1)].map_or(-1, |c| c as i32),
         0..=3 => row.fit[n + 1],
         4 => row.extra[0],
         5 => row.extra[1],
@@ -361,6 +386,28 @@ fn look_colour(row: &Row, n: usize) -> i32 {
         _ => row.extra[n.clamp(10, 13)],
     }
 }
+/// Its name, and what it is without a colour of the user's.
+fn look_name(n: usize) -> (&'static str, &'static str) {
+    if n >= knobs::COLOUR_FIRST { knobs::COLOURS[n - knobs::COLOUR_FIRST] } else { LOOK_COLOURS[n] }
+}
+
+/// The action that sets it, and the colour its dialog starts with when none is set.
+fn look_set(n: usize) -> (usize, u32) {
+    match n.checked_sub(knobs::COLOUR_FIRST) {
+        Some(k) => (knobs::ARROW_FIRST + k, knobs::COLOUR_START[k]),
+        None => LOOK_SET[n],
+    }
+}
+
+/// The colours with a show / hide button of their own in the row: the arrows of the routing buttons, and of
+/// the HARDWARE OUT buttons.
+fn row_switch(n: usize) -> Option<Hit> {
+    match n.checked_sub(knobs::COLOUR_FIRST)? {
+        0 => Some(Hit::Surround(3)),
+        _ => Some(Hit::OutArrows),
+    }
+}
+
 /// What the show / hide buttons hide: separator lines, cassette outline, cassette buttons, handles.
 const LOOK_TOGGLES: [&str; 4] = ["Separator lines", "Cassette outline", "Cassette buttons", "Panel handles"];
 
@@ -374,6 +421,10 @@ fn swatch_rect(y: f32) -> Rc {
 
 fn colour_change(y: f32) -> Rc {
     (RX + RW - 206.0, y + 6.0, 106.0, 26.0)
+}
+
+fn colour_switch(y: f32) -> Rc {
+    (RX + RW - 290.0, y + 6.0, 78.0, 26.0)
 }
 
 fn colour_reset(y: f32) -> Rc {
@@ -477,7 +528,11 @@ enum Hit {
     Brand(usize),
     /// A piece of the surround panels (0..3), shown or hidden.
     Surround(usize),
-    /// From the handles' section to the handles' picture page, and back.
+    /// The knobs' shape k, and the value over their picture; the arrows of the HARDWARE OUT buttons.
+    Shape(usize),
+    KnobValue,
+    OutArrows,
+    /// From the handles' (or the faders') section to its picture page, and back.
     Jump,
     /// The picture box of the handles' section: add, remove, previous, next.
     BoxAdd,
@@ -534,25 +589,27 @@ pub struct Row {
     /// Then the colour of the panels' three marks.
     /// Then the meters' fall speed.
     pub extra: [i32; 34],
+    /// Colours and lines only.
+    pub knob: knobs::Look,
 }
 
 impl Row {
     pub fn of(theme: &Theme, i: usize) -> Row {
         let panel = &theme.panels[i];
-        Row { caption: theme.caption(i), opacity: panel.opacity, path: panel.paths.get(panel.current).cloned(), count: panel.paths.len(), fit: theme.fit(i), shape: panel.shape.get(), extra: [-1; 34] }
+        Row { caption: theme.caption(i), opacity: panel.opacity, path: panel.paths.get(panel.current).cloned(), count: panel.paths.len(), fit: theme.fit(i), shape: panel.shape.get(), extra: [-1; 34], knob: theme.knob }
     }
 
     /// The main background picture: `fit[0]` is its brightness.
     pub fn background(theme: &Theme) -> Row {
         let path = theme.image().cloned();
         let caption = path.as_deref().map(|p| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string())).unwrap_or_default();
-        Row { caption, opacity: theme.opacity, count: path.is_some() as usize, path, fit: [theme.bright as i32, theme.sleep_after as i32, 0, 0, -1], shape: 0.0, extra: [-1; 34] }
+        Row { caption, opacity: theme.opacity, count: path.is_some() as usize, path, fit: [theme.bright as i32, theme.sleep_after as i32, 0, 0, -1], shape: 0.0, extra: [-1; 34], knob: theme.knob }
     }
 
     /// Colours and lines: `fit` = line thickness, outline colour, text colour, fader colour (-1 = none of the user's).
     pub fn look(theme: &Theme) -> Row {
         let colour = |c: Option<u32>| c.map(|c| c as i32).unwrap_or(-1);
-        Row { caption: String::new(), opacity: 100, path: None, count: 0, fit: [theme.lines as i32, colour(theme.outlines), colour(theme.text), colour(theme.fader), colour(theme.fader_line)], shape: 0.0, extra: [colour(theme.fader_text), colour(theme.meter), colour(theme.meter_back), colour(theme.meter_frame), theme.meter_bars as i32, colour(theme.meter_mid), theme.meter_opacity as i32, theme.meter_bright as i32, colour(theme.meter_top), theme.brand.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>(), colour(theme.handle), colour(theme.sep), colour(theme.tape_edge), colour(theme.tape_btn), theme.shown[0] as i32, theme.shown[1] as i32, theme.shown[2] as i32, theme.handle_size as i32, theme.shown[3] as i32, colour(theme.lit[0]), colour(theme.lit[1]), colour(theme.lit[2]), colour(theme.lit[3]), colour(theme.lit[4]), colour(theme.lit[5]), theme.sep_thick as i32, theme.sep_opacity as i32, theme.surround.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>() + ((theme.arrows as i32) << 3), colour(theme.lit[6]), colour(theme.lit[7]), colour(theme.lit[8]), colour(theme.marks), theme.meter_fall as i32, theme.sleep_after as i32] }
+        Row { caption: String::new(), opacity: 100, path: None, count: 0, fit: [theme.lines as i32, colour(theme.outlines), colour(theme.text), colour(theme.fader), colour(theme.fader_line)], shape: 0.0, extra: [colour(theme.fader_text), colour(theme.meter), colour(theme.meter_back), colour(theme.meter_frame), theme.meter_bars as i32, colour(theme.meter_mid), theme.meter_opacity as i32, theme.meter_bright as i32, colour(theme.meter_top), theme.brand.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>(), colour(theme.handle), colour(theme.sep), colour(theme.tape_edge), colour(theme.tape_btn), theme.shown[0] as i32, theme.shown[1] as i32, theme.shown[2] as i32, theme.handle_size as i32, theme.shown[3] as i32, colour(theme.lit[0]), colour(theme.lit[1]), colour(theme.lit[2]), colour(theme.lit[3]), colour(theme.lit[4]), colour(theme.lit[5]), theme.sep_thick as i32, theme.sep_opacity as i32, theme.surround.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>() + ((theme.arrows as i32) << 3), colour(theme.lit[6]), colour(theme.lit[7]), colour(theme.lit[8]), colour(theme.marks), theme.meter_fall as i32, theme.sleep_after as i32], knob: theme.knob }
     }
 
     /// Every entry of the window's list.
@@ -883,12 +940,12 @@ impl State {
             Hit::Reset => place && picture,
             Hit::Key => (place && picture) || look,
             // Only a colour the user set can be put back.
-            Hit::ResetOne(n) => look && n < 24 && look_colour(self.row(), n) >= 0,
+            Hit::ResetOne(n) => look && look_colour(self.row(), n) >= 0,
             Hit::Corner => place && picture,
             Hit::Change(_) | Hit::Style | Hit::Brand(_) | Hit::Surround(_) | Hit::Toggle(_) => look,
             Hit::Preset(n) => n < 5 || n == 10 || Theme::preset_exists(n - 5),
-            Hit::BoxRemove => self.rows[HANDLES].count > 0,
-            Hit::BoxPrevious | Hit::BoxNext => self.rows[HANDLES].count > 1,
+            Hit::BoxRemove => boxed(self.tab).is_some_and(|place| self.rows[place].count > 0),
+            Hit::BoxPrevious | Hit::BoxNext => boxed(self.tab).is_some_and(|place| self.rows[place].count > 1),
             _ => true,
         }
     }
@@ -951,7 +1008,7 @@ impl State {
         }
         // The "Colours and lines" page has its own buttons.
         if self.selected == LOOK {
-            if self.tab == HANDLES_TAB {
+            if boxed(self.tab).is_some() {
                 for (rect, hit) in [(BOX_ADD, Hit::BoxAdd), (BOX_REMOVE, Hit::BoxRemove), (BOX_PREV, Hit::BoxPrevious), (BOX_NEXT, Hit::BoxNext), (BOX_MORE, Hit::Jump)] {
                     if self.usable(hit) && inside(rect, x, y) {
                         return hit;
@@ -967,6 +1024,14 @@ impl State {
                         if self.usable(Hit::ResetOne(n)) && inside(colour_reset(top), x, y) {
                             return Hit::ResetOne(n);
                         }
+                        if let Some(hit) = row_switch(n).filter(|_| inside(colour_switch(top), x, y)) {
+                            return hit;
+                        }
+                    }
+                    Item::Shapes => {
+                        if let Some(k) = (0..knobs::Shape::ALL.len()).find(|k| inside(shape_rect(*k, top), x, y)) {
+                            return Hit::Shape(k);
+                        }
                     }
                     Item::Btn(hit) => {
                         if inside(button_rect(top), x, y) {
@@ -978,7 +1043,7 @@ impl State {
             }
             return Hit::Nothing;
         }
-        if self.selected == HANDLES && inside(JUMP_BTN, x, y) {
+        if matches!(self.selected, HANDLES | KNOBS) && inside(JUMP_BTN, x, y) {
             return Hit::Jump;
         }
         if self.selected == BACKGROUND {
@@ -1088,22 +1153,27 @@ impl State {
         }
         let place = self.selected;
         if place == LOOK {
+            let boxed = boxed(self.tab).unwrap_or(HANDLES);
             return match hit {
                 Hit::Toggle(k) => Act::Send(place, TOGGLE, k as isize),
-                Hit::Change(n) if n < 24 => {
-                    let now = look_colour(self.row(), n);
-                    Act::ColourDialog(place, LOOK_SET[n].0, if now >= 0 { now as u32 } else { LOOK_SET[n].1 })
+                Hit::Change(n) => {
+                    let (now, (action, start)) = (look_colour(self.row(), n), look_set(n));
+                    Act::ColourDialog(place, action, if now >= 0 { now as u32 } else { start })
                 }
+                Hit::ResetOne(n) if n >= knobs::COLOUR_FIRST => Act::Send(place, knobs::ARROW_RESET, (n - knobs::COLOUR_FIRST) as isize),
+                Hit::Shape(k) => Act::Send(place, knobs::SHAPE, k as isize),
+                Hit::KnobValue => Act::Send(place, knobs::VALUE, 0),
+                Hit::OutArrows => Act::Send(place, knobs::OUT_ARROWS, 0),
                 Hit::ResetOne(n) => Act::Send(place, RESET_ONE, n as isize),
                 Hit::Preset(n) => Act::Send(place, PRESET, n as isize),
                 Hit::Style => Act::Send(place, METER_STYLE, 0),
                 Hit::Brand(n) => Act::Send(place, BRAND, n as isize),
                 Hit::Surround(n) => Act::Send(place, SURROUND, n as isize),
-                Hit::Jump => self.select(HANDLES),
-                Hit::BoxAdd => Act::AddDialog(HANDLES),
-                Hit::BoxRemove => Act::Send(HANDLES, REMOVE, 0),
-                Hit::BoxPrevious => Act::Send(HANDLES, PREVIOUS, 0),
-                Hit::BoxNext => Act::Send(HANDLES, NEXT, 0),
+                Hit::Jump => self.select(boxed),
+                Hit::BoxAdd => Act::AddDialog(boxed),
+                Hit::BoxRemove => Act::Send(boxed, REMOVE, 0),
+                Hit::BoxPrevious => Act::Send(boxed, PREVIOUS, 0),
+                Hit::BoxNext => Act::Send(boxed, NEXT, 0),
                 _ => Act::Nothing,
             };
         }
@@ -1121,7 +1191,7 @@ impl State {
             Hit::Preset(n) => Act::Send(place, PRESET, n as isize),
             Hit::Size => Act::Send(place, RESET_SIZE, 0),
             Hit::Jump => {
-                self.tab = 3;
+                self.tab = if place == KNOBS { FADERS_TAB } else { HANDLES_TAB };
                 self.select(LOOK)
             }
             _ => Act::Nothing,
@@ -1202,9 +1272,11 @@ impl State {
             self.preview = None;
         }
         // The preview follows the picture shown in the selected place.
-        // (In the handles' section of "Colours and lines": the handles' picture.)
-        let boxed = self.selected == LOOK && self.tab == HANDLES_TAB;
-        let shown = if boxed { self.rows[HANDLES].path.clone() } else { self.row().path.clone() };
+        // (In the handles' and the faders' section of "Colours and lines": the picture of its box.)
+        let shown = match boxed(self.tab) {
+            Some(place) if self.selected == LOOK => self.rows[place].path.clone(),
+            _ => self.row().path.clone(),
+        };
         if self.preview_of.as_ref() != Some(&shown) {
             self.preview = match (&shown, &self.gfx) {
                 (Some(path), Some(g)) => decode(g, path).ok(),
@@ -1381,6 +1453,10 @@ impl State {
             g.text("The picture takes the place of the small square of every panel.", RX, 572.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             self.button(g, JUMP_BTN, "Colour, size, show / hide of the handles...", Hit::Jump, true);
         }
+        if self.selected == KNOBS {
+            g.text("The picture is always cut to the shape of the knob, at any size and place.", RX, 572.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+            self.button(g, JUMP_BTN, "Shape, colours and value of the knobs...", Hit::Jump, true);
+        }
         if self.selected < 5 {
             g.text("One picture per view of the panel", RX, 584.0, RW, 18.0, 12.0, BOLD, TITLE, LEFT);
             g.text("Add up to three: 1 = Position (3D Panel), 2 = Voice (Color Panel), 3 = Modulation (Fx Panel).", RX, 604.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
@@ -1399,7 +1475,7 @@ impl State {
         for (item, top) in items {
             match item {
                 Item::Colour(n) => {
-                    let (name, none) = LOOK_COLOURS[n];
+                    let (name, none) = look_name(n);
                     let colour = look_colour(self.row(), n);
                     let (x, y, w, h) = colour_row(top);
                     g.rr(x, y, w, h, 8.0, CARD, 1.0);
@@ -1417,11 +1493,27 @@ impl State {
                     g.text(if colour >= 0 { "your colour" } else { none }, x + 68.0, y + 19.0, 240.0, 14.0, 11.0, 0, if colour >= 0 { GREEN } else { SOFT }, LEFT);
                     self.button(g, colour_change(top), "Change...", Hit::Change(n), true);
                     self.button(g, colour_reset(top), "Reset", Hit::ResetOne(n), colour >= 0);
+                    if let Some(hit) = row_switch(n) {
+                        let on = if hit == Hit::OutArrows { self.row().knob.out_arrows } else { extra[27] >> 3 & 1 == 1 };
+                        self.button(g, colour_switch(top), if on { "Shown" } else { "Hidden" }, hit, true);
+                    }
+                }
+                Item::Shapes => {
+                    g.text("Shape of the knob", RX, top + 2.0, RW, 20.0, 12.0, BOLD, TITLE, LEFT);
+                    for (k, shape) in knobs::Shape::ALL.into_iter().enumerate() {
+                        let (x, y, w, h) = shape_rect(k, top);
+                        let (on, over) = (self.row().knob.shape == shape, self.hover == Hit::Shape(k));
+                        g.rr(x, y, w, h, 7.0, if on { 0x1F3A2E } else if over { HOVER } else { CARD }, 1.0);
+                        g.rr_o(x, y, w, h, 7.0, if on { 1.4 } else { 1.0 }, if on { GREEN } else if over { HOVER_LINE } else { RING }, 1.0);
+                        let ink = if on || over { 0xFFFFFF } else { TEXT };
+                        g.shape_o(&shape.outline(0.0, 0.0, knobs::STRIP_R, 1.0).at(x + w / 2.0, y + 24.0, 0.75), 2.0, ink, 1.0);
+                        g.text(shape.name(), x, y + h - 19.0, w, 16.0, 11.0, 0, ink, CENTER);
+                    }
                 }
                 Item::Slide(k) => self.slider(g, k),
                 Item::Btn(hit) => {
                     let label = match hit {
-                        Hit::Surround(3) => format!("Arrows of the A1-B3 buttons: {}", if extra[27] >> 3 & 1 == 1 { "shown" } else { "hidden" }),
+                        Hit::KnobValue => format!("Value on a knob with a picture: {}", if self.row().knob.value { "shown" } else { "hidden" }),
                         Hit::Surround(n) => format!("Front / Rear panels, {}: {}", ["corner squares", "square frame", "outer outline"][n.min(2)], if extra[27] >> n & 1 == 1 { "shown" } else { "hidden" }),
                         Hit::Brand(n) => format!("Header, {}: {}", ["VOICEMEETER logo", "Potato", "web addresses", "loudspeakers logo", "VB-AUDIO Software", "R and A marks"][n.min(5)], if extra[9] >> n & 1 == 1 { "shown" } else { "hidden" }),
                         Hit::Style => (if extra[4] == 1 { "Meter style: plain bars (click for cells)" } else { "Meter style: cells (click for bars)" }).to_string(),
@@ -1436,8 +1528,8 @@ impl State {
         for (n, line) in TABS[self.tab.min(TABS.len() - 1)].2.split('\n').enumerate() {
             g.text(line, RX, end + 8.0 + 16.0 * n as f32, RW, 16.0, 11.0, 0, SOFT, LEFT);
         }
-        if self.tab == HANDLES_TAB {
-            self.draw_handle_box(g);
+        if let Some(place) = boxed(self.tab) {
+            self.draw_box(g, place);
         }
         g.text("Tip: a middle click (the wheel button) on the deck opens the settings of what is under the mouse.", RX, 624.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
         g.text("Drag a slider, turn the mouse wheel over it, or double-click it to put it back.", RX, 640.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
@@ -1446,13 +1538,29 @@ impl State {
 
 impl State {
     /// In the handles' section: the picture that takes the place of the small squares, with its buttons.
-    fn draw_handle_box(&self, g: &Gfx) {
-        let row = &self.rows[HANDLES];
+    /// In the faders' section: the picture inside the knobs, shown as one knob has it.
+    fn draw_box(&self, g: &Gfx, place: usize) {
+        let row = &self.rows[place];
+        let knobs = place == KNOBS;
         g.fill(RX, BOX_Y - 10.0, RW, 1.0, RING, 1.0);
-        g.text("Picture in place of the square", RX, BOX_Y, RW, 18.0, 12.0, BOLD, TITLE, LEFT);
+        g.text(if knobs { "Picture inside the knob" } else { "Picture in place of the square" }, RX, BOX_Y, RW, 18.0, 12.0, BOLD, TITLE, LEFT);
         let (px, py, pw, ph) = BOX_PREVIEW;
         g.rr(px, py, pw, ph, 9.0, WELL, 1.0);
         match &self.preview {
+            Some(bitmap) if row.count > 0 && knobs => unsafe {
+                let shape = self.row().knob.shape.outline(0.0, 0.0, knobs::STRIP_R, 1.5);
+                let o = shape.at(px + pw / 2.0, py + ph / 2.0, ((pw - 24.0) / shape.hw).min((ph - 24.0) / shape.hh) / 2.0);
+                let size = bitmap.GetSize();
+                if size.width >= 1.0 && size.height >= 1.0 {
+                    // As Theme::draw_place puts it into a knob.
+                    let k = (o.hw * 2.0 / size.width).max(o.hh * 2.0 / size.height) * row.fit[2] as f32 / 100.0;
+                    let (dw, dh) = (size.width * k, size.height * k);
+                    let (cx, cy) = (o.cx + o.hw * 2.0 * row.fit[0] as f32 / 100.0, o.cy + o.hh * 2.0 * row.fit[1] as f32 / 100.0);
+                    let dest = D2D_RECT_F { left: cx - dw / 2.0, top: cy - dh / 2.0, right: cx + dw / 2.0, bottom: cy + dh / 2.0 };
+                    g.picture_in(&o, bitmap, [0; 2], &dest, row.opacity as f32 / 100.0);
+                }
+                g.shape_o(&o, 2.0, TEXT, 1.0);
+            },
             Some(bitmap) if row.count > 0 => unsafe {
                 let size = bitmap.GetSize();
                 if size.width >= 1.0 && size.height >= 1.0 {
@@ -1467,14 +1575,14 @@ impl State {
             _ => g.text("No picture", px, py, pw, ph, 15.0, BOLD, DIM, CENTER),
         }
         g.rr_o(px, py, pw, ph, 9.0, 1.0, RING, 1.0);
-        let caption = if row.count > 0 { shortened(&row.caption, 44) } else { "The plain square is drawn.".to_string() };
+        let caption = if row.count > 0 { shortened(&row.caption, 44) } else { (if knobs { "The plain knob is drawn." } else { "The plain square is drawn." }).to_string() };
         g.text(&caption, RX + 186.0, BOX_Y + 24.0, 340.0, 22.0, 12.5, 0, if row.count > 0 { TEXT } else { SOFT }, LEFT);
         self.button(g, BOX_ADD, "Add picture...", Hit::BoxAdd, true);
         self.button(g, BOX_REMOVE, "Remove picture", Hit::BoxRemove, self.usable(Hit::BoxRemove));
         self.arrow(g, BOX_PREV, Hit::BoxPrevious, self.usable(Hit::BoxPrevious), false);
         self.arrow(g, BOX_NEXT, Hit::BoxNext, self.usable(Hit::BoxNext), true);
-        self.button(g, BOX_MORE, "More: opacity, remove background...", Hit::Jump, true);
-        g.text("The picture's size follows \"Panel handle size\" above.", RX + 186.0, BOX_Y + 126.0, 340.0, 16.0, 11.0, 0, SOFT, LEFT);
+        self.button(g, BOX_MORE, if knobs { "Size, place, opacity, background..." } else { "More: opacity, remove background..." }, Hit::Jump, true);
+        g.text(if knobs { "Always cut to the shape: nothing of it shows outside." } else { "The picture's size follows \"Panel handle size\" above." }, RX + 186.0, BOX_Y + 126.0, 340.0, 16.0, 11.0, 0, SOFT, LEFT);
     }
 }
 
