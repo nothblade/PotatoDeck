@@ -46,6 +46,13 @@ if errorlevel 1 goto fail_rust
 
 rem 3. Build the interface (a DLL and a standalone program) and the launcher.
 echo  [3/4] Building PotatoDeck. The first time takes a few minutes...
+rem The files of a downloaded ZIP carry the date of the upload, which can be older than the last build here.
+rem The build tools would then take the old build for up to date and keep it: PotatoDeck's own part is
+rem always built anew (the libraries it uses are not).
+if exist "target\release" cargo +%TOOLCHAIN% clean --release -p potatodeck
+if errorlevel 1 goto fail_build
+if exist "launcher\target\release" cargo +%TOOLCHAIN% clean --release -p pd-launch --manifest-path launcher\Cargo.toml
+if errorlevel 1 goto fail_build
 cargo +%TOOLCHAIN% build --release
 if errorlevel 1 goto fail_build
 cargo +%TOOLCHAIN% build --release --manifest-path launcher\Cargo.toml
