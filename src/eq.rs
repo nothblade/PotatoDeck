@@ -26,11 +26,12 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, GetStockObject, InvalidateRect, ScreenToClient, DEFAULT_GUI_FONT, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, GetStockObject, InvalidateRect, RedrawWindow, ScreenToClient, DEFAULT_GUI_FONT, PAINTSTRUCT, RDW_UPDATENOW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::draw::*;
+use crate::pace;
 use crate::vm::Vm;
 
 const TIMER: usize = 1;
@@ -120,6 +121,9 @@ struct Eq {
     /// 0 = All (shows channel 1, writes every channel), 1.. = one channel.
     sel: usize,
     drag: Option<Drag>,
+    /// During a drag: the newest mouse position, and values on their way to Voicemeeter (see pace.rs).
+    aim: Option<(f32, f32)>,
+    outbox: pace::Outbox,
     edit: Option<(HWND, Knob)>,
 }
 
@@ -208,6 +212,8 @@ pub fn open(owner: HWND, d2d: &ID2D1Factory, dwrite: &IDWriteFactory, vm: Option
             p,
             sel: 0,
             drag: None,
+            aim: None,
+            outbox: pace::Outbox::default(),
             edit: None,
         });
         eq.tick();
@@ -348,6 +354,7 @@ impl Eq {
     }
 
     fn write(&mut self, i: usize, v: f32) {
+        self.outbox.forget(i);
         self.p[i].val = v;
         self.p[i].touched = Some(Instant::now());
         if let Some(vm) = &self.vm {
@@ -355,12 +362,53 @@ impl Eq {
         }
     }
 
-    /// Writes value `k` to the selected channel, or to every channel when "All" is selected.
+    /// The selected channel, or every channel when "All" is selected.
+    fn targets(&self) -> std::ops::Range<usize> {
+        if self.sel == 0 {
+            0..self.channels
+        } else {
+            self.sel - 1..self.sel
+        }
+    }
+
+    /// Writes value `k` to the selected channels.
     fn set(&mut self, k: usize, v: f32) {
-        let targets = if self.sel == 0 { 0..self.channels } else { self.sel - 1..self.sel };
-        for ch in targets {
+        for ch in self.targets() {
             self.write(self.idx(ch, k), v);
         }
+    }
+
+    /// Like `set`, for a value that follows the mouse or the wheel: shown at once, written by `send`.
+    fn follow(&mut self, k: usize, v: f32) {
+        for ch in self.targets() {
+            let i = self.idx(ch, k);
+            if self.p[i].val != v {
+                self.p[i].val = v;
+                self.p[i].touched = Some(Instant::now());
+                self.outbox.put(i, v);
+            }
+        }
+    }
+
+    /// Brings in the newest mouse position and writes what is due (`last`: everything). True when
+    /// something is left to write.
+    fn step(&mut self, last: bool) -> bool {
+        if let Some((x, y)) = self.aim.take() {
+            self.moved(x, y);
+        }
+        let now = Instant::now();
+        for (i, v) in self.outbox.take(now, last) {
+            self.p[i].touched = Some(now);
+            if let Some(vm) = &self.vm {
+                vm.set(&self.p[i].name, v);
+            }
+        }
+        !self.outbox.is_empty()
+    }
+
+    fn end_drag(&mut self) {
+        self.step(true);
+        self.drag = None;
     }
 
     /// Writes a whole channel in one request.
@@ -369,6 +417,7 @@ impl Eq {
         let mut script = String::new();
         for k in 0..count {
             let i = self.idx(ch, k);
+            self.outbox.forget(i);
             self.p[i].val = values[k];
             self.p[i].touched = Some(Instant::now());
             script.push_str(&format!("{}={};", self.p[i].name.to_string_lossy(), values[k]));
@@ -385,8 +434,10 @@ impl Eq {
         let ch = self.shown();
         let count = if self.bus { CHAN_VALUES } else { BANDS * 5 };
         let range = (0..count).map(|k| self.idx(ch, k)).chain([self.idx_on(), self.idx_ab()]);
+        // The value being dragged is the user's until the button is up.
+        let held = self.drag.as_ref().map(|d| self.idx(ch, self.knob_range(d.knob).0));
         for i in range.collect::<Vec<_>>() {
-            if self.p[i].touched.is_some_and(|t| t.elapsed() < HOLD) {
+            if held == Some(i) || self.p[i].touched.is_some_and(|t| t.elapsed() < HOLD) {
                 continue;
             }
             if let Some(v) = vm.get(&self.p[i].name) {
@@ -450,7 +501,7 @@ impl Eq {
     fn set_knob(&mut self, knob: Knob, v: f32, step: f32) {
         let (k, min, max, _) = self.knob_range(knob);
         let v = if matches!(knob, Knob::Freq(_)) { v } else { (v / step).round() * step };
-        self.set(k, v.clamp(min, max));
+        self.follow(k, v.clamp(min, max));
     }
 
     fn knobs(&self) -> Vec<Knob> {
@@ -561,7 +612,9 @@ impl Eq {
                     self.set(k, def);
                 } else {
                     self.drag = Some(Drag { knob, x0: x, y0: y, v0: self.val(k) });
+                    self.aim = None;
                     SetCapture(self.hwnd);
+                    pace::tune(self.hwnd);
                 }
             }
         }
@@ -620,6 +673,7 @@ impl Eq {
             if let Ok(v) = text.parse::<f32>() {
                 if v.is_finite() {
                     self.set_knob(knob, v, 0.01);
+                    self.step(true);
                 }
             }
         }
@@ -646,14 +700,19 @@ impl Eq {
                 ..Default::default()
             };
             let Ok(target) = self.d2d.CreateHwndRenderTarget(&props, &hwnd_props) else { return };
-            self.gfx = Gfx::new(target, self.dwrite.clone()).ok();
+            self.gfx = Gfx::new(&target, self.dwrite.clone()).ok();
         }
         let Some(g) = self.gfx.as_ref() else { return };
         g.t.BeginDraw();
         g.t.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }));
+        g.hold_texts();
         self.draw_bar(g);
         self.draw_bands(g);
         self.draw_plot(g);
+        g.texts();
+        if self.p[self.idx_on()].val < 0.5 {
+            self.draw_off(g);
+        }
         if g.t.EndDraw(None, None).is_err() {
             self.gfx = None;
         }
@@ -794,10 +853,6 @@ impl Eq {
             last = Some(y);
             x += 1.0;
         }
-
-        if self.p[self.idx_on()].val < 0.5 {
-            self.draw_off(g);
-        }
     }
 }
 
@@ -838,7 +893,18 @@ unsafe fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             let _ = EndPaint(hwnd, &ps);
         }
         WM_ERASEBKGND => return LRESULT(1),
+        // The next frame of a knob that follows the mouse (see pace.rs).
+        pace::WM_FRAME => {
+            if eq.aim.is_some() {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            if eq.step(false) {
+                pace::want(hwnd);
+            }
+            let _ = RedrawWindow(hwnd, None, None, RDW_UPDATENOW);
+        }
         WM_TIMER => {
+            eq.step(false);
             eq.tick();
             let _ = InvalidateRect(hwnd, None, false);
         }
@@ -848,13 +914,17 @@ unsafe fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         }
         WM_MOUSEMOVE => {
             let (x, y) = mouse();
-            eq.moved(x, y);
+            if eq.drag.is_some() {
+                eq.aim = Some((x, y));
+                pace::want(hwnd);
+            }
         }
         WM_LBUTTONUP => {
-            eq.drag = None;
+            eq.end_drag();
+            let _ = InvalidateRect(hwnd, None, false);
             let _ = ReleaseCapture();
         }
-        WM_CAPTURECHANGED => eq.drag = None,
+        WM_CAPTURECHANGED => eq.end_drag(),
         WM_RBUTTONDOWN => {
             let (x, y) = mouse();
             eq.right(x, y);
@@ -864,6 +934,8 @@ unsafe fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             let mut pt = POINT { x: x as i32, y: y as i32 };
             let _ = ScreenToClient(hwnd, &mut pt);
             eq.wheel(pt.x as f32, pt.y as f32, (wparam.0 >> 16 & 0xFFFF) as i16 as f32 / 120.0);
+            let _ = InvalidateRect(hwnd, None, false);
+            pace::want(hwnd);
         }
         WM_EDIT_DONE => {
             if eq.edit.is_some_and(|(edit, _)| edit.0 as isize == lparam.0) {

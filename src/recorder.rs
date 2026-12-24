@@ -80,6 +80,22 @@ impl Recorder {
         (self.counted + self.since.map_or(Duration::ZERO, |s| s.elapsed())).as_secs_f32()
     }
 
+    /// The reels, which `draw` leaves out: they turn while the tape runs, and so are drawn on every frame.
+    pub fn draw_reels(&self, g: &Gfx) {
+        let turn = if self.since.is_some() { self.seconds() * 2.5 } else { 0.0 };
+        for cx in [1226.5, 1319.5] {
+            let cy = 175.0;
+            g.circ(cx, cy, 10.5, 0xCAE0F6, 1.0);
+            g.circ(cx, cy, 6.9, 0x24272A, 1.0);
+            for k in 0..6 {
+                let a = turn + k as f32 * std::f32::consts::PI / 3.0;
+                g.circ(cx + a.cos() * 7.2, cy + a.sin() * 7.2, 1.6, 0x24272A, 1.0);
+            }
+            g.circ(cx, cy, 2.4, 0x6A7580, 1.0);
+            g.circ(cx, cy, 1.2, 0x33383D, 1.0);
+        }
+    }
+
     /// `housing`: paint the grey-blue housing around the bay (left out over a background picture).
     /// `edge`: the user's colour for the shell's outline over a picture, or None to leave it out.
     pub fn draw(&self, g: &Gfx, playing: bool, recording: bool, housing: bool, edge: Option<u32>) {
@@ -125,20 +141,6 @@ impl Recorder {
             for row in 0..8 {
                 g.fill(1171.0 + 3.0 * col as f32, 164.0 + 3.0 * row as f32, 2.0, 2.0, color, 1.0);
             }
-        }
-
-        // Reels: they turn while the tape runs.
-        let turn = if self.since.is_some() { self.seconds() * 2.5 } else { 0.0 };
-        for cx in [1226.5, 1319.5] {
-            let cy = 175.0;
-            g.circ(cx, cy, 10.5, 0xCAE0F6, 1.0);
-            g.circ(cx, cy, 6.9, 0x24272A, 1.0);
-            for k in 0..6 {
-                let a = turn + k as f32 * std::f32::consts::PI / 3.0;
-                g.circ(cx + a.cos() * 7.2, cy + a.sin() * 7.2, 1.6, 0x24272A, 1.0);
-            }
-            g.circ(cx, cy, 2.4, 0x6A7580, 1.0);
-            g.circ(cx, cy, 1.2, 0x33383D, 1.0);
         }
 
         // Clock.

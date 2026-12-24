@@ -1196,7 +1196,7 @@ impl State {
             let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: window, pixelSize: D2D_SIZE_U { width: rc.right.max(1) as u32, height: rc.bottom.max(1) as u32 }, ..Default::default() };
             let target = self.d2d.CreateHwndRenderTarget(&props, &hwnd_props)?;
-            self.gfx = Some(Gfx::new(target, self.dwrite.clone())?);
+            self.gfx = Some(Gfx::new(&target, self.dwrite.clone())?);
             // Bitmaps belong to their render target.
             self.preview_of = None;
             self.preview = None;
@@ -1529,7 +1529,7 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             let (width, height) = ((lparam.0 & 0xFFFF) as u32, (lparam.0 >> 16 & 0xFFFF) as u32);
             with(|state| {
                 if let Some(g) = &state.gfx {
-                    if width > 0 && height > 0 && g.t.Resize(&D2D_SIZE_U { width, height }).is_err() {
+                    if width > 0 && height > 0 && g.resize(width, height).is_err() {
                         state.gfx = None;
                     }
                 }
