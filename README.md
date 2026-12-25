@@ -3,8 +3,8 @@
 A custom interface for **Voicemeeter Potato** that runs inside Voicemeeter itself.
 
 PotatoDeck draws its own copy of the Potato mixer over the original window - same layout, same buttons,
-same sliders - and lets you change how it looks: a background picture or animated GIF, pictures inside
-panels and sections, your own colours for texts, outlines, faders, meters and lit buttons, line
+same sliders - and lets you change how it looks: background pictures or animated GIFs, free pictures
+you lay anywhere under the controls, pictures inside panels and sections, your own colours for texts, outlines, faders, meters and lit buttons, line
 thickness, hidden header pieces, a resizable window, and more. Everything is set in one settings window.
 
 It is an unofficial project and is not affiliated with VB-Audio. Voicemeeter is a product of VB-Audio

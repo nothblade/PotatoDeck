@@ -25,13 +25,13 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, InvalidateRect, RedrawWindow, ScreenToClient, PAINTSTRUCT, RDW_INVALIDATE, RDW_UPDATENOW};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::draw::*;
 use crate::layout::*;
 use crate::vm::Vm;
-use crate::{apps, detail, embed, eq, host, menu, pace, panelwin, recorder, theme, valedit};
+use crate::{apps, detail, embed, eq, host, layers, menu, pace, panelwin, recorder, theme, valedit};
 
 const TIMER: usize = 1;
 /// For testing the embedded edition only: with the environment variable PD_EMBED_TEST set, this message
@@ -482,6 +482,11 @@ impl App {
             && !self.hit(x, y).is_some_and(|i| matches!(self.widgets[i].kind, Kind::Win(_) | Kind::Toggle { style: Tog::Vban, .. }))
     }
 
+    /// The settings window, when open, shows the free pictures as they are now.
+    fn tell_layers(&self) {
+        unsafe { panelwin::set_layers(panelwin::LayerRows::of(&self.theme.layers)) };
+    }
+
     /// The settings window, when open, shows place `panel` as it is now.
     fn tell_settings(&self, panel: usize) {
         let row = panelwin::Row::of(&self.theme, panel);
@@ -496,6 +501,9 @@ impl App {
     /// section of "Colours and lines".
     fn settings_for(&self, x: f32, y: f32) -> (usize, usize) {
         let look = panelwin::LOOK;
+        if self.theme.layers.on {
+            return (panelwin::BACKGROUND, 1);
+        }
         // A panel's handle: its own page, before the panel around it.
         if self.gfx.iter().chain(self.sheets.as_ref().map(|s| &s.top.g)).any(|g| g.handle_near(x, y)) {
             return (theme::HANDLES, 0);
@@ -553,6 +561,12 @@ impl App {
         self.held = None;
         // What the wheel left to write goes out before the click changes anything.
         self.send(true);
+        // While pictures are moved, no control reacts.
+        if self.theme.layers.on {
+            let press = self.theme.layers.down(x, y);
+            self.tell_layers();
+            return if press == layers::Press::Grabbed { After::Capture } else { After::Nothing };
+        }
         if self.barred(x, y) {
             return if y < HEADER_H && self.hit(x, y).is_none() { After::MoveWindow { x, y } } else { After::Nothing };
         }
@@ -682,6 +696,10 @@ impl App {
         self.drag = None;
         self.apps.up();
         self.details.up();
+        if self.theme.layers.up() {
+            self.theme.save();
+            self.tell_layers();
+        }
     }
 
     fn grab(&mut self, widget: usize, y0: f32, v0: f32) {
@@ -697,12 +715,13 @@ impl App {
 
     /// Something follows the mouse.
     fn dragging(&self) -> bool {
-        self.drag.is_some() || self.apps.dragging() || self.details.dragging()
+        self.drag.is_some() || self.apps.dragging() || self.details.dragging() || self.theme.layers.dragging()
     }
 
     fn moved(&mut self, x: f32, y: f32) {
         self.apps.moved(x);
         self.details.moved(x, self.shift);
+        self.theme.layers.moved(x, y);
         let Some(d) = &self.drag else { return };
         let (y0, v0) = (d.y0, d.v0);
         let wd = self.widgets[d.widget].clone();
@@ -745,7 +764,7 @@ impl App {
     }
 
     fn wheel(&mut self, x: f32, y: f32, notches: f32) {
-        if self.barred(x, y) {
+        if self.theme.layers.on || self.barred(x, y) {
             return;
         }
         if self.details.at(x, y).is_some() {
@@ -783,6 +802,9 @@ impl App {
     fn right(&mut self, x: f32, y: f32) -> After {
         self.held = None;
         self.send(true);
+        if self.theme.layers.on {
+            return After::Nothing;
+        }
         // The two views of the first virtual input are the deck's own: they switch also while locked.
         if self.barred(x, y) && !(x >= VIRT_COLUMN.0 && x < 1133.0 && (105.0..490.0).contains(&y)) {
             return After::Nothing;
@@ -1073,6 +1095,16 @@ impl App {
         self.draw_limits(g);
         self.details.draw(g);
         g.texts();
+        // The frame of the picture being arranged keeps its own look, as the cassette does.
+        if self.theme.layers.on {
+            g.see_through(false);
+            g.tints(None, None);
+            g.thickness(1.0);
+            g.lit([None; 9]);
+            self.theme.layers.draw_frame(g);
+            g.texts();
+            self.look(g);
+        }
         // The resize grip: three strokes in the bottom right corner.
         for k in 0..3 {
             let d = 4.0 + 4.0 * k as f32;
@@ -1160,7 +1192,9 @@ impl App {
         for (k, (x, y, w, h)) in theme::SECTIONS.iter().enumerate() {
             sectioned |= self.theme.draw_panel(g, 5 + k, *x, *y, *w, *h, 0.0);
         }
-        let mut found = Pictured { any: pictured || sectioned, pads: [false; 5] };
+        // The free pictures lie over these, from the lowest to the topmost.
+        let free = self.theme.draw_layers(g);
+        let mut found = Pictured { any: pictured || sectioned || free, pads: [false; 5] };
         // Each INTELLIPAN panel's own picture lies under the panel's drawing.
         for wd in &self.widgets {
             if let Kind::Pad { strip, .. } = &wd.kind {
@@ -2009,7 +2043,7 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
                     let filter = "Pictures (*.png;*.jpg;*.jpeg;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0All files (*.*)\0*.*\0";
                     if let Some(path) = menu::file_dialog(hwnd, "Background picture", filter, &pictures, None) {
                         if let Ok(mut app) = cell.try_borrow_mut() {
-                            app.theme.set_image(Some(path));
+                            app.theme.add_image(path);
                         }
                     }
                 }
@@ -2051,7 +2085,7 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
                 }
                 menu::Done::ClearImage => {
                     if let Ok(mut app) = cell.try_borrow_mut() {
-                        app.theme.set_image(None);
+                        app.theme.remove_image();
                     }
                 }
                 menu::Done::ResetSize => {
@@ -2152,6 +2186,30 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
     // Mouse positions are turned into the 1645x770 units everything is laid out in.
     let zoom = zoom_of(hwnd);
     let mouse = || ((lparam.0 & 0xFFFF) as i16 as f32 / zoom, (lparam.0 >> 16 & 0xFFFF) as i16 as f32 / zoom);
+    // The Esc key ends the moving of pictures. Its way up is not the host's either.
+    if wparam.0 == VK_ESCAPE.0 as usize {
+        thread_local!(static ENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        match msg {
+            WM_KEYDOWN => {
+                let ended = cell.try_borrow_mut().is_ok_and(|mut app| {
+                    let on = app.theme.layers.on;
+                    if on {
+                        app.end_drag();
+                        app.theme.layers.arrange(false);
+                        app.tell_layers();
+                    }
+                    on
+                });
+                if ended {
+                    ENDED.with(|e| e.set(true));
+                    show_now(hwnd);
+                    return LRESULT(0);
+                }
+            }
+            WM_KEYUP if ENDED.with(|e| e.replace(false)) => return LRESULT(0),
+            _ => {}
+        }
+    }
     // The same position in real pixels.
     let raw = || ((lparam.0 & 0xFFFF) as i16 as i32, (lparam.0 >> 16 & 0xFFFF) as i16 as i32);
     // What only the child window inside a host needs.
@@ -2205,6 +2263,17 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = ScreenToClient(hwnd, &mut pt);
+            let under = cell.try_borrow().ok().filter(|app| app.theme.layers.on).map(|app| app.theme.layers.under(pt.x as f32 / zoom, pt.y as f32 / zoom));
+            let shape = match under {
+                Some(layers::Under::Corner(true)) => Some(IDC_SIZENWSE),
+                Some(layers::Under::Corner(false)) => Some(IDC_SIZENESW),
+                Some(layers::Under::Picture) if !in_grip(hwnd, pt.x, pt.y) => Some(IDC_SIZEALL),
+                _ => None,
+            };
+            if let Some(cursor) = shape.and_then(|shape| LoadCursorW(None, shape).ok()) {
+                SetCursor(cursor);
+                return LRESULT(1);
+            }
             if in_grip(hwnd, pt.x, pt.y) {
                 if let Ok(cursor) = LoadCursorW(None, IDC_SIZENWSE) {
                     SetCursor(cursor);
@@ -2362,7 +2431,10 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             // The corner grip: this program resizes the window itself while the button is held.
             let (px, py) = raw();
-            if in_grip(hwnd, px, py) {
+            let (x, y) = mouse();
+            // A corner of the picture being arranged comes before the grip.
+            let corner = cell.try_borrow().is_ok_and(|app| app.theme.layers.on && matches!(app.theme.layers.under(x, y), layers::Under::Corner(_)));
+            if in_grip(hwnd, px, py) && !corner {
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
                 if let Ok(mut app) = cell.try_borrow_mut() {
@@ -2371,7 +2443,6 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                 SetCapture(hwnd);
                 return LRESULT(0);
             }
-            let (x, y) = mouse();
             let after = cell.try_borrow_mut().map_or(After::Nothing, |mut app| {
                 app.keys(wparam);
                 app.down(x, y, msg == WM_LBUTTONDBLCLK)
@@ -2449,10 +2520,41 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                     match (panel, action) {
                         (panelwin::BACKGROUND, panelwin::CHOSEN) => {
                             if let Some(path) = panelwin::take_picked() {
-                                app.theme.set_image(Some(path));
+                                app.theme.add_image(path);
                             }
                         }
-                        (panelwin::BACKGROUND, panelwin::REMOVE) => app.theme.set_image(None),
+                        (panelwin::BACKGROUND, panelwin::REMOVE) => app.theme.remove_image(),
+                        (panelwin::BACKGROUND, panelwin::PREVIOUS) => app.theme.step_image(false),
+                        (panelwin::BACKGROUND, panelwin::NEXT) => app.theme.step_image(true),
+                        (panelwin::BACKGROUND, panelwin::LAYER_ADD) => {
+                            if let Some(path) = panelwin::take_picked() {
+                                app.theme.layers.add(path);
+                                app.theme.pictures_changed();
+                            }
+                        }
+                        (panelwin::BACKGROUND, panelwin::LAYER_REMOVE) => {
+                            app.theme.layers.remove(value.max(0) as usize);
+                            app.theme.pictures_changed();
+                        }
+                        (panelwin::BACKGROUND, panelwin::LAYER_PICK) => app.theme.layers.choose(value.max(0) as usize),
+                        (panelwin::BACKGROUND, panelwin::LAYER_UP | panelwin::LAYER_DOWN) => app.theme.layers.step(value.max(0) as usize, action == panelwin::LAYER_UP),
+                        (panelwin::BACKGROUND, panelwin::LAYER_SHOW) => {
+                            if let Some(layer) = app.theme.layers.list.get_mut(value.max(0) as usize) {
+                                layer.shown = !layer.shown;
+                            }
+                        }
+                        (panelwin::BACKGROUND, panelwin::LAYER_OPACITY) => {
+                            if let Some(layer) = app.theme.layers.chosen() {
+                                layer.opacity = value.clamp(0, 100) as u8;
+                            }
+                        }
+                        (panelwin::BACKGROUND, panelwin::LAYER_SIZE) => {
+                            if let Some(layer) = app.theme.layers.chosen() {
+                                layer.size = value.clamp(layers::SIZE_MIN as isize, layers::SIZE_MAX as isize) as f32;
+                            }
+                        }
+                        (panelwin::BACKGROUND, panelwin::LAYER_RESET) => app.theme.layers.reset(),
+                        (panelwin::BACKGROUND, panelwin::LAYER_MOVE) => app.theme.layers.arrange(value != 0),
                         (panelwin::BACKGROUND, 0) => app.theme.opacity = value.clamp(0, 100) as u8,
                         (panelwin::BACKGROUND, panelwin::BG_BRIGHT) => app.theme.bright = value.clamp(10, 150) as u8,
                         (panelwin::LOOK, panelwin::LINES) => app.theme.lines = value.clamp(10, 250) as u8,
@@ -2551,6 +2653,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                         let row = if panel == panelwin::BACKGROUND { panelwin::Row::background(&app.theme) } else { panelwin::Row::look(&app.theme) };
                         panelwin::set_row(panel, row);
                     }
+                    app.tell_layers();
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             } else if panel < panelwin::COUNT {

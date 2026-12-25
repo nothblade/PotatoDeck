@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
 use crate::draw::Gfx;
+use crate::layers::{name_of, Layers, Store};
 use crate::layout::{H, W};
 
 /// The larger picture places (x, y, w, h), which are `Theme::panels[5..]`: the right section from the dividing
@@ -48,10 +49,10 @@ const DEFAULT_FIT: FitOf = [0, 0, 100, 0, -1];
 
 /// A decoded picture: its size and its frames as premultiplied BGRA pixels (one frame, or all the
 /// frames of a moving GIF, each a whole picture), with how long each frame stays, in milliseconds.
-struct Frames {
-    w: u32,
-    h: u32,
-    frames: Vec<Vec<u8>>,
+pub struct Frames {
+    pub w: u32,
+    pub h: u32,
+    pub frames: Vec<Vec<u8>>,
     delays: Vec<u32>,
     total: u32,
     /// Bytes of this picture counted in `USED` (embedded edition).
@@ -72,9 +73,9 @@ static KEEP_FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 static DECODING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A picture being read on a helper thread (embedded edition): its result, when it is there.
-type Decoding = std::sync::mpsc::Receiver<Option<Frames>>;
+pub type Decoding = std::sync::mpsc::Receiver<Option<Frames>>;
 
-enum Got {
+pub enum Got {
     Ready(Frames),
     Wait,
     Failed,
@@ -83,7 +84,7 @@ enum Got {
 /// The decoded picture of `path`. The standalone program reads it here and now. Inside a host a helper
 /// thread reads it, so that the deck's thread (which owns a child of the host's window) does not stand
 /// still for a large picture: `Wait` until it is done, and the deck is asked to paint again then.
-unsafe fn fetch(path: &str, pending: &RefCell<Option<Decoding>>) -> Got {
+pub unsafe fn fetch(path: &str, pending: &RefCell<Option<Decoding>>) -> Got {
     if !crate::embed::loaded() {
         return match decode_frames(path) {
             Ok(frames) => Got::Ready(frames),
@@ -132,7 +133,7 @@ unsafe fn fetch(path: &str, pending: &RefCell<Option<Decoding>>) -> Got {
 }
 
 /// `len` zero bytes, or an error when there is no memory for them (never the end of the process).
-fn zeroed(len: usize) -> Result<Vec<u8>> {
+pub fn zeroed(len: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(len).map_err(|_| windows::core::Error::empty())?;
     bytes.resize(len, 0);
@@ -149,7 +150,7 @@ fn copy_of(source: &[u8]) -> Result<Vec<u8>> {
 
 impl Frames {
     /// The frame to show now.
-    fn at(&self, now: u32) -> usize {
+    pub fn at(&self, now: u32) -> usize {
         if self.frames.len() < 2 || self.total == 0 {
             return 0;
         }
@@ -194,7 +195,7 @@ fn take_room(frames: &mut Frames, size: usize) -> bool {
 }
 
 /// Milliseconds since the program started (wraps after 49 days, which only makes a GIF jump once).
-fn now_ms() -> u32 {
+pub fn now_ms() -> u32 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u32
 }
@@ -224,7 +225,13 @@ pub struct Theme {
     /// The pictures of the places listed in panelwin::LABELS: 0..5 the INTELLIPAN panels, then the sections of SECTIONS.
     /// The last one (HANDLES) is the picture of the panels' handles.
     pub panels: [PanelImage; 14],
-    image: Option<String>,
+    /// The main background pictures; `image_at` is the one shown.
+    images: Vec<String>,
+    image_at: usize,
+    /// The free pictures, over the background and under the controls.
+    pub layers: Layers,
+    /// The decoded pictures of these two.
+    store: Store,
     /// The user's colour for outlines, and for text and numbers (0xRRGGBB). None = Voicemeeter's own.
     pub outlines: Option<u32>,
     pub text: Option<u32>,
@@ -288,14 +295,6 @@ pub struct Theme {
     pub width: i32,
     /// A width was read from the settings file (otherwise `width` is only the default).
     pub width_saved: bool,
-    /// The background picture as read from its file (all frames of a moving GIF). Loaded on first use.
-    frames: RefCell<Option<Frames>>,
-    /// The background picture while a helper thread reads it (embedded edition).
-    pending: RefCell<Option<Decoding>>,
-    /// One bitmap per frame for the current render target, each made when it is first drawn.
-    bitmap: RefCell<Vec<Option<ID2D1Bitmap>>>,
-    /// The file could not be read: do not try again on every frame.
-    failed: Cell<bool>,
 }
 
 /// Beside the program. The embedded edition has its own file beside its DLL, never beside the host's program.
@@ -343,11 +342,14 @@ fn read_config() -> String {
 
 impl Theme {
     pub fn load() -> Theme {
-        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, opacity: 100, bitmap: RefCell::new(Vec::new()), pixels: RefCell::new(None), pending: RefCell::new(None), failed: Cell::new(false), shape: Cell::new(0.0) }), lines: 100, bright: 100, opacity: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, image: None, width: W as i32, width_saved: false, frames: RefCell::new(None), pending: RefCell::new(None), bitmap: RefCell::new(Vec::new()), failed: Cell::new(false) };
+        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, opacity: 100, bitmap: RefCell::new(Vec::new()), pixels: RefCell::new(None), pending: RefCell::new(None), failed: Cell::new(false), shape: Cell::new(0.0) }), lines: 100, bright: 100, opacity: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, images: Vec::new(), image_at: 0, layers: Layers::default(), store: Store::default(), width: W as i32, width_saved: false };
+        let mut image = "";
         let text = read_config();
         for line in text.lines() {
             match line.split_once('=') {
-                Some(("image", path)) if !path.trim().is_empty() => theme.image = Some(path.trim().to_string()),
+                Some(("image", path)) => image = path.trim(),
+                Some(("images", list)) => theme.images = list.split('|').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect(),
+                Some(("layers", list)) => theme.layers = Layers::parse(list),
                 Some(("outlines", c)) => theme.outlines = u32::from_str_radix(c.trim(), 16).ok(),
                 Some(("meter", c)) => theme.meter = u32::from_str_radix(c.trim(), 16).ok(),
                 Some(("fader_text", c)) => theme.fader_text = u32::from_str_radix(c.trim(), 16).ok(),
@@ -443,6 +445,7 @@ impl Theme {
                 _ => {}
             }
         }
+        theme.image_at = place_in(&mut theme.images, image);
         for panel in &mut theme.panels {
             if panel.current >= panel.paths.len() {
                 panel.current = 0;
@@ -490,7 +493,7 @@ impl Theme {
         }
         if let Some(path) = config_path() {
             let hex = |c: Option<u32>| c.map(|c| format!("{c:06X}")).unwrap_or_default();
-            let mut text = format!("width={}\nimage={}\noutlines={}\ntext={}\nlines={}\nbright={}\nimage_opacity={}\nfader={}\nfader_line={}\nmeter={}\nmeter_back={}\nfader_text={}\nmeter_frame={}\nmeter_style={}\nmeter_mid={}\nmeter_opacity={}\nmeter_bright={}\nmeter_top={}\nheader_names={}\nhandle={}\nlines_colour={}\ntape_edge={}\ntape_buttons={}\nshow_lines={}\nshow_tape_edge={}\nshow_tape_buttons={}\nshow_handles={}\nhandle_size={}\n", self.width, self.image.as_deref().unwrap_or(""), hex(self.outlines), hex(self.text), self.lines, self.bright, self.opacity, hex(self.fader), hex(self.fader_line), hex(self.meter), hex(self.meter_back), hex(self.fader_text), hex(self.meter_frame), if self.meter_bars { "bars" } else { "cells" }, hex(self.meter_mid), self.meter_opacity, self.meter_bright, hex(self.meter_top), if self.brand.iter().any(|b| *b) { "shown" } else { "hidden" }, hex(self.handle), hex(self.sep), hex(self.tape_edge), hex(self.tape_btn), if self.shown[0] { "yes" } else { "no" }, if self.shown[1] { "yes" } else { "no" }, if self.shown[2] { "yes" } else { "no" }, if self.shown[3] { "yes" } else { "no" }, self.handle_size);
+            let mut text = format!("width={}\nimage={}\noutlines={}\ntext={}\nlines={}\nbright={}\nimage_opacity={}\nfader={}\nfader_line={}\nmeter={}\nmeter_back={}\nfader_text={}\nmeter_frame={}\nmeter_style={}\nmeter_mid={}\nmeter_opacity={}\nmeter_bright={}\nmeter_top={}\nheader_names={}\nhandle={}\nlines_colour={}\ntape_edge={}\ntape_buttons={}\nshow_lines={}\nshow_tape_edge={}\nshow_tape_buttons={}\nshow_handles={}\nhandle_size={}\n", self.width, self.image().map_or("", |s| s.as_str()), hex(self.outlines), hex(self.text), self.lines, self.bright, self.opacity, hex(self.fader), hex(self.fader_line), hex(self.meter), hex(self.meter_back), hex(self.fader_text), hex(self.meter_frame), if self.meter_bars { "bars" } else { "cells" }, hex(self.meter_mid), self.meter_opacity, self.meter_bright, hex(self.meter_top), if self.brand.iter().any(|b| *b) { "shown" } else { "hidden" }, hex(self.handle), hex(self.sep), hex(self.tape_edge), hex(self.tape_btn), if self.shown[0] { "yes" } else { "no" }, if self.shown[1] { "yes" } else { "no" }, if self.shown[2] { "yes" } else { "no" }, if self.shown[3] { "yes" } else { "no" }, self.handle_size);
             text += &format!("header_parts={}\n", self.brand.iter().map(|b| if *b { '1' } else { '0' }).collect::<String>());
             text += &format!("surround_parts={}\n", self.surround.iter().map(|b| if *b { '1' } else { '0' }).collect::<String>());
             text += &format!("panel_marks={}\n", hex(self.marks));
@@ -501,6 +504,8 @@ impl Theme {
             for (key, colour) in LIT_KEYS.iter().zip(self.lit) {
                 text += &format!("{key}={}\n", hex(colour));
             }
+            // The one shown is `image`, which older editions know too.
+            text += &format!("images={}\nlayers={}\n", self.images.join("|"), self.layers.text());
             for (i, panel) in self.panels.iter().enumerate() {
                 let n = i + 1;
                 let pictures: Vec<String> = panel.paths.iter().zip(&panel.fits).map(|(p, f)| format!("{p}*{}*{}*{}*{}*{}", f[0], f[1], f[2], f[3], f[4])).collect();
@@ -516,26 +521,61 @@ impl Theme {
 
     /// A background picture is set (whether or not its file can be read).
     pub fn has_image(&self) -> bool {
-        self.image.is_some()
+        !self.images.is_empty()
     }
 
-    /// The background picture's file.
+    /// The file of the background picture shown.
     pub fn image(&self) -> Option<&String> {
-        self.image.as_ref()
+        self.images.get(self.image_at)
     }
 
-    pub fn set_image(&mut self, path: Option<String>) {
-        self.image = path;
-        *self.frames.borrow_mut() = None;
-        *self.pending.borrow_mut() = None;
-        self.new_target();
+    pub fn image_count(&self) -> usize {
+        self.images.len()
+    }
+
+    /// Which background picture is shown: "name.jpg", and with several "2 of 5   name.jpg".
+    pub fn image_caption(&self) -> String {
+        match self.image() {
+            Some(path) if self.images.len() > 1 => format!("{} of {}   {}", self.image_at + 1, self.images.len(), name_of(path)),
+            Some(path) => name_of(path),
+            None => String::new(),
+        }
+    }
+
+    /// Adds a background picture and shows it.
+    pub fn add_image(&mut self, path: String) {
+        self.image_at = place_in(&mut self.images, &path);
+        self.pictures_changed();
+    }
+
+    /// Takes the background picture shown off the list; the one before it is shown then.
+    pub fn remove_image(&mut self) {
+        if self.image_at < self.images.len() {
+            self.images.remove(self.image_at);
+            self.image_at = self.image_at.saturating_sub(1);
+        }
+        self.pictures_changed();
+    }
+
+    /// Shows the next (`forward`) or previous background picture, going round at the ends.
+    pub fn step_image(&mut self, forward: bool) {
+        let n = self.images.len();
+        if n > 1 {
+            self.image_at = (self.image_at + if forward { 1 } else { n - 1 }) % n;
+            self.pictures_changed();
+        }
+    }
+
+    /// Call when background or free pictures came or went: the others' decoded files are let go of.
+    pub fn pictures_changed(&mut self) {
+        let used: Vec<&str> = self.image().into_iter().chain(self.layers.list.iter().map(|l| &l.path)).map(|s| s.as_str()).collect();
+        self.store.keep(&used);
         self.save();
     }
 
     /// The render target was recreated, or the picture changed: decode again on the next frame.
     pub fn new_target(&self) {
-        self.bitmap.borrow_mut().clear();
-        self.failed.set(false);
+        self.store.new_target();
         for panel in &self.panels {
             panel.bitmap.borrow_mut().clear();
             panel.failed.set(false);
@@ -753,47 +793,21 @@ impl Theme {
         } else {
             source
         };
-        let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
-        g.t.CreateBitmap(D2D_SIZE_U { width: *w, height: *h }, Some(pixels.as_ptr() as *const core::ffi::c_void), *w * 4, &props)
+        bitmap_of(g, *w, *h, pixels)
+    }
+
+    /// Draws the free pictures. False when none is seen.
+    pub fn draw_layers(&self, g: &Gfx) -> bool {
+        self.layers.draw(g, &self.store)
     }
 
     /// Draws the picture over the whole window, cropped (not stretched) to the window's shape.
     /// False when there is no picture, so the caller paints the plain background.
     pub fn draw(&self, g: &Gfx) -> bool {
-        let Some(path) = &self.image else { return false };
-        if self.failed.get() {
-            return false;
-        }
+        let Some(path) = self.image() else { return false };
+        // A moving GIF shows the frame whose time it is.
+        let Some((bitmap, id)) = self.store.get(path).bitmap(g, None) else { return false };
         unsafe {
-            if self.frames.borrow().is_none() {
-                match fetch(path, &self.pending) {
-                    Got::Ready(frames) => *self.frames.borrow_mut() = Some(frames),
-                    Got::Wait => return false,
-                    Got::Failed => {
-                        self.failed.set(true);
-                        return false;
-                    }
-                }
-            }
-            let frames = self.frames.borrow();
-            let Some(frames) = frames.as_ref() else { return false };
-            // A moving GIF shows the frame whose time it is.
-            let shown = frames.at(now_ms());
-            let mut bitmaps = self.bitmap.borrow_mut();
-            if bitmaps.len() != frames.frames.len() {
-                bitmaps.clear();
-                bitmaps.resize(frames.frames.len(), None);
-            }
-            if bitmaps[shown].is_none() {
-                match Self::frame_bitmap(g, frames, shown, 0, -1) {
-                    Ok(bitmap) => bitmaps[shown] = Some(bitmap),
-                    Err(_) => {
-                        self.failed.set(true);
-                        return false;
-                    }
-                }
-            }
-            let Some(bitmap) = bitmaps[shown].as_ref() else { return false };
             let size = bitmap.GetSize();
             if size.width < 1.0 || size.height < 1.0 {
                 return false;
@@ -807,7 +821,7 @@ impl Theme {
             let (sx, sy) = ((size.width - sw) / 2.0, (size.height - sh) / 2.0);
             let source = D2D_RECT_F { left: sx, top: sy, right: sx + sw, bottom: sy + sh };
             let dest = D2D_RECT_F { left: 0.0, top: 0.0, right: W, bottom: H };
-            g.picture(bitmap, [frames.frames[shown].as_ptr() as u64, 0], &dest, self.opacity as f32 / 100.0, Some(&source));
+            g.picture(&bitmap, id, &dest, self.opacity as f32 / 100.0, Some(&source));
         }
         // Brightness: a black or a white layer over the picture, under everything else.
         if self.bright != 100 {
@@ -823,6 +837,24 @@ impl Theme {
         }
         true
     }
+}
+
+/// The place of `path` in the list of background pictures; it is added when it is not there. The first
+/// one without a path.
+fn place_in(images: &mut Vec<String>, path: &str) -> usize {
+    if path.is_empty() {
+        return 0;
+    }
+    images.iter().position(|p| p == path).unwrap_or_else(|| {
+        images.push(path.to_string());
+        images.len() - 1
+    })
+}
+
+/// Premultiplied BGRA pixels as a bitmap for the target.
+pub unsafe fn bitmap_of(g: &Gfx, w: u32, h: u32, pixels: &[u8]) -> Result<ID2D1Bitmap> {
+    let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
+    g.t.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(pixels.as_ptr() as *const core::ffi::c_void), w * 4, &props)
 }
 
 /// Makes the picture's background see-through: every area of the background colour that reaches the
@@ -1039,4 +1071,19 @@ fn gif_layout(b: &[u8]) -> Option<(u16, u16, Vec<GifPart>)> {
 
 pub fn height_for(width: i32) -> i32 {
     (width as f32 * H / W).round() as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_old_background_is_a_list_of_one() {
+        let mut images = Vec::new();
+        assert_eq!(place_in(&mut images, r"C:\a.jpg"), 0);
+        assert_eq!(images, [r"C:\a.jpg"]);
+        assert_eq!(place_in(&mut images, r"C:\b.jpg"), 1);
+        assert_eq!((place_in(&mut images, r"C:\a.jpg"), place_in(&mut images, ""), images.len()), (0, 0, 2));
+        assert!(place_in(&mut Vec::new(), "") == 0);
+    }
 }

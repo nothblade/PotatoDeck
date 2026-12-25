@@ -9,7 +9,10 @@
 //! Every change is sent to the owner window at once as `WM_PANEL`: wparam = place (0..COUNT) | action << 8,
 //! lparam = the value. The owner answers with `set_caption`, `set_fit` and `set_picture`.
 
+mod layerpage;
+
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
@@ -36,6 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::draw::{Gfx, BOLD, CENTER, LEFT, RIGHT};
 use crate::layout::{GREEN, LIT};
 use crate::theme::{FitOf, Theme};
+pub use layerpage::{set_layers, LayerRows};
 
 pub const WM_PANEL: u32 = WM_APP + 0x61;
 /// Asks the owner window to open this window (what the menu entry does; also used for testing).
@@ -120,6 +124,20 @@ pub const METER_FALL: usize = 50;
 pub const SLEEP_AFTER: usize = 51;
 /// Place LOOK: the saved themes, lparam = 0..5 save theme n, 5..10 load theme n - 5, 10 a new theme.
 pub const PRESET: usize = 52;
+/// Place BACKGROUND: the free pictures (layers.rs). Add one (fetch it with `take_picked`); choose, move
+/// up, move down, show / hide or remove one (lparam = its place in the list).
+pub const LAYER_ADD: usize = 140;
+pub const LAYER_PICK: usize = 141;
+pub const LAYER_UP: usize = 142;
+pub const LAYER_DOWN: usize = 143;
+pub const LAYER_SHOW: usize = 144;
+pub const LAYER_REMOVE: usize = 145;
+/// The chosen one: its opacity and size (lparam = percent), back to the middle; and "Move pictures" on or
+/// off (lparam = 1 or 0).
+pub const LAYER_OPACITY: usize = 146;
+pub const LAYER_SIZE: usize = 147;
+pub const LAYER_RESET: usize = 148;
+pub const LAYER_MOVE: usize = 149;
 
 pub const SIZE_MIN: isize = 10;
 pub const SIZE_MAX: isize = 400;
@@ -495,6 +513,10 @@ enum Hit {
     List(usize),
     /// The window size button of the General page.
     Size,
+    /// The two parts of the General page: the background and the themes, or the free pictures.
+    Page(bool),
+    /// A control of the free pictures.
+    Layer(layerpage::Part),
 }
 
 /// What a click leads to, done after the window's state is let go of (the owner calls back into it).
@@ -502,6 +524,8 @@ enum Act {
     Nothing,
     Send(usize, usize, isize),
     AddDialog(usize),
+    /// The same for a free picture.
+    LayerDialog,
     /// Place, action, the colour the dialog starts with.
     ColourDialog(usize, usize, u32),
 }
@@ -545,8 +569,7 @@ impl Row {
     /// The main background picture: `fit[0]` is its brightness.
     pub fn background(theme: &Theme) -> Row {
         let path = theme.image().cloned();
-        let caption = path.as_deref().map(|p| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string())).unwrap_or_default();
-        Row { caption, opacity: theme.opacity, count: path.is_some() as usize, path, fit: [theme.bright as i32, theme.sleep_after as i32, 0, 0, -1], shape: 0.0, extra: [-1; 34] }
+        Row { caption: theme.image_caption(), opacity: theme.opacity, count: theme.image_count(), path, fit: [theme.bright as i32, theme.sleep_after as i32, 0, 0, -1], shape: 0.0, extra: [-1; 34] }
     }
 
     /// Colours and lines: `fit` = line thickness, outline colour, text colour, fader colour (-1 = none of the user's).
@@ -584,6 +607,11 @@ struct State {
     /// The preview: the path it was made for (None = not made yet) and the bitmap (None = no picture, or it cannot be read).
     preview_of: Option<Option<String>>,
     preview: Option<ID2D1Bitmap>,
+    /// The General page shows the free pictures.
+    free: bool,
+    layers: LayerRows,
+    /// Their small previews by file (None = it cannot be read).
+    thumbs: HashMap<String, Option<ID2D1Bitmap>>,
 }
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -682,6 +710,7 @@ pub unsafe fn open_at(owner: HWND, rows: &[Row], place: usize, tab: usize) {
         if place == LOOK {
             state.tab = tab.min(TABS.len() - 1);
         }
+        state.free = place == BACKGROUND && tab == 1;
         state.select(place)
     })
     .unwrap_or(Act::Nothing);
@@ -737,6 +766,9 @@ pub unsafe fn open(owner: HWND, rows: &[Row]) {
             tracking: false,
             preview_of: None,
             preview: None,
+            free: false,
+            layers: LayerRows::default(),
+            thumbs: HashMap::new(),
         })
     });
     let Ok(window) = CreateWindowExW(
@@ -810,17 +842,16 @@ fn shortened(text: &str, most: usize) -> String {
     format!("{}...{}", chars[..head].iter().collect::<String>(), chars[chars.len() - tail..].iter().collect::<String>())
 }
 
-/// The picture as a bitmap for the preview, made smaller when it is large.
-unsafe fn decode(g: &Gfx, path: &str) -> Result<ID2D1Bitmap> {
+/// The picture as a bitmap for a preview, made smaller when it is larger than `most`.
+unsafe fn decode(g: &Gfx, path: &str, most: u32) -> Result<ID2D1Bitmap> {
     let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
     let decoder = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
     let frame = decoder.GetFrame(0)?;
     let (mut w, mut h) = (0u32, 0u32);
     frame.GetSize(&mut w, &mut h)?;
     let converter = wic.CreateFormatConverter()?;
-    const MOST: u32 = 1200;
-    if w.max(h) > MOST {
-        let k = MOST as f32 / w.max(h) as f32;
+    if w.max(h) > most {
+        let k = most as f32 / w.max(h) as f32;
         let scaler = wic.CreateBitmapScaler()?;
         scaler.Initialize(&frame, ((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1), WICBitmapInterpolationModeFant)?;
         converter.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)?;
@@ -840,6 +871,9 @@ impl State {
     }
 
     fn slides(&self) -> &'static [Slide] {
+        if self.on_layers() {
+            return &layerpage::LAYER_SLIDES;
+        }
         slides(self.selected)
     }
 
@@ -854,6 +888,9 @@ impl State {
 
     fn slider_value(&self, k: usize) -> i32 {
         let row = self.row();
+        if self.on_layers() {
+            return self.layers.rows.get(self.layers.at).map_or(0, |row| if k == 0 { row.opacity as i32 } else { row.size });
+        }
         if self.selected == LOOK && k > 0 {
             return row.extra[look_slot(k)];
         }
@@ -867,6 +904,7 @@ impl State {
     fn slider_enabled(&self, k: usize) -> bool {
         match self.selected {
             LOOK => true,
+            BACKGROUND if self.free => !self.layers.rows.is_empty(),
             BACKGROUND => k == 2 || self.has_picture(),
             _ => k == 0 || self.has_picture(),
         }
@@ -878,7 +916,7 @@ impl State {
         let (look, place) = (self.selected == LOOK, self.selected < COUNT);
         match hit {
             Hit::Add => true,
-            Hit::Previous | Hit::Next => place && several,
+            Hit::Previous | Hit::Next => !look && several,
             Hit::Remove => picture || look,
             Hit::Reset => place && picture,
             Hit::Key => (place && picture) || look,
@@ -912,6 +950,9 @@ impl State {
     fn slider_top(&self, k: usize) -> Option<f32> {
         if k >= self.slides().len() {
             return None;
+        }
+        if self.on_layers() {
+            return Some(layerpage::slider_top(k));
         }
         if self.selected == BACKGROUND && k == 2 {
             return Some(SLEEP_Y);
@@ -982,6 +1023,14 @@ impl State {
             return Hit::Jump;
         }
         if self.selected == BACKGROUND {
+            for free in [false, true] {
+                if inside(layerpage::tab_rect(free), x, y) {
+                    return Hit::Page(free);
+                }
+            }
+            if self.free {
+                return self.layer_hit(x, y);
+            }
             for n in 0..=10 {
                 if self.usable(Hit::Preset(n)) && inside(preset_rect(n), x, y) {
                     return Hit::Preset(n);
@@ -1008,6 +1057,17 @@ impl State {
         let value = value.clamp(slide.low, slide.high);
         if value == self.slider_value(k) {
             return Act::Nothing;
+        }
+        if self.on_layers() {
+            let at = self.layers.at;
+            if let Some(row) = self.layers.rows.get_mut(at) {
+                if k == 0 {
+                    row.opacity = value as u8;
+                } else {
+                    row.size = value;
+                }
+            }
+            return Act::Send(BACKGROUND, slide.action, value as isize);
         }
         let selected = self.selected;
         let slot = self.slot(k);
@@ -1120,6 +1180,11 @@ impl State {
             Hit::Corner => Act::Send(place, KEY, -1),
             Hit::Preset(n) => Act::Send(place, PRESET, n as isize),
             Hit::Size => Act::Send(place, RESET_SIZE, 0),
+            Hit::Page(free) => {
+                self.free = free;
+                Act::Nothing
+            }
+            Hit::Layer(part) => self.layer_up(part),
             Hit::Jump => {
                 self.tab = 3;
                 self.select(LOOK)
@@ -1188,7 +1253,7 @@ impl State {
         g.text(&slider_text(slide.style, value), RX + RW - 70.0, y, 70.0, SLIDER_STEP, 13.0, BOLD, if changed { GREEN } else { SOFT }, RIGHT);
     }
 
-    /// True when the render target was lost while drawing: the window has to be painted once more.
+    /// True when the render target was lost while drawing, or something is still missing: the window has to be painted once more.
     unsafe fn paint(&mut self, window: HWND) -> Result<bool> {
         if self.gfx.is_none() {
             let mut rc = RECT::default();
@@ -1200,6 +1265,7 @@ impl State {
             // Bitmaps belong to their render target.
             self.preview_of = None;
             self.preview = None;
+            self.thumbs.clear();
         }
         // The preview follows the picture shown in the selected place.
         // (In the handles' section of "Colours and lines": the handles' picture.)
@@ -1207,11 +1273,13 @@ impl State {
         let shown = if boxed { self.rows[HANDLES].path.clone() } else { self.row().path.clone() };
         if self.preview_of.as_ref() != Some(&shown) {
             self.preview = match (&shown, &self.gfx) {
-                (Some(path), Some(g)) => decode(g, path).ok(),
+                (Some(path), Some(g)) => decode(g, path, 1200).ok(),
                 _ => None,
             };
             self.preview_of = Some(shown);
         }
+        // One small preview for each painting, so that the window opens at once.
+        let more = self.make_thumb();
         let Some(g) = self.gfx.as_ref() else { return Ok(false) };
         g.t.BeginDraw();
         g.zoom(self.scale);
@@ -1223,7 +1291,7 @@ impl State {
             self.gfx = None;
             return Ok(true);
         }
-        Ok(false)
+        Ok(more)
     }
 
     /// The list of places on the left.
@@ -1306,6 +1374,13 @@ impl State {
             return;
         }
         let background = self.selected == BACKGROUND;
+        if background {
+            self.draw_tabs(g);
+            if self.free {
+                self.draw_layers(g);
+                return;
+            }
+        }
         if picture && row.opacity == 0 {
             g.text("Hidden: opacity is 0 %", RX, 14.0, RW, 28.0, 12.0, 0, WARN, RIGHT);
         } else if self.outside() {
@@ -1330,20 +1405,18 @@ impl State {
             None if picture => g.text("This picture cannot be shown (file missing or not a picture)", px, py, pw, ph, 13.0, 0, WARN, CENTER),
             None => {
                 g.text("No picture", px, py + ph / 2.0 - 24.0, pw, 26.0, 18.0, BOLD, DIM, CENTER);
-                let how = if background { "Press \"Choose picture...\" to put one behind the whole deck" } else { "Press \"Add picture...\" to put one in this place" };
+                let how = if background { "Press \"Add picture...\" to put one behind the whole deck" } else { "Press \"Add picture...\" to put one in this place" };
                 g.text(how, px, py + ph / 2.0 + 2.0, pw, 20.0, 12.0, 0, DIM, CENTER);
             }
         }
         g.rr_o(px, py, pw, ph, 9.0, 1.0, RING, 1.0);
         // Which picture, with the buttons to switch.
-        if !background {
-            self.arrow(g, PREV, Hit::Previous, self.usable(Hit::Previous), false);
-            self.arrow(g, NEXT_BTN, Hit::Next, self.usable(Hit::Next), true);
-        }
+        self.arrow(g, PREV, Hit::Previous, self.usable(Hit::Previous), false);
+        self.arrow(g, NEXT_BTN, Hit::Next, self.usable(Hit::Next), true);
         let caption = if picture { shortened(&row.caption, 58) } else { "-".to_string() };
         g.text(&caption, RX + 42.0, PREV.1, RW - 84.0, PREV.3, 13.0, 0, if picture { SOFT } else { OFF_TEXT }, CENTER);
-        self.button(g, ADD, if background { "Choose picture..." } else { "Add picture..." }, Hit::Add, true);
-        self.button(g, REMOVE_BTN, if background { "Remove picture" } else { "Remove this picture" }, Hit::Remove, picture);
+        self.button(g, ADD, "Add picture...", Hit::Add, true);
+        self.button(g, REMOVE_BTN, "Remove this picture", Hit::Remove, picture);
         for k in 0..self.slides().len() {
             self.slider(g, k);
         }
@@ -1486,12 +1559,16 @@ unsafe fn run(window: HWND, act: Act) {
         Act::Send(place, action, value) => {
             SendMessageW(owner, WM_PANEL, WPARAM(place | action << 8), LPARAM(value));
         }
-        Act::AddDialog(place) => {
+        Act::AddDialog(_) | Act::LayerDialog => {
+            let (place, action, what) = match act {
+                Act::AddDialog(place) => (place, CHOSEN, title(place)),
+                _ => (BACKGROUND, LAYER_ADD, "Free pictures"),
+            };
             let pictures = std::env::var("USERPROFILE").map(|home| format!(r"{home}\Pictures")).unwrap_or_default();
             let filter = "Pictures and GIFs (*.png;*.jpg;*.jpeg;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0All files (*.*)\0*.*\0";
-            if let Some(path) = crate::menu::file_dialog(window, &format!("Picture for: {}", title(place)), filter, &pictures, None) {
+            if let Some(path) = crate::menu::file_dialog(window, &format!("Picture for: {what}"), filter, &pictures, None) {
                 *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
-                SendMessageW(owner, WM_PANEL, WPARAM(place | CHOSEN << 8), LPARAM(0));
+                SendMessageW(owner, WM_PANEL, WPARAM(place | action << 8), LPARAM(0));
             }
         }
         Act::ColourDialog(place, action, start) => {
@@ -1518,7 +1595,7 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             BeginPaint(window, &mut ps);
             let lost = with(|state| state.paint(window).unwrap_or(false)).unwrap_or(false);
             let _ = EndPaint(window, &ps);
-            // Only after a lost target, not when one cannot be made: that would paint without end.
+            // Only after a lost target or for one more small preview, not when a target cannot be made: that would paint without end.
             if lost {
                 let _ = InvalidateRect(window, None, false);
             }
@@ -1608,6 +1685,8 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_KEYDOWN => {
             // Escape closes; up and down walk through the list.
             let act = match wparam.0 {
+                // First it ends the moving of pictures.
+                0x1B if with(|state| state.layers.moving).unwrap_or(false) => Act::Send(BACKGROUND, LAYER_MOVE, 0),
                 0x1B => {
                     back_to_owner();
                     let _ = DestroyWindow(window);
