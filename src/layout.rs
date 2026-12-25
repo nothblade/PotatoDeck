@@ -190,6 +190,8 @@ pub enum Kind {
     Limit { strip: bool, top: f32, h: f32 },
     DeviceOut { bus: usize },
     DeviceIn { strip: usize },
+    /// The "i" button of the virtual insert, there only at times (see insert.rs).
+    Insert { strip: usize },
     Win(WinBtn),
 }
 
@@ -301,6 +303,12 @@ pub fn build(p: &mut Params) -> Vec<Widget> {
         let py = b.p.id(&format!("{s}.Pan_y"));
         b.add(bx - 28.0, 273.0, 75.0, 67.0, &format!("{s}.Pan_x"), Kind::Surround { py });
         b.limit([884.0, 994.0, 1104.0][k], 273.0, 17.0, 66.0, &format!("{s}.Limit"), false);
+    }
+
+    // ---- The insert buttons, at the original's own places. Only the first virtual input's is 3 px higher:
+    // there it would touch the first icon of the application list.
+    for (strip, x) in [6.0, 166.0, 326.0, 486.0, 646.0, 801.0, 915.0, 1029.0].iter().enumerate() {
+        b.add(*x, if strip == 5 { 103.0 } else { 106.0 }, 18.0, 16.0, "", Kind::Insert { strip });
     }
 
     // ---- Top bar.

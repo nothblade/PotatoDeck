@@ -11,6 +11,7 @@ mod draw;
 mod embed;
 mod eq;
 mod host;
+mod insert;
 mod layout;
 mod menu;
 mod mirror;
