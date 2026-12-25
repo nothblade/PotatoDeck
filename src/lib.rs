@@ -15,6 +15,7 @@ mod host;
 mod insert;
 mod knobs;
 mod lamps;
+mod layers;
 mod layout;
 mod menu;
 mod mirror;

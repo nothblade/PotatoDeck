@@ -240,6 +240,11 @@ impl Gfx {
         self.xf(Matrix3x2::identity());
     }
 
+    /// Pixels of the target to one unit.
+    pub fn scale(&self) -> f32 {
+        self.base.get()
+    }
+
     /// 0 = ClearType hinted like GDI, 1 = aliased, 2 = grayscale (the default).
     /// The antialias mode and the rendering mode must agree, or Direct2D fails the whole frame.
     fn text_mode(&self, mode: u8) {
@@ -319,11 +324,6 @@ impl Gfx {
     /// The user's thickness for lines, 1.0 = Voicemeeter's.
     pub fn line_factor(&self) -> f32 {
         self.thick.get()
-    }
-
-    /// Window pixels per unit.
-    pub fn scale(&self) -> f32 {
-        self.base.get()
     }
 
     /// What `body` draws keeps its own colours: none of the user's tints and lit colours takes their place,
