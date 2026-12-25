@@ -12,6 +12,7 @@ mod embed;
 mod eq;
 mod host;
 mod insert;
+mod knobs;
 mod lamps;
 mod layout;
 mod menu;

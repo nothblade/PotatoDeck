@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::draw::*;
 use crate::layout::*;
 use crate::vm::Vm;
-use crate::{apps, detail, embed, eq, host, insert, lamps, menu, pace, panelwin, recorder, theme, valedit};
+use crate::{apps, detail, embed, eq, host, insert, knobs, lamps, menu, pace, panelwin, recorder, theme, valedit};
 
 const TIMER: usize = 1;
 /// For testing the embedded edition only: with the environment variable PD_EMBED_TEST set, this message
@@ -532,7 +532,8 @@ impl App {
                 Kind::Fader { .. } => (look, 1),
                 Kind::Limit { .. } => (look, 2),
                 // Buttons that light up, and the knobs: the lit colours.
-                Kind::Toggle { .. } | Kind::Knob { .. } | Kind::Insert { .. } => (look, 4),
+                // The HARDWARE OUT buttons: their arrows are set there too.
+                Kind::Toggle { .. } | Kind::Knob { .. } | Kind::Insert { .. } | Kind::DeviceOut { .. } => (look, 4),
                 _ => (look, 0),
             };
         }
@@ -549,7 +550,15 @@ impl App {
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        self.widgets.iter().rposition(|w| !self.hidden(w) && x >= w.x && x < w.x + w.w && y >= w.y && y < w.y + w.h)
+        self.widgets.iter().rposition(|w| !self.hidden(w) && x >= w.x && x < w.x + w.w && y >= w.y && y < w.y + w.h && self.reached(w, x))
+    }
+
+    /// A fader is found as wide as its knob's shape is (the round one fills the whole lane).
+    fn reached(&self, w: &Widget, x: f32) -> bool {
+        match w.kind {
+            Kind::Fader { r, half, .. } => (x - w.x - w.w / 2.0).abs() <= self.theme.knob.shape.reach(r, half),
+            _ => true,
+        }
     }
 
     /// The equalizer and panner of the first virtual input exist only in its second view;
@@ -1061,7 +1070,7 @@ impl App {
                 let copied = g.sheet(&sheets.base).is_ok();
                 g.see_through(pictured.any);
                 g.handle_pic(self.theme.handle_pictured());
-                self.draw_widgets(g, &pictured, |n| n == self.hot);
+                self.draw_widgets(g, &pictured, |n| self.moving_part(n));
                 (pictured, sheets.top.g.handle_spots(), copied)
             }
             Some((_, Err(_))) => (Pictured::default(), Vec::new(), false),
@@ -1072,7 +1081,7 @@ impl App {
                 self.draw_frame(g, &pictured);
                 g.texts();
                 g.handle_pic(self.theme.handle_pictured());
-                self.draw_widgets(g, &pictured, |_| true);
+                self.draw_widgets(g, &pictured, |_| Part::All);
                 (pictured, Vec::new(), true)
             }
         };
@@ -1119,7 +1128,7 @@ impl App {
         let under = base.note(|| pictured = self.draw_pictures(base));
         let controls = |g: &Gfx| {
             self.draw_frame(g, &pictured);
-            self.draw_widgets(g, &pictured, |n| n != self.hot);
+            self.draw_widgets(g, &pictured, |n| self.still_part(n));
         };
         top.handle_pic(self.theme.handle_pictured());
         let over = top.note(|| controls(top));
@@ -1153,6 +1162,7 @@ impl App {
         g.sep(self.theme.sep, self.theme.shown[0]);
         g.surround_look(self.theme.surround);
         g.arrows(self.theme.arrows);
+        g.set_knob_look(self.theme.knob);
         g.marks(self.theme.marks);
         g.sep_look(self.theme.sep_thick as f32 / 100.0, self.theme.sep_opacity as f32 / 100.0);
         g.handle_look(self.theme.handle_size as f32 / 100.0, self.theme.shown[3]);
@@ -1259,9 +1269,11 @@ impl App {
                 g.line(a, 31.5, b, 36.5, 1.3, mark, 1.0);
                 g.line(b, 12.5, b, 36.5, 1.3, mark, 1.0);
             }
-            g.circ(563.5, 22.5, 1.5, mark, 1.0);
-            g.circ(570.5, 22.5, 1.5, mark, 1.0);
-            for k in 0..5 {
+            if brand[3] {
+                g.circ(563.5, 22.5, 1.5, mark, 1.0);
+                g.circ(570.5, 22.5, 1.5, mark, 1.0);
+            }
+            for k in 0..if brand[3] { 5 } else { 0 } {
                 let x = 559.0 + 4.0 * k as f32;
                 g.line(x, 6.0, x + (k as f32 - 2.0) * 0.6, 14.0, 1.0, mark, 1.0);
             }
@@ -1389,18 +1401,37 @@ impl App {
         g.fill(0.0, H - 3.0, W, 2.0, 0x000000, 1.0);
     }
 
-    /// The controls `which` picks, by their place in `widgets`.
-    fn draw_widgets(&self, g: &Gfx, pictured: &Pictured, which: impl Fn(usize) -> bool) {
+    /// What of control `n` stands still and goes on the sheets, and what is drawn on every frame over them:
+    /// the control being moved, and the faders' knobs while a GIF moves in them.
+    fn still_part(&self, n: usize) -> Part {
+        match self.widgets[n].kind {
+            _ if n == self.hot => Part::Nothing,
+            Kind::Fader { .. } if self.theme.knob_moves() => Part::Track,
+            _ => Part::All,
+        }
+    }
+
+    fn moving_part(&self, n: usize) -> Part {
+        match self.widgets[n].kind {
+            _ if n == self.hot => Part::All,
+            Kind::Fader { .. } if self.theme.knob_moves() => Part::Knob,
+            _ => Part::Nothing,
+        }
+    }
+
+    /// The controls, of each the part `which` picks by its place in `widgets`.
+    fn draw_widgets(&self, g: &Gfx, pictured: &Pictured, which: impl Fn(usize) -> Part) {
         let playing = self.val_named("Recorder.play") > 0.5;
         let recording = self.val_named("Recorder.record") > 0.5;
         for (n, wd) in self.widgets.iter().enumerate() {
-            if !which(n) || self.hidden(wd) {
+            let part = which(n);
+            if part == Part::Nothing || self.hidden(wd) {
                 continue;
             }
             let v = self.shown(wd);
             match &wd.kind {
                 Kind::Knob { min, max, def, style } => knob(g, wd, v, *min, *max, *def, *style),
-                Kind::Fader { zero_y, px_db, r, half } => fader(g, wd, v, *zero_y, *px_db, *r, *half),
+                Kind::Fader { zero_y, px_db, r, half } => fader(g, wd, v, *zero_y, *px_db, *r, *half, part, |o| self.theme.draw_knob(g, o)),
                 Kind::Toggle { style: Tog::Bus, color, .. } if self.route_values && self.layer_of.contains_key(&wd.param) => {
                     route_value(g, wd, v, self.val(self.layer_of[&wd.param]), *color)
                 }
@@ -2528,6 +2559,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                                 app.theme.surround[part] = !app.theme.surround[part];
                             }
                         }
+                        (panelwin::LOOK, n) if (knobs::SHAPE..=knobs::ARROW_RESET).contains(&n) => app.theme.knob.change(n, value),
                         (panelwin::LOOK, panelwin::MARKS) => app.theme.marks = Some(value as u32 & 0xFF_FFFF),
                         (panelwin::LOOK, panelwin::SEP_THICK) => app.theme.sep_thick = value.clamp(10, 400) as u16,
                         (_, panelwin::SLEEP_AFTER) => app.theme.sleep_after = value.clamp(0, 60) as u16,

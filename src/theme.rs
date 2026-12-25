@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
 use crate::draw::Gfx;
+use crate::knobs;
 use crate::layout::{H, W};
 
 /// The larger picture places (x, y, w, h), which are `Theme::panels[5..]`: the right section from the dividing
@@ -28,6 +29,9 @@ use crate::layout::{H, W};
 const LIT_KEYS: [&str; 9] = ["lit_on", "lit_mute", "lit_solo", "lit_mono", "lit_bus_eq", "lit_sel", "lit_mode", "lit_mode_composite", "lit_mode_single"];
 /// The place of `Theme::panels` that holds the picture of the panels' handles.
 pub const HANDLES: usize = 13;
+/// The one that holds the picture inside the faders' knobs. The settings file calls it `KNOB_KEY`.
+pub const KNOBS: usize = 14;
+const KNOB_KEY: &str = "knob_picture";
 pub const SECTIONS: [(f32, f32, f32, f32); 8] = [
     (1133.0, 0.0, 512.0, 770.0),
     (798.0, 0.0, 334.0, 770.0),
@@ -216,14 +220,18 @@ pub struct PanelImage {
     /// The shown picture while a helper thread reads it (embedded edition).
     pending: RefCell<Option<Decoding>>,
     failed: Cell<bool>,
+    /// Its bitmaps are made this many times smaller than the picture (the knobs' picture only).
+    less: Cell<u32>,
     /// Width / height of the place as it was drawn last (0 = not drawn yet).
     pub shape: Cell<f32>,
 }
 
 pub struct Theme {
     /// The pictures of the places listed in panelwin::LABELS: 0..5 the INTELLIPAN panels, then the sections of SECTIONS.
-    /// The last one (HANDLES) is the picture of the panels' handles.
-    pub panels: [PanelImage; 14],
+    /// The last two (HANDLES, KNOBS) are the pictures of the panels' handles and of the faders' knobs.
+    pub panels: [PanelImage; 15],
+    /// The faders' knobs and the small arrows.
+    pub knob: knobs::Look,
     image: Option<String>,
     /// The user's colour for outlines, and for text and numbers (0xRRGGBB). None = Voicemeeter's own.
     pub outlines: Option<u32>,
@@ -343,7 +351,7 @@ fn read_config() -> String {
 
 impl Theme {
     pub fn load() -> Theme {
-        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, opacity: 100, bitmap: RefCell::new(Vec::new()), pixels: RefCell::new(None), pending: RefCell::new(None), failed: Cell::new(false), shape: Cell::new(0.0) }), lines: 100, bright: 100, opacity: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, image: None, width: W as i32, width_saved: false, frames: RefCell::new(None), pending: RefCell::new(None), bitmap: RefCell::new(Vec::new()), failed: Cell::new(false) };
+        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, opacity: 100, bitmap: RefCell::new(Vec::new()), pixels: RefCell::new(None), pending: RefCell::new(None), failed: Cell::new(false), less: Cell::new(1), shape: Cell::new(0.0) }), knob: knobs::Look::default(), lines: 100, bright: 100, opacity: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, image: None, width: W as i32, width_saved: false, frames: RefCell::new(None), pending: RefCell::new(None), bitmap: RefCell::new(Vec::new()), failed: Cell::new(false) };
         let text = read_config();
         for line in text.lines() {
             match line.split_once('=') {
@@ -403,9 +411,11 @@ impl Theme {
                     theme.width_saved = w.trim().parse::<i32>().is_ok();
                     theme.width = w.trim().parse().unwrap_or(W as i32).clamp(MIN_WIDTH, MAX_WIDTH);
                 }
+                Some((key, value)) if theme.knob.read(key, value) => {}
                 // panel1 ... panel5 = picture path, panel1_opacity ... = 0..100
-                Some((key, value)) if key.starts_with("panel") => {
-                    let rest = &key[5..];
+                Some((key, value)) if key.starts_with("panel") || key.starts_with(KNOB_KEY) => {
+                    let named = key.strip_prefix(KNOB_KEY).map(|rest| format!("{}{rest}", KNOBS + 1));
+                    let rest = named.as_deref().unwrap_or_else(|| &key[5..]);
                     let (number, what) = if let Some(n) = rest.strip_suffix("_opacity") {
                         (n, 1)
                     } else if let Some(n) = rest.strip_suffix("_current") {
@@ -501,10 +511,11 @@ impl Theme {
             for (key, colour) in LIT_KEYS.iter().zip(self.lit) {
                 text += &format!("{key}={}\n", hex(colour));
             }
+            text += &self.knob.lines();
             for (i, panel) in self.panels.iter().enumerate() {
-                let n = i + 1;
+                let key = if i == KNOBS { KNOB_KEY.to_string() } else { format!("panel{}", i + 1) };
                 let pictures: Vec<String> = panel.paths.iter().zip(&panel.fits).map(|(p, f)| format!("{p}*{}*{}*{}*{}*{}", f[0], f[1], f[2], f[3], f[4])).collect();
-                text += &format!("panel{n}={}\npanel{n}_opacity={}\npanel{n}_current={}\n", pictures.join("|"), panel.opacity, panel.current);
+                text += &format!("{key}={}\n{key}_opacity={}\n{key}_current={}\n", pictures.join("|"), panel.opacity, panel.current);
             }
             write_config(&path, &text);
         }
@@ -662,16 +673,28 @@ impl Theme {
     /// Its "Size" makes the whole handle larger or smaller.
     pub fn draw_handle(&self, g: &Gfx, cx: f32, cy: f32, half: f32) {
         // Rounded like the square it stands for (a quarter of its side).
-        self.draw_place(g, HANDLES, cx - half, cy - half, half * 2.0, half * 2.0, half * 0.5, true);
+        self.draw_place(g, HANDLES, cx - half, cy - half, half * 2.0, half * 2.0, half * 0.5, true, None);
+    }
+
+    /// The knobs' picture inside the shape of one knob. False when there is none to show (yet).
+    pub fn draw_knob(&self, g: &Gfx, o: &knobs::Outline) -> bool {
+        self.draw_place(g, KNOBS, o.cx - o.hw, o.cy - o.hh, o.hw * 2.0, o.hh * 2.0, 0.0, false, Some(o))
+    }
+
+    /// The knobs' picture is a moving GIF: the knobs are then drawn on every frame.
+    pub fn knob_moves(&self) -> bool {
+        let panel = &self.panels[KNOBS];
+        !panel.failed.get() && panel.opacity > 0 && panel.pixels.borrow().as_ref().is_some_and(|p| p.frames.len() > 1)
     }
 
     pub fn draw_panel(&self, g: &Gfx, i: usize, x: f32, y: f32, w: f32, h: f32, round: f32) -> bool {
-        self.draw_place(g, i, x, y, w, h, round, false)
+        self.draw_place(g, i, x, y, w, h, round, false, None)
     }
 
     /// `grow`: the picture's size setting resizes the place itself about its centre (the handles).
+    /// `cut`: the picture is cut to this outline, not to the place's rectangle (the knobs).
     #[allow(clippy::too_many_arguments)]
-    fn draw_place(&self, g: &Gfx, i: usize, x: f32, y: f32, w: f32, h: f32, round: f32, grow: bool) -> bool {
+    fn draw_place(&self, g: &Gfx, i: usize, x: f32, y: f32, w: f32, h: f32, round: f32, grow: bool, cut: Option<&knobs::Outline>) -> bool {
         let panel = &self.panels[i];
         if w >= 1.0 && h >= 1.0 {
             panel.shape.set(w / h);
@@ -702,12 +725,21 @@ impl Theme {
             let Some(frames) = frames.as_ref() else { return false };
             let shown = frames.at(now_ms());
             let mut bitmaps = panel.bitmap.borrow_mut();
+            if cut.is_some() {
+                // A knob is small: its bitmaps are made close to the size of the largest knob on the screen, so
+                // that a large picture is drawn smoothly and a GIF stays cheap.
+                let most = self.knob.shape.outline(0.0, 0.0, knobs::STRIP_R, 0.0);
+                let less = smaller(frames.w, frames.h, most.hw * 2.0 * g.scale(), most.hh * 2.0 * g.scale(), fit[2]);
+                if panel.less.replace(less) != less {
+                    bitmaps.clear();
+                }
+            }
             if bitmaps.len() != frames.frames.len() {
                 bitmaps.clear();
                 bitmaps.resize(frames.frames.len(), None);
             }
             if bitmaps[shown].is_none() {
-                match Self::frame_bitmap(g, frames, shown, fit[3], fit[4]) {
+                match Self::frame_bitmap(g, frames, shown, fit[3], fit[4], panel.less.get()) {
                     Ok(bitmap) => bitmaps[shown] = Some(bitmap),
                     Err(_) => {
                         panel.failed.set(true);
@@ -726,6 +758,12 @@ impl Theme {
             let (dw, dh) = (size.width * k, size.height * k);
             let (cx, cy) = (x + w / 2.0 + w * fit[0] as f32 / 100.0, y + h / 2.0 + h * fit[1] as f32 / 100.0);
             let dest = D2D_RECT_F { left: cx - dw / 2.0, top: cy - dh / 2.0, right: cx + dw / 2.0, bottom: cy + dh / 2.0 };
+            if let Some(outline) = cut {
+                if panel.opacity > 0 {
+                    g.picture_in(outline, bitmap, [frames.frames[shown].as_ptr() as u64, (fit[3] as u64) << 32 | fit[4] as u32 as u64], &dest, panel.opacity as f32 / 100.0);
+                }
+                return true;
+            }
             let rounded = round > 0.0 && g.clip_round(x, y, w, h, round);
             if !rounded {
                 g.clip(x, y, w, h);
@@ -741,7 +779,8 @@ impl Theme {
     }
 
     /// One frame of the picture as a bitmap, with `cut` percent of its background (colour `key`) made see-through.
-    unsafe fn frame_bitmap(g: &Gfx, frames: &Frames, shown: usize, cut: i32, key: i32) -> Result<ID2D1Bitmap> {
+    /// `less`: made this many times smaller.
+    unsafe fn frame_bitmap(g: &Gfx, frames: &Frames, shown: usize, cut: i32, key: i32, less: u32) -> Result<ID2D1Bitmap> {
         let (w, h) = (&frames.w, &frames.h);
         let Some(source) = frames.frames.get(shown) else { return Err(windows::core::Error::empty()) };
         let cut_copy;
@@ -752,6 +791,13 @@ impl Theme {
             &cut_copy
         } else {
             source
+        };
+        let small;
+        let (w, h, pixels) = if less > 1 {
+            small = shrink(pixels, *w as usize, *h as usize, less as usize)?;
+            (&(frames.w / less), &(frames.h / less), &small[..])
+        } else {
+            (w, h, pixels)
         };
         let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
         g.t.CreateBitmap(D2D_SIZE_U { width: *w, height: *h }, Some(pixels.as_ptr() as *const core::ffi::c_void), *w * 4, &props)
@@ -785,7 +831,7 @@ impl Theme {
                 bitmaps.resize(frames.frames.len(), None);
             }
             if bitmaps[shown].is_none() {
-                match Self::frame_bitmap(g, frames, shown, 0, -1) {
+                match Self::frame_bitmap(g, frames, shown, 0, -1, 1) {
                     Ok(bitmap) => bitmaps[shown] = Some(bitmap),
                     Err(_) => {
                         self.failed.set(true);
@@ -823,6 +869,40 @@ impl Theme {
         }
         true
     }
+}
+
+/// How many times smaller (1, 2, 4 ...) a picture may be made that fills a place of `w` x `h` pixels at `size`
+/// percent, without being stretched there.
+fn smaller(pw: u32, ph: u32, w: f32, h: f32, size: i32) -> u32 {
+    let k = (w / pw.max(1) as f32).max(h / ph.max(1) as f32) * size as f32 / 100.0;
+    let mut less = 1;
+    while less < 256 && k * (less * 2) as f32 <= 1.0 && pw / (less * 2) >= 1 && ph / (less * 2) >= 1 {
+        less *= 2;
+    }
+    less
+}
+
+/// The premultiplied pixels made `n` times smaller: each new pixel is the middle of `n` x `n` old ones.
+fn shrink(px: &[u8], w: usize, h: usize, n: usize) -> Result<Vec<u8>> {
+    let (sw, sh) = (w / n, h / n);
+    let mut out = zeroed(sw * sh * 4)?;
+    for y in 0..sh {
+        for x in 0..sw {
+            let mut sum = [0u32; 4];
+            for row in y * n..(y + 1) * n {
+                let at = (row * w + x * n) * 4;
+                for p in px[at..at + n * 4].chunks_exact(4) {
+                    for (s, c) in sum.iter_mut().zip(p) {
+                        *s += *c as u32;
+                    }
+                }
+            }
+            for (o, s) in out[(y * sw + x) * 4..].iter_mut().zip(sum) {
+                *o = (s / (n * n) as u32) as u8;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Makes the picture's background see-through: every area of the background colour that reaches the
@@ -1039,4 +1119,30 @@ fn gif_layout(b: &[u8]) -> Option<(u16, u16, Vec<GifPart>)> {
 
 pub fn height_for(width: i32) -> i32 {
     (width as f32 * H / W).round() as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_knobs_bitmap_is_never_stretched() {
+        assert_eq!(smaller(1000, 800, 48.0, 48.0, 100), 16);
+        assert_eq!(smaller(1000, 800, 48.0, 48.0, 400), 4);
+        assert_eq!(smaller(40, 40, 48.0, 48.0, 100), 1);
+        assert_eq!(smaller(4000, 1, 48.0, 0.0, 10), 1);
+        for (w, h, size) in [(640, 480, 100), (333, 1200, 250), (48, 48, 10)] {
+            let less = smaller(w, h, 41.0, 41.0, size);
+            let k = (41.0 / w as f32).max(41.0 / h as f32) * size as f32 / 100.0;
+            assert!(less == 1 || k * less as f32 <= 1.0);
+        }
+    }
+
+    #[test]
+    fn shrinking_takes_the_middle() {
+        let px: Vec<u8> = [0u8, 100, 200, 40].iter().flat_map(|v| [*v; 4]).collect();
+        assert_eq!(shrink(&px, 2, 2, 2).unwrap(), [85; 4]);
+        // An odd row and column at the end are left out.
+        assert_eq!(shrink(&[7; 3 * 3 * 4], 3, 3, 2).unwrap(), [7; 4]);
+    }
 }

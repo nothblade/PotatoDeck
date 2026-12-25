@@ -1,0 +1,301 @@
+//! The look of the faders' knobs: their shape and the picture inside them; and the small arrows of the
+//! routing buttons and of the HARDWARE OUT buttons. The settings of all of these are in `Look`.
+//!
+//! A shape is an `Outline`: the same one fills the knob, cuts its picture and draws its ring, so nothing of
+//! a picture can show outside the ring.
+
+use crate::draw::{Gfx, BOLD, CENTER, CT};
+
+/// What the user chose. The default is Voicemeeter's look.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Look {
+    pub shape: Shape,
+    /// With a picture in the knob: the value is written over it.
+    pub value: bool,
+    /// The arrows' colours (None = Voicemeeter's own): on the routing buttons, on the HARDWARE OUT buttons.
+    pub arrows: [Option<u32>; 2],
+    /// The arrows of the HARDWARE OUT buttons are drawn. (Those of the routing buttons: `Theme::arrows`.)
+    pub out_arrows: bool,
+}
+
+impl Default for Look {
+    fn default() -> Look {
+        Look { shape: Shape::Circle, value: true, arrows: [None; 2], out_arrows: true }
+    }
+}
+
+// Actions of the settings window (see panelwin.rs), for the place "Colours and lines".
+/// The knobs' shape: lparam = its place in `Shape::ALL`.
+pub const SHAPE: usize = 120;
+/// Shows or hides the value over the picture / the arrows of the HARDWARE OUT buttons.
+pub const VALUE: usize = 121;
+pub const OUT_ARROWS: usize = 122;
+/// The colour of the arrows: ARROW_FIRST + 0 (routing buttons) or + 1 (HARDWARE OUT), lparam = 0xRRGGBB.
+pub const ARROW_FIRST: usize = 123;
+/// One of these two colours back to Voicemeeter's: lparam = 0, 1.
+pub const ARROW_RESET: usize = 125;
+
+/// The two colours count as numbers 100 and 101 among the colours of the settings window.
+pub const COLOUR_FIRST: usize = 100;
+/// Their names there, and what they are without a colour of the user's.
+pub const COLOURS: [(&str, &str); 2] = [("Arrows on A1-B3", "as the button"), ("Arrows, HARDWARE OUT", "Voicemeeter's own")];
+/// The colour their dialog starts with when none is set.
+pub const COLOUR_START: [u32; 2] = [crate::draw::DIM, 0xB8C4CE];
+
+impl Look {
+    /// One line of the settings file. False when it is not about any of this.
+    pub fn read(&mut self, key: &str, value: &str) -> bool {
+        let value = value.trim();
+        match key {
+            "knob_shape" => self.shape = Shape::ALL.into_iter().find(|s| s.key() == value).unwrap_or_default(),
+            "knob_value" => self.value = value != "hidden",
+            "out_arrows" => self.out_arrows = value != "hidden",
+            "route_arrow_colour" => self.arrows[0] = colour(value),
+            "out_arrow_colour" => self.arrows[1] = colour(value),
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn lines(&self) -> String {
+        let hex = |c: Option<u32>| c.map(|c| format!("{c:06X}")).unwrap_or_default();
+        let shown = |on: bool| if on { "shown" } else { "hidden" };
+        format!("knob_shape={}\nknob_value={}\nout_arrows={}\nroute_arrow_colour={}\nout_arrow_colour={}\n", self.shape.key(), shown(self.value), shown(self.out_arrows), hex(self.arrows[0]), hex(self.arrows[1]))
+    }
+
+    /// An action of the settings window.
+    pub fn change(&mut self, action: usize, value: isize) {
+        let n = value.max(0) as usize;
+        match action {
+            SHAPE => self.shape = Shape::ALL.get(n).copied().unwrap_or_default(),
+            VALUE => self.value = !self.value,
+            OUT_ARROWS => self.out_arrows = !self.out_arrows,
+            ARROW_RESET => self.arrows[n.min(1)] = None,
+            a if (ARROW_FIRST..ARROW_FIRST + 2).contains(&a) => self.arrows[a - ARROW_FIRST] = Some(value as u32 & 0xFF_FFFF),
+            _ => {}
+        }
+    }
+}
+
+fn colour(hex: &str) -> Option<u32> {
+    u32::from_str_radix(hex, 16).ok().filter(|c| *c <= 0xFF_FFFF)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Shape {
+    #[default]
+    Circle,
+    Rectangle,
+    Square,
+    Capsule,
+    Diamond,
+    Hexagon,
+    Line,
+}
+
+/// The knob radius of the strips' faders; those of the buses are smaller.
+pub const STRIP_R: f32 = 24.0;
+
+impl Shape {
+    pub const ALL: [Shape; 7] = [Shape::Circle, Shape::Rectangle, Shape::Square, Shape::Capsule, Shape::Diamond, Shape::Hexagon, Shape::Line];
+
+    fn key(self) -> &'static str {
+        ["circle", "rectangle", "square", "capsule", "diamond", "hexagon", "line"][self as usize]
+    }
+
+    pub fn name(self) -> &'static str {
+        ["Circle", "Rectangle", "Square", "Capsule", "Diamond", "Hexagon", "Line"][self as usize]
+    }
+
+    /// Half the width and half the height, for a fader whose round knob has the radius `r`.
+    fn half(self, r: f32) -> (f32, f32) {
+        let big = r > 22.0;
+        let pick = |strip: (f32, f32), bus: (f32, f32)| if big { strip } else { bus };
+        match self {
+            Shape::Circle => (r, r),
+            Shape::Rectangle => pick((19.0, 10.0), (17.0, 9.0)),
+            Shape::Square => pick((20.0, 20.0), (17.0, 17.0)),
+            Shape::Capsule => pick((23.0, 11.0), (20.0, 10.0)),
+            Shape::Diamond => pick((18.0, 18.0), (16.0, 16.0)),
+            Shape::Hexagon => (r, r * 0.866),
+            Shape::Line => pick((22.0, 4.0), (19.0, 3.5)),
+        }
+    }
+
+    /// The width of its ring.
+    fn ring(self) -> f32 {
+        if self == Shape::Line { 2.0 } else { 3.0 }
+    }
+
+    /// The outline `inset` units inside the knob's edge.
+    pub fn outline(self, cx: f32, cy: f32, r: f32, inset: f32) -> Outline {
+        let (hw, hh) = self.half(r);
+        // How far a slanted side moves the corners for one unit.
+        let k = match self {
+            Shape::Diamond => std::f32::consts::SQRT_2,
+            Shape::Hexagon => 1.0 / 0.866,
+            _ => 1.0,
+        };
+        let round = match self {
+            Shape::Rectangle => 5.0 * hh / 10.0,
+            Shape::Square => 8.0 * hh / 20.0,
+            Shape::Capsule => hh,
+            Shape::Line => 2.0,
+            _ => 0.0,
+        };
+        let hh_in = if self == Shape::Hexagon { inset } else { inset * k };
+        Outline { shape: self, cx, cy, hw: (hw - inset * k).max(0.1), hh: (hh - hh_in).max(0.1), round: (round - inset).max(0.0) }
+    }
+
+    /// How far to each side of the track the mouse finds the fader. (`track`: half the track's width.)
+    pub fn reach(self, r: f32, track: f32) -> f32 {
+        self.half(r).0.max(track + 3.0)
+    }
+
+    /// The value has no room in the shape: it is written over the knob, in its own gap of the track.
+    /// Gives the gap's top and height for a knob at `ky`.
+    pub fn tag(self, ky: f32, r: f32) -> Option<(f32, f32)> {
+        let h = if r > 22.0 { 13.0 } else { 12.0 };
+        matches!(self, Shape::Diamond | Shape::Line).then(|| (ky - self.half(r).1 - 0.5 - h, h))
+    }
+}
+
+/// A shape at its place: centre, half width and half height, and the corners' radius.
+#[derive(Clone, Copy, Debug)]
+pub struct Outline {
+    pub shape: Shape,
+    pub cx: f32,
+    pub cy: f32,
+    pub hw: f32,
+    pub hh: f32,
+    pub round: f32,
+}
+
+impl Outline {
+    /// The corners of the shapes made of straight lines.
+    pub fn corners(&self) -> Option<Vec<(f32, f32)>> {
+        let (cx, cy, w, h) = (self.cx, self.cy, self.hw, self.hh);
+        match self.shape {
+            Shape::Diamond => Some(vec![(cx - w, cy), (cx, cy - h), (cx + w, cy), (cx, cy + h)]),
+            Shape::Hexagon => Some(vec![(cx - w, cy), (cx - w / 2.0, cy - h), (cx + w / 2.0, cy - h), (cx + w, cy), (cx + w / 2.0, cy + h), (cx - w / 2.0, cy + h)]),
+            _ => None,
+        }
+    }
+
+    /// The same shape around another centre, `s` times as large.
+    pub fn at(&self, cx: f32, cy: f32, s: f32) -> Outline {
+        Outline { cx, cy, hw: self.hw * s, hh: self.hh * s, round: self.round * s, ..*self }
+    }
+}
+
+/// The user's colours are drawn as they are, over a background picture too.
+fn plate(g: &Gfx, x: f32, y: f32, w: f32, h: f32, hex: u32, a: f32) {
+    g.own(|| g.rr(x, y, w, h, 4.0, hex, a));
+}
+
+/// A fader's knob at (cx, ky): `r` = radius of the round one, `ring` = the colour of its ring. `picture`
+/// draws the user's picture into an outline, and is false when there is none.
+pub fn knob(g: &Gfx, cx: f32, ky: f32, r: f32, v: f32, ring: u32, picture: impl Fn(&Outline) -> bool) {
+    let look = g.knob_look();
+    let shape = look.shape;
+    let big = r > 22.0;
+    let sw = shape.ring();
+    // Over a background picture the disc is left out: only the ring and the value remain.
+    if !g.pictured() {
+        g.shape(&shape.outline(cx, ky, r, sw / 3.0), 0x6F7D89, 0.90);
+        // The lighter diagonal band, as high as the shape has room for it.
+        let (hw, hh) = shape.half(r);
+        let m = hw.min(hh);
+        let bh = match shape {
+            Shape::Circle => r - 4.0,
+            Shape::Diamond => hh * 0.3,
+            Shape::Hexagon => hh * 0.65,
+            _ => hh - 3.0,
+        };
+        let (bw, lean) = (m * 0.26, m * 0.36);
+        if shape != Shape::Line {
+            g.poly(&[(cx + lean - bw * 0.2, ky - bh), (cx + lean + bw, ky - bh), (cx - lean + bw * 0.2, ky + bh), (cx - lean - bw, ky + bh)], 0xFFFFFF, 0.10);
+        }
+    }
+    // The picture ends under the middle of the ring; a little before it when the user's thin lines would let
+    // its soft edge show on the other side.
+    let pictured = picture(&shape.outline(cx, ky, r, sw / 2.0 + 0.3 * (1.0 - g.line_factor()).max(0.0)));
+    g.shape_o(&shape.outline(cx, ky, r, sw / 2.0), sw, ring, 1.0);
+    if pictured && !look.value {
+        return;
+    }
+    let label = if v.abs() < 0.05 { "0dB".to_string() } else { format!("{v:.1}") };
+    let size = if big { 12.0 } else { 11.0 };
+    if let Some((top, h)) = shape.tag(ky, r) {
+        let w = if big { 38.0 } else { 32.0 };
+        g.rr(cx - w / 2.0, top, w, h, 4.0, 0x586876, 1.0);
+        return g.text(&label, cx - 24.0, top - 1.5, 49.0, h + 3.0, size, BOLD | CT, 0xFFFFFF, CENTER);
+    }
+    if pictured {
+        // A veil behind the number, dark or light, whichever the number stands out from.
+        let ink = g.own_text(0xFFFFFF);
+        let light = (ink >> 16 & 255) * 3 + (ink >> 8 & 255) * 6 + (ink & 255) > 1280;
+        let w = 6.0 + size * 0.5 * label.len() as f32;
+        plate(g, cx - w / 2.0, ky - size / 2.0, w, size, if light { 0x000000 } else { 0xFFFFFF }, 0.5);
+    } else if shape == Shape::Circle || shape == Shape::Square || shape == Shape::Hexagon {
+        let (x, y, w, h, round) = if big { (18.5, 8.5, 38.0, 17.0, 6.0) } else { (14.5, 6.5, 30.0, 13.0, 5.0) };
+        let w = if shape == Shape::Square { w - 4.0 } else { w };
+        let x = if shape == Shape::Square { x - 2.0 } else { x };
+        g.rr(cx - x, ky - y, w, h, round, 0x586876, 1.0);
+    }
+    if big {
+        g.text(&label, cx - 22.0, ky - 9.0, 45.0, 17.0, 12.0, BOLD | CT, 0xFFFFFF, CENTER);
+    } else {
+        g.text(&label, cx - 20.0, ky - 8.5, 41.0, 16.0, 11.0, BOLD | CT, 0xFFFFFF, CENTER);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_come_back_as_they_were_written() {
+        for shape in Shape::ALL {
+            let look = Look { shape, value: false, arrows: [Some(0x12AB00), None], out_arrows: false };
+            let mut back = Look::default();
+            for line in look.lines().lines() {
+                let (key, value) = line.split_once('=').unwrap();
+                assert!(back.read(key, value), "{key}");
+            }
+            assert_eq!(back, look);
+        }
+        let mut look = Look::default();
+        for (key, value) in [("knob_shape", "star"), ("knob_value", ""), ("out_arrows", "x"), ("route_arrow_colour", "FFFFFFFF"), ("out_arrow_colour", "zz")] {
+            assert!(look.read(key, value));
+        }
+        assert_eq!(look, Look::default());
+        assert!(!look.read("panel1", "x"));
+    }
+
+    #[test]
+    fn shapes_and_their_values_stay_in_the_lane() {
+        // The faders of layout.rs: knob radius, half of the lane, its top and bottom, 0 dB, px per dB.
+        for (r, lane, top, bottom, zero, px) in [(24.0f32, 24.0f32, 496.0f32, 746.0f32, 559.0f32, crate::layout::STRIP_PX_DB), (20.0, 20.0, 582.0, 747.0, 630.5, crate::layout::BUS_PX_DB)] {
+            for shape in Shape::ALL {
+                let (hw, hh) = shape.half(r);
+                assert!(hw <= lane && shape.reach(r, 10.0) <= lane.max(13.0), "{shape:?}");
+                for db in [crate::layout::GAIN_MIN, crate::layout::GAIN_MAX] {
+                    let y = crate::layout::fader_y(zero, px, db);
+                    assert!(y - hh >= top && y + hh <= bottom, "{shape:?} at {db}");
+                    if let Some((tag, h)) = shape.tag(y, r) {
+                        assert!(tag >= top - 0.5 && tag + h <= y - hh, "{shape:?} at {db}: {tag}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_inset_outline_lies_inside_the_outer_one() {
+        for shape in Shape::ALL {
+            let (outer, inner) = (shape.outline(0.0, 0.0, 24.0, 0.0), shape.outline(0.0, 0.0, 24.0, 1.5));
+            assert!(inner.hw < outer.hw && inner.hh < outer.hh && inner.round <= outer.round, "{shape:?}");
+        }
+    }
+}
