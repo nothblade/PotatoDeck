@@ -1,1 +1,3 @@
 *.bat text eol=crlf
+# Kept with its line ends as they are, so that the single file works when it is downloaded alone
+update.bat -text

@@ -81,8 +81,13 @@ together with the embedded interface.
 
 ## Update
 
-Download the repository again (or `git pull`), close Voicemeeter and run `install.bat` again. Your
-settings file is kept.
+Close Voicemeeter and run `update.bat` in the PotatoDeck folder. It downloads the newest version, puts it
+over yours and builds it. Your settings and themes are kept.
+
+If your version came without `update.bat`, download that one file from this page into your PotatoDeck
+folder and run it. With a git copy, use `git pull` and then `install.bat`.
+
+What changed in each version is in [CHANGELOG.md](CHANGELOG.md) and under Releases.
 
 ## Building by hand
 

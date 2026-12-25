@@ -1,0 +1,27 @@
+# Makes a release for every version in CHANGELOG.md that has none yet.
+name: Releases
+on:
+  push:
+    branches: [main]
+    paths: [CHANGELOG.md, .github/workflows/releases.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: releases
+jobs:
+  releases:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          versions=$(sed -nE 's/^## ([0-9][0-9.]*) - .*/\1/p' CHANGELOG.md)
+          newest=$(echo "$versions" | head -n 1)
+          for v in $(echo "$versions" | tac); do
+            if gh release view "v$v" >/dev/null 2>&1; then continue; fi
+            awk -v v="$v" '/^## /{on=($2==v); next} on' CHANGELOG.md > notes.md
+            latest=false; if [ "$v" = "$newest" ]; then latest=true; fi
+            gh release create "v$v" --target "$GITHUB_SHA" --title "PotatoDeck $v" --notes-file notes.md --latest=$latest
+          done
