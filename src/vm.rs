@@ -73,6 +73,8 @@ struct Pending {
     /// First and newest write of this run.
     first: Instant,
     last: Instant,
+    /// When the newest value was asked for; repeating it does not make it any younger.
+    asked: Instant,
     /// Something else than `base` was read since: the link takes writes. `base` is no sign of anything
     /// any more then; a fader moved to and fro passes over it again and again.
     alive: bool,
@@ -80,6 +82,8 @@ struct Pending {
     retries: u8,
     /// How long it may stay unseen before it counts as lost.
     settle: Duration,
+    /// One of the insert's switches (see `INSERT`).
+    insert: bool,
 }
 
 /// What a read of a written parameter means (see `Vm::check_link`).
@@ -110,9 +114,25 @@ impl Pending {
         }
         if now.duration_since(self.first) < self.settle {
             Verdict::Wait
+        } else if self.insert && served.is_some_and(|t| t >= self.last + LIVED) {
+            // The link lived on after the write, so it was taken: someone else has put the switch back since.
+            Verdict::Done
         } else {
             Verdict::Lost
         }
+    }
+}
+
+/// The names of the switches of the virtual insert begin like this. A program's sound (perhaps the user's
+/// voice) goes through them, so a click on one is not carried out late, nor over a newer change.
+const INSERT: &[u8] = b"Patch.insert";
+
+/// How old a write may be when it is sent (again) after a new login.
+fn limit(name: &CStr) -> Duration {
+    if name.to_bytes().starts_with(INSERT) {
+        STALE_INSERT
+    } else {
+        STALE
     }
 }
 
@@ -186,8 +206,12 @@ const GIVE_UP: Duration = Duration::from_millis(700);
 const UNSURE: Duration = Duration::from_millis(2000);
 /// How long a transport button may take to show up.
 const PRESS_SETTLE: Duration = Duration::from_millis(600);
-/// A one-shot write that could not be sent for this long is given up.
+/// A write that could not be sent, or was not seen to arrive, for this long is given up.
 const STALE: Duration = Duration::from_secs(30);
+/// The same for a switch of the insert. The usual new login is done in less time.
+const STALE_INSERT: Duration = Duration::from_secs(4);
+/// Levels that moved so long after a write show that the link took it.
+const LIVED: Duration = Duration::from_millis(100);
 /// One-shot writes within this time of a login trust the link without logging in again.
 const FRESH: Duration = Duration::from_millis(1500);
 const REFUSED_FOR: Duration = Duration::from_secs(3);
@@ -312,27 +336,41 @@ impl Vm {
         unsafe {
             (self.logout)();
             (self.login)();
-            for p in &mut link.pending {
-                self.again(p);
-            }
+            link.pending.retain_mut(|p| self.again(p));
         }
         link.last_login = Some(Instant::now());
     }
 
-    /// After a new login: writes a number once more that was not seen to arrive.
-    unsafe fn again(&self, p: &mut Pending) {
+    /// After a new login: writes a number once more that was not seen to arrive. False when it is too old
+    /// for that, or has been changed by someone else since: it is given up then.
+    unsafe fn again(&self, p: &mut Pending) -> bool {
+        let age = p.asked.elapsed();
+        if age > limit(&p.name) {
+            if crate::embed::loaded() {
+                crate::embed::log(&format!("not sent again after {} s: {}", age.as_secs(), p.name.to_string_lossy()));
+            }
+            return false;
+        }
         // A transport button that did arrive, only late, is not pressed twice.
         if p.settle == PRESS_SETTLE {
             (self.dirty)();
             let mut v = 0.0;
             if (self.get_f)(p.name.as_ptr(), &mut v) == 0 && same(v, p.value) {
-                return;
+                return true;
+            }
+        } else if !p.alive && age > GIVE_UP {
+            // Not a step of a drag that was taken: those were read while it went on.
+            (self.dirty)();
+            let mut v = 0.0;
+            if (self.get_f)(p.name.as_ptr(), &mut v) == 0 && !same(v, p.value) && !same(v, p.base) {
+                return false;
             }
         }
         (self.set_f)(p.name.as_ptr(), p.value);
         p.first = Instant::now();
         p.last = p.first;
         p.retries += 1;
+        true
     }
 
     /// Embedded edition: the same on a helper thread, so that the deck's thread (which owns a child of
@@ -374,9 +412,7 @@ impl Vm {
                 loop {
                     let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
                     if link.queue.is_empty() {
-                        for p in &mut link.pending {
-                            vm.again(p);
-                        }
+                        link.pending.retain_mut(|p| vm.again(p));
                         link.last_login = Some(Instant::now());
                         RENEWING.store(false, Ordering::SeqCst);
                         break;
@@ -385,7 +421,7 @@ impl Vm {
                     drop(link);
                     let mut answers = Vec::new();
                     for (asked, job) in jobs {
-                        let taken = asked.elapsed() < STALE && vm.send(&job);
+                        let taken = asked.elapsed() < job.name().map_or(STALE, limit) && vm.send(&job);
                         if !taken {
                             crate::embed::log(&format!("not taken by the mixer: {}", job.name().map_or("a script".into(), |n| n.to_string_lossy())));
                         }
@@ -515,7 +551,7 @@ impl Vm {
         // other is sent with the one-shot writes. The same while the last login failed.
         if self.busy() || self.lost() {
             match link.pending.iter_mut().find(|p| p.name.as_c_str() == name) {
-                Some(p) => p.value = value,
+                Some(p) => (p.value, p.asked) = (value, Instant::now()),
                 None => link.put_off(Job::Float(name.to_owned(), value)),
             }
             return;
@@ -525,10 +561,11 @@ impl Vm {
             Some(p) => {
                 p.value = value;
                 p.last = now;
+                p.asked = now;
             }
             None => {
                 if let Some(base) = self.get(name) {
-                    link.pending.push(Pending { name: name.to_owned(), value, base, first: now, last: now, alive: false, retries: 0, settle: SETTLE });
+                    link.pending.push(Pending { name: name.to_owned(), value, base, first: now, last: now, asked: now, alive: false, retries: 0, settle: SETTLE, insert: name.to_bytes().starts_with(INSERT) });
                 }
             }
         }
@@ -558,7 +595,7 @@ impl Vm {
                 let now = Instant::now();
                 link.pending.retain(|p| p.name.as_c_str() != name);
                 // Counted as repeated once already: a second login would not help.
-                link.pending.push(Pending { name: name.to_owned(), value: 1.0, base, first: now, last: now, alive: false, retries: 1, settle: PRESS_SETTLE });
+                link.pending.push(Pending { name: name.to_owned(), value: 1.0, base, first: now, last: now, asked: now, alive: false, retries: 1, settle: PRESS_SETTLE, insert: false });
                 self.send(&job);
             }
             _ => {
@@ -603,6 +640,10 @@ impl Vm {
                 Verdict::Done => return false,
                 Verdict::Wait => return true,
                 Verdict::Lost => {}
+            }
+            // Too old to be sent again: no reason for a new login either.
+            if p.asked.elapsed() > limit(&p.name) {
+                return false;
             }
             // A control Voicemeeter is known to refuse just now is no reason for a new login.
             if known.as_ref() == Some(&p.name) {
@@ -700,7 +741,7 @@ mod tests {
     use super::*;
 
     fn written(value: f32, base: f32, at: Instant) -> Pending {
-        Pending { name: CString::default(), value, base, first: at, last: at, alive: false, retries: 0, settle: SETTLE }
+        Pending { name: CString::default(), value, base, first: at, last: at, asked: at, alive: false, retries: 0, settle: SETTLE, insert: false }
     }
 
     #[test]
@@ -710,6 +751,18 @@ mod tests {
         assert_eq!(p.judge(0.0, t + SETTLE / 2, Some(t + GIVE_UP * 9)), Verdict::Wait);
         assert_eq!(p.judge(0.0, t + SETTLE, Some(t + GIVE_UP * 9)), Verdict::Lost);
         assert_eq!(p.judge(-10.0, t + SETTLE, Some(t + GIVE_UP * 9)), Verdict::Done);
+    }
+
+    #[test]
+    fn an_insert_put_back_by_someone_else_is_no_dead_link() {
+        let t = Instant::now();
+        let mut p = Pending { insert: true, ..written(0.0, 1.0, t) };
+        assert_eq!(p.judge(1.0, t + SETTLE / 2, Some(t + LIVED)), Verdict::Wait);
+        assert_eq!(p.judge(1.0, t + SETTLE, Some(t + LIVED)), Verdict::Done);
+        // Nothing moved since the write: it may well be lost.
+        assert_eq!(p.judge(1.0, t + SETTLE, Some(t + LIVED / 2)), Verdict::Lost);
+        assert_eq!(p.judge(1.0, t + SETTLE, None), Verdict::Lost);
+        assert!(limit(c"Patch.insert[33]") < limit(c"Strip[0].Mute"));
     }
 
     #[test]

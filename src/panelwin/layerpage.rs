@@ -2,7 +2,7 @@
 //! previews, the topmost first, and the sliders of the chosen one (see layers.rs).
 
 use super::*;
-use crate::layers::{name_of, Layers, LIMIT, SIZE_MAX, SIZE_MIN, SIZE_NEW};
+use crate::layers::{name_of, LIMIT, SIZE_MAX, SIZE_MIN, SIZE_NEW};
 
 /// One free picture as this page shows it.
 #[derive(Clone)]
@@ -11,6 +11,8 @@ pub struct LayerRow {
     pub(super) opacity: u8,
     pub(super) size: i32,
     shown: bool,
+    /// Why it is not shown, or not whole ("" = all is well).
+    note: &'static str,
 }
 
 /// All of them (the lowest first), which one is chosen, and whether "Move pictures" is on.
@@ -22,8 +24,9 @@ pub struct LayerRows {
 }
 
 impl LayerRows {
-    pub fn of(layers: &Layers) -> LayerRows {
-        let rows = layers.list.iter().map(|l| LayerRow { path: l.path.clone(), opacity: l.opacity, size: l.size.round() as i32, shown: l.shown }).collect();
+    pub fn of(theme: &Theme) -> LayerRows {
+        let layers = &theme.layers;
+        let rows = layers.list.iter().enumerate().map(|(n, l)| LayerRow { note: theme.layer_note(n), path: l.path.clone(), opacity: l.opacity, size: l.size.round() as i32, shown: l.shown }).collect();
         LayerRows { rows, at: layers.at, moving: layers.on }
     }
 }
@@ -214,6 +217,8 @@ impl State {
                 ("hidden".to_string(), WARN)
             } else if row.opacity == 0 {
                 ("0 %".to_string(), WARN)
+            } else if !row.note.is_empty() {
+                (row.note.to_string(), WARN)
             } else {
                 (format!("{} %", row.opacity), SOFT)
             };

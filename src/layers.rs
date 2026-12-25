@@ -2,10 +2,10 @@
 //! Each has a place, a size, an opacity and can be hidden. While "Move pictures" is on, the mouse moves
 //! and resizes them on the deck itself, and the controls do not react.
 //!
-//! Also the store of decoded pictures that the free pictures and the main background share: a file is
-//! read once, however many of them show it.
+//! Also the store of decoded pictures that the free pictures, the main background and the panels share: a
+//! file is read once, however many of them show it.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 use crate::draw::{Gfx, BOLD, CENTER, LEFT};
 use crate::layout::{GREEN, H, W};
-use crate::theme::{bitmap_of, fetch, now_ms, zeroed, Decoding, Frames, Got};
+use crate::theme::{bitmap_of, fetch, now_ms, tell_news, zeroed, Decoding, Frames, Got, Trouble};
 
 /// So many free pictures at most.
 pub const LIMIT: usize = 10;
@@ -53,11 +53,12 @@ pub struct Shared {
     bitmaps: RefCell<HashMap<(usize, u8), ID2D1Bitmap>>,
     /// The file could not be read: do not try again on every frame.
     failed: Cell<bool>,
+    trouble: Cell<Option<Trouble>>,
 }
 
 impl Shared {
     fn new(path: &str) -> Shared {
-        Shared { path: path.to_string(), frames: RefCell::new(None), pending: RefCell::new(None), bitmaps: RefCell::new(HashMap::new()), failed: Cell::new(false) }
+        Shared { path: path.to_string(), frames: RefCell::new(None), pending: RefCell::new(None), bitmaps: RefCell::new(HashMap::new()), failed: Cell::new(false), trouble: Cell::new(None) }
     }
 
     /// Width and height of the picture, once it is decoded.
@@ -66,16 +67,32 @@ impl Shared {
             return None;
         }
         if self.frames.borrow().is_none() {
-            match unsafe { fetch(&self.path, &self.pending) } {
-                Got::Ready(frames) => *self.frames.borrow_mut() = Some(frames),
+            match unsafe { fetch(&self.path, &self.pending, None) } {
+                Got::Ready(frames) => {
+                    self.trouble.set(frames.cut);
+                    *self.frames.borrow_mut() = Some(frames);
+                    tell_news();
+                }
                 Got::Wait => return None,
-                Got::Failed => {
+                Got::Failed(why) => {
                     self.failed.set(true);
+                    self.trouble.set(Some(why));
+                    tell_news();
                     return None;
                 }
             }
         }
         self.frames.borrow().as_ref().map(|f| (f.w as f32, f.h as f32))
+    }
+
+    /// Its frames, once it is decoded.
+    pub fn frames(&self) -> Option<Ref<'_, Frames>> {
+        self.ready()?;
+        Ref::filter_map(self.frames.borrow(), |frames| frames.as_ref()).ok()
+    }
+
+    pub fn failed(&self) -> bool {
+        self.failed.get()
     }
 
     /// The frame to show now, as a bitmap, and the number that tells its pixels from others (see
@@ -136,7 +153,7 @@ fn half(px: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The decoded pictures of the background and the free pictures.
+/// The decoded pictures of the background, the free pictures and the panels.
 #[derive(Default)]
 pub struct Store(RefCell<Vec<Rc<Shared>>>);
 
@@ -152,13 +169,26 @@ impl Store {
     }
 
     /// Lets go of every picture not in `used`. One that could not be shown is tried again: there may be
-    /// room for it now.
+    /// room for it now. So is one that had no room for all its frames, when a picture went.
     pub fn keep(&self, used: &[&str]) {
         let mut all = self.0.borrow_mut();
+        let before = all.len();
         all.retain(|p| used.contains(&p.path.as_str()));
+        let gone = all.len() < before;
         for p in all.iter() {
-            p.failed.set(false);
+            if p.failed.replace(false) {
+                p.trouble.set(None);
+            } else if gone && p.trouble.get() == Some(Trouble::CutRoom) {
+                p.trouble.set(None);
+                p.bitmaps.borrow_mut().clear();
+                *p.frames.borrow_mut() = None;
+            }
         }
+    }
+
+    /// Why the picture of `path` is not shown, or not whole. None as well when it was not needed yet.
+    pub fn trouble(&self, path: &str) -> Option<Trouble> {
+        self.0.borrow().iter().find(|p| p.path == path)?.trouble.get()
     }
 
     /// The bitmaps belong to a render target that is gone.

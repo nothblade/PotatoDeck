@@ -54,6 +54,16 @@ Voicemeeter starts with Windows, it starts with its original interface; close it
 - Drag the three lines in the bottom right corner to resize the window.
 - **Menu - Close PotatoDeck** removes the interface and shows the original one until the next start.
 - Your settings are kept in `potatodeck_embed.cfg` beside the DLL.
+- **Header lamps**: the R and A boxes at the top left light up while a program is connected there, like the
+  original's.
+- **Free pictures** (Background and themes page): up to ten pictures over the background and under every
+  control. "Move pictures" lets you drag and resize them on the deck; Esc or Done ends it.
+- **Knobs and arrows**: the Faders page has seven knob shapes and a picture inside the knob. The Lit buttons
+  page has the colour of the small arrows, and shows or hides them.
+- **Colours**: "Change..." opens a colour window beside the row, the eyedropper takes a colour from anywhere
+  on the screen, "Reset" puts one colour back.
+- Pictures may take 64 MB each and 256 MB together inside Voicemeeter. A picture that does not fit is marked
+  in the settings window; a long GIF then loses its last frames.
 - **Themes**: the General page of the settings window keeps up to five complete looks (Save 1-5, Load 1-5)
   and has **New theme** to go back to the original look. They are stored as `potatodeck_theme1.cfg` ...
   `potatodeck_theme5.cfg` beside the settings file.

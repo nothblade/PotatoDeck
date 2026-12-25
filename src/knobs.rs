@@ -193,6 +193,28 @@ fn plate(g: &Gfx, x: f32, y: f32, w: f32, h: f32, hex: u32, a: f32) {
     g.own(|| g.rr(x, y, w, h, 4.0, hex, a));
 }
 
+/// How bright a colour looks (0..1), and how far a text stands out from what is behind it (1..21), as the
+/// rules for readable pages count it.
+fn light(rgb: [f32; 3]) -> f32 {
+    let line = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    0.2126 * line(rgb[0]) + 0.7152 * line(rgb[1]) + 0.0722 * line(rgb[2])
+}
+
+fn contrast(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The veil behind a number of the colour `ink` over a picture: black or white, whichever the number stands
+/// out from, and as strong as it takes whatever the picture shows there. White and black need the least.
+fn veil(ink: u32) -> (u32, f32) {
+    let ink = light([16, 8, 0].map(|shift| (ink >> shift & 255) as f32 / 255.0));
+    let black = contrast(ink, 0.0) > contrast(ink, 1.0);
+    // The worst picture for a black veil is a white one, and the other way round.
+    let left = |a: f32| if black { 1.0 - a } else { a };
+    let a = (10..18).map(|n| n as f32 * 0.05).find(|a| contrast(ink, light([left(*a); 3])) >= 3.9).unwrap_or(0.9);
+    (if black { 0x000000 } else { 0xFFFFFF }, a)
+}
+
 /// A fader's knob at (cx, ky): `r` = radius of the round one, `ring` = the colour of its ring. `picture`
 /// draws the user's picture into an outline, and is false when there is none.
 pub fn knob(g: &Gfx, cx: f32, ky: f32, r: f32, v: f32, ring: u32, picture: impl Fn(&Outline) -> bool) {
@@ -220,24 +242,26 @@ pub fn knob(g: &Gfx, cx: f32, ky: f32, r: f32, v: f32, ring: u32, picture: impl 
     // The picture ends under the middle of the ring; a little before it when the user's thin lines would let
     // its soft edge show on the other side.
     let pictured = picture(&shape.outline(cx, ky, r, sw / 2.0 + 0.3 * (1.0 - g.line_factor()).max(0.0)));
+    let label = if v.abs() < 0.05 { "0dB".to_string() } else { format!("{v:.1}") };
+    let size = if big { 12.0 } else { 11.0 };
+    let tag = shape.tag(ky, r);
+    if pictured && look.value && tag.is_none() {
+        // A veil behind the number. It ends under the ring.
+        let (hex, a) = veil(g.own_text(0xFFFFFF));
+        let inner = shape.outline(cx, ky, r, sw / 2.0);
+        let (w, h) = ((6.0 + size * 0.5 * label.len() as f32).min(inner.hw * 2.0), size.min(inner.hh * 2.0));
+        plate(g, cx - w / 2.0, ky - h / 2.0, w, h, hex, a);
+    }
     g.shape_o(&shape.outline(cx, ky, r, sw / 2.0), sw, ring, 1.0);
     if pictured && !look.value {
         return;
     }
-    let label = if v.abs() < 0.05 { "0dB".to_string() } else { format!("{v:.1}") };
-    let size = if big { 12.0 } else { 11.0 };
-    if let Some((top, h)) = shape.tag(ky, r) {
+    if let Some((top, h)) = tag {
         let w = if big { 38.0 } else { 32.0 };
         g.rr(cx - w / 2.0, top, w, h, 4.0, 0x586876, 1.0);
         return g.text(&label, cx - 24.0, top - 1.5, 49.0, h + 3.0, size, BOLD | CT, 0xFFFFFF, CENTER);
     }
-    if pictured {
-        // A veil behind the number, dark or light, whichever the number stands out from.
-        let ink = g.own_text(0xFFFFFF);
-        let light = (ink >> 16 & 255) * 3 + (ink >> 8 & 255) * 6 + (ink & 255) > 1280;
-        let w = 6.0 + size * 0.5 * label.len() as f32;
-        plate(g, cx - w / 2.0, ky - size / 2.0, w, size, if light { 0x000000 } else { 0xFFFFFF }, 0.5);
-    } else if shape == Shape::Circle || shape == Shape::Square || shape == Shape::Hexagon {
+    if !pictured && (shape == Shape::Circle || shape == Shape::Square || shape == Shape::Hexagon) {
         let (x, y, w, h, round) = if big { (18.5, 8.5, 38.0, 17.0, 6.0) } else { (14.5, 6.5, 30.0, 13.0, 5.0) };
         let w = if shape == Shape::Square { w - 4.0 } else { w };
         let x = if shape == Shape::Square { x - 2.0 } else { x };
@@ -287,6 +311,22 @@ mod tests {
                         assert!(tag >= top - 0.5 && tag + h <= y - hh, "{shape:?} at {db}: {tag}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn every_colour_can_be_read_over_every_picture() {
+        assert_eq!(veil(0xFFFFFF).0, 0x000000);
+        assert_eq!(veil(0x000000), (0xFFFFFF, 0.5));
+        assert!(veil(0xFFFFFF).1 < 0.6);
+        for ink in [0x808080, 0x7A8FA0, 0xC08040, 0xFF0000, 0x0000FF, 0x00FF00, 0x767676, 0x8000FF] {
+            let part = |c: u32, shift: u32| (c >> shift & 255) as f32 / 255.0;
+            let own = light([16, 8, 0].map(|s| part(ink, s)));
+            let (hex, a) = veil(ink);
+            for picture in [0x000000, 0xFFFFFF, 0x808080, ink] {
+                let behind = light([16, 8, 0].map(|s| part(hex, s) * a + part(picture, s) * (1.0 - a)));
+                assert!(contrast(own, behind) > 3.4, "{ink:06X} over {picture:06X}: {}", contrast(own, behind));
             }
         }
     }

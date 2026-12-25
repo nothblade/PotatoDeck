@@ -21,7 +21,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_F4};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, VK_ESCAPE, VK_F4};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_PICKED: u32 = WM_APP + 0x91;
@@ -188,7 +188,8 @@ impl Hand {
         *(if right { &mut self.right } else { &mut self.left }) = down;
         if down && right {
             self.chosen = Some(CANCELLED);
-        } else if down && self.chosen.is_none() {
+        } else if down && self.chosen != Some(CANCELLED) {
+            // A new press takes the place of one whose release never came.
             self.chosen = colour.map(|c| c as isize);
         } else if !down && !self.left && !self.right && self.end.is_none() {
             self.end = self.chosen;
@@ -548,6 +549,14 @@ unsafe fn cover_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
                     pick.hand.button(right, down, colour);
                 }
             });
+            // A held button belongs to the cover: its release arrives also over a window that came on top.
+            if !QUIET && msg != WM_MOUSEMOVE {
+                if with(|pick| pick.hand.left || pick.hand.right) == Some(true) {
+                    SetCapture(window);
+                } else {
+                    let _ = ReleaseCapture();
+                }
+            }
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             // Esc, or Alt+F4. (Bit 30: the key was down already.)
@@ -648,6 +657,18 @@ mod tests {
         hand.button(false, false, Some(1));
         assert_eq!(hand.end, None);
         hand.button(true, false, Some(1));
+        assert_eq!(hand.end, Some(CANCELLED));
+        // A release that never came: the next click counts, not the lost one. A lost right one still cancels.
+        let mut hand = Hand::default();
+        hand.button(false, true, Some(1));
+        hand.button(false, true, Some(2));
+        hand.button(false, false, Some(3));
+        assert_eq!(hand.end, Some(2));
+        let mut hand = Hand::default();
+        hand.button(true, true, Some(1));
+        hand.button(false, true, Some(2));
+        hand.button(true, false, Some(2));
+        hand.button(false, false, Some(2));
         assert_eq!(hand.end, Some(CANCELLED));
         // A button that was down before the covers came: its release is not a click.
         let mut hand = Hand::default();

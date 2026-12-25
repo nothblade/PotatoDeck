@@ -11,6 +11,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows::core::{s, w, Result, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -31,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::draw::{Gfx, BOLD, CENTER, LEFT};
 use crate::layout::GREEN;
-use crate::panelwin::WM_PANEL;
+use crate::panelwin::{KEY, WM_PANEL};
 use crate::picker;
 
 type Rc = (f32, f32, f32, f32);
@@ -68,6 +69,10 @@ const EM_LIMITTEXT: u32 = 0x00C5;
 const EN_CHANGE: usize = 0x0300;
 /// The window is to close: wparam 1 = keep the colour, 0 = put the old one back.
 const WM_DONE: u32 = WM_APP + 0x92;
+/// A colour the deck needs longer than `SLOW` to show waits until the mouse has rested for `REST`; the timer for that.
+const SLOW: Duration = Duration::from_millis(16);
+const REST: Duration = Duration::from_millis(90);
+const RESTED: usize = 1;
 
 fn used_rect(n: usize) -> Rc {
     (X + 24.4 * n as f32, USED_Y, 20.4, 20.4)
@@ -214,6 +219,9 @@ struct State {
     changed: bool,
     /// The deck has not been shown the newest colour yet.
     due: bool,
+    /// When the colour changed last, and how long the deck took to show the one before (see `try_out`).
+    changed_at: Instant,
+    took: Duration,
     /// The number of the eyedropper started here.
     picking: Option<usize>,
     /// How it ended is decided (the window is closing).
@@ -299,6 +307,8 @@ pub unsafe fn open(settings: HWND, scale: f32, ask: Ask) {
             colour,
             changed: false,
             due: false,
+            changed_at: Instant::now(),
+            took: Duration::ZERO,
             picking: None,
             done: false,
             hover: Part::Nothing,
@@ -363,14 +373,29 @@ unsafe fn free() {
     }
 }
 
-/// Shows the deck the newest colour, once per frame at most.
-unsafe fn try_out() {
+/// Shows the deck the newest colour, once per frame at most. The background colour of a large picture
+/// takes longer than a frame, as the whole picture is cut anew: such a colour waits until the mouse rests.
+unsafe fn try_out(window: HWND) {
+    let wait = with(|state| {
+        let rest = REST.saturating_sub(state.changed_at.elapsed());
+        (state.due && state.ask.action == KEY && state.took > SLOW && !rest.is_zero()).then_some(rest)
+    });
+    if let Some(rest) = wait.flatten() {
+        SetTimer(window, RESTED, rest.as_millis() as u32 + 1, None);
+        // The meters go on meanwhile.
+        if let Some(deck) = with(|state| state.ask.deck) {
+            let _ = RedrawWindow(deck, None, None, RDW_UPDATENOW);
+        }
+        return;
+    }
+    let started = Instant::now();
     let Some((deck, to, colour)) = with(|state| std::mem::take(&mut state.due).then(|| (state.ask.deck, state.ask.place | state.ask.action << 8, state.colour))).flatten() else { return };
     TRYING.store(true, Ordering::Relaxed);
     SendMessageW(deck, WM_PANEL, WPARAM(to), LPARAM(colour as isize));
     TRYING.store(false, Ordering::Relaxed);
     // A fast mouse would hold the deck's own painting back.
     let _ = RedrawWindow(deck, None, None, RDW_UPDATENOW);
+    with(|state| state.took = started.elapsed());
 }
 
 /// Ends the window. `keep`: with the new colour, else with the old one. `asked`: by its own keys or buttons.
@@ -425,6 +450,7 @@ impl State {
             self.colour = colour;
             self.changed = true;
             self.due = true;
+            self.changed_at = Instant::now();
         }
     }
 
@@ -591,7 +617,11 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         crate::pace::WM_FRAME => {
             redraw();
             let _ = RedrawWindow(window, None, None, RDW_UPDATENOW);
-            try_out();
+            try_out(window);
+        }
+        WM_TIMER if wparam.0 == RESTED => {
+            let _ = KillTimer(window, RESTED);
+            try_out(window);
         }
         // The empty parts move the window, when it is in the way of something.
         WM_NCHITTEST => {

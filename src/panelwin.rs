@@ -610,6 +610,8 @@ enum Act {
 pub struct Row {
     /// "2/3  name.jpg"
     pub caption: String,
+    /// Why the picture is not shown, or not whole ("" = all is well).
+    pub note: &'static str,
     pub opacity: u8,
     /// The picture shown.
     pub path: Option<String>,
@@ -640,19 +642,19 @@ pub struct Row {
 impl Row {
     pub fn of(theme: &Theme, i: usize) -> Row {
         let panel = &theme.panels[i];
-        Row { caption: theme.caption(i), opacity: panel.opacity, path: panel.paths.get(panel.current).cloned(), count: panel.paths.len(), fit: theme.fit(i), shape: panel.shape.get(), extra: [-1; 34], knob: theme.knob }
+        Row { caption: theme.caption(i), note: theme.note(i), opacity: panel.opacity, path: panel.paths.get(panel.current).cloned(), count: panel.paths.len(), fit: theme.fit(i), shape: panel.shape.get(), extra: [-1; 34], knob: theme.knob }
     }
 
     /// The main background picture: `fit[0]` is its brightness.
     pub fn background(theme: &Theme) -> Row {
         let path = theme.image().cloned();
-        Row { caption: theme.image_caption(), opacity: theme.opacity, count: theme.image_count(), path, fit: [theme.bright as i32, theme.sleep_after as i32, 0, 0, -1], shape: 0.0, extra: [-1; 34], knob: theme.knob }
+        Row { caption: theme.image_caption(), note: theme.image_note(), opacity: theme.opacity, count: theme.image_count(), path, fit: [theme.bright as i32, theme.sleep_after as i32, 0, 0, -1], shape: 0.0, extra: [-1; 34], knob: theme.knob }
     }
 
     /// Colours and lines: `fit` = line thickness, outline colour, text colour, fader colour (-1 = none of the user's).
     pub fn look(theme: &Theme) -> Row {
         let colour = |c: Option<u32>| c.map(|c| c as i32).unwrap_or(-1);
-        Row { caption: String::new(), opacity: 100, path: None, count: 0, fit: [theme.lines as i32, colour(theme.outlines), colour(theme.text), colour(theme.fader), colour(theme.fader_line)], shape: 0.0, extra: [colour(theme.fader_text), colour(theme.meter), colour(theme.meter_back), colour(theme.meter_frame), theme.meter_bars as i32, colour(theme.meter_mid), theme.meter_opacity as i32, theme.meter_bright as i32, colour(theme.meter_top), theme.brand.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>(), colour(theme.handle), colour(theme.sep), colour(theme.tape_edge), colour(theme.tape_btn), theme.shown[0] as i32, theme.shown[1] as i32, theme.shown[2] as i32, theme.handle_size as i32, theme.shown[3] as i32, colour(theme.lit[0]), colour(theme.lit[1]), colour(theme.lit[2]), colour(theme.lit[3]), colour(theme.lit[4]), colour(theme.lit[5]), theme.sep_thick as i32, theme.sep_opacity as i32, theme.surround.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>() + ((theme.arrows as i32) << 3), colour(theme.lit[6]), colour(theme.lit[7]), colour(theme.lit[8]), colour(theme.marks), theme.meter_fall as i32, theme.sleep_after as i32], knob: theme.knob }
+        Row { caption: String::new(), note: "", opacity: 100, path: None, count: 0, fit: [theme.lines as i32, colour(theme.outlines), colour(theme.text), colour(theme.fader), colour(theme.fader_line)], shape: 0.0, extra: [colour(theme.fader_text), colour(theme.meter), colour(theme.meter_back), colour(theme.meter_frame), theme.meter_bars as i32, colour(theme.meter_mid), theme.meter_opacity as i32, theme.meter_bright as i32, colour(theme.meter_top), theme.brand.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>(), colour(theme.handle), colour(theme.sep), colour(theme.tape_edge), colour(theme.tape_btn), theme.shown[0] as i32, theme.shown[1] as i32, theme.shown[2] as i32, theme.handle_size as i32, theme.shown[3] as i32, colour(theme.lit[0]), colour(theme.lit[1]), colour(theme.lit[2]), colour(theme.lit[3]), colour(theme.lit[4]), colour(theme.lit[5]), theme.sep_thick as i32, theme.sep_opacity as i32, theme.surround.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>() + ((theme.arrows as i32) << 3), colour(theme.lit[6]), colour(theme.lit[7]), colour(theme.lit[8]), colour(theme.marks), theme.meter_fall as i32, theme.sleep_after as i32], knob: theme.knob }
     }
 
     /// Every entry of the window's list.
@@ -752,6 +754,12 @@ pub unsafe fn set_picture(place: usize, path: Option<String>, count: usize, opac
             row.opacity = opacity;
         }
     });
+    redraw();
+}
+
+/// Sets what there is to say about the pictures of the places and the background, in the order of the list.
+pub unsafe fn set_notes(notes: impl Iterator<Item = &'static str>) {
+    with(|state| state.rows.iter_mut().zip(notes).for_each(|(row, note)| row.note = note));
     redraw();
 }
 
@@ -1538,8 +1546,9 @@ impl State {
         // Which picture, with the buttons to switch.
         self.arrow(g, PREV, Hit::Previous, self.usable(Hit::Previous), false);
         self.arrow(g, NEXT_BTN, Hit::Next, self.usable(Hit::Next), true);
-        let caption = if picture { shortened(&row.caption, 58) } else { "-".to_string() };
-        g.text(&caption, RX + 42.0, PREV.1, RW - 84.0, PREV.3, 13.0, 0, if picture { SOFT } else { OFF_TEXT }, CENTER);
+        let noted = picture && !row.note.is_empty();
+        let caption = if noted { format!("{}  -  {}", shortened(&row.caption, 26), row.note) } else if picture { shortened(&row.caption, 58) } else { "-".to_string() };
+        g.text(&caption, RX + 42.0, PREV.1, RW - 84.0, PREV.3, 13.0, 0, if noted { WARN } else if picture { SOFT } else { OFF_TEXT }, CENTER);
         self.button(g, ADD, "Add picture...", Hit::Add, true);
         self.button(g, REMOVE_BTN, "Remove this picture", Hit::Remove, picture);
         for k in 0..self.slides().len() {
@@ -1710,7 +1719,9 @@ impl State {
         self.arrow(g, BOX_PREV, Hit::BoxPrevious, self.usable(Hit::BoxPrevious), false);
         self.arrow(g, BOX_NEXT, Hit::BoxNext, self.usable(Hit::BoxNext), true);
         self.button(g, BOX_MORE, if knobs { "Size, place, opacity, background..." } else { "More: opacity, remove background..." }, Hit::Jump, true);
-        g.text(if knobs { "Always cut to the shape: nothing of it shows outside." } else { "The picture's size follows \"Panel handle size\" above." }, RX + 186.0, BOX_Y + 126.0, 340.0, 16.0, 11.0, 0, SOFT, LEFT);
+        let noted = row.count > 0 && !row.note.is_empty();
+        let hint = if noted { row.note } else if knobs { "Always cut to the shape: nothing of it shows outside." } else { "The picture's size follows \"Panel handle size\" above." };
+        g.text(hint, RX + 186.0, BOX_Y + 126.0, 340.0, 16.0, 11.0, 0, if noted { WARN } else { SOFT }, LEFT);
     }
 }
 

@@ -61,6 +61,59 @@ pub struct Frames {
     total: u32,
     /// Bytes of this picture counted in `USED` (embedded edition).
     counted: usize,
+    /// The file's own width and height, and how many times smaller the frames are (the knobs' picture only).
+    full: (u32, u32),
+    less: u32,
+    /// Why frames of it were left out.
+    pub cut: Option<Trouble>,
+}
+
+/// Why a picture is not shown, or not whole.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Trouble {
+    /// The file is missing or no picture.
+    Unreadable,
+    /// It alone, or all pictures together, would take more memory than they may.
+    TooLarge,
+    NoRoom,
+    /// The same for the last frames of a moving picture; the others are shown.
+    CutLarge,
+    CutRoom,
+}
+
+impl Trouble {
+    /// What the settings window says about it. (That a file cannot be read shows in its preview.)
+    pub fn note(self) -> &'static str {
+        match self {
+            Trouble::Unreadable => "",
+            Trouble::TooLarge => "too large to be shown",
+            Trouble::NoRoom => "not shown: no room beside the other pictures",
+            Trouble::CutLarge => "too long: its last frames are left out",
+            Trouble::CutRoom => "no room for its last frames",
+        }
+    }
+
+    /// The same in two words, for the list of the free pictures.
+    pub fn short(self) -> &'static str {
+        match self {
+            Trouble::Unreadable => "cannot be read",
+            Trouble::TooLarge => "too large",
+            Trouble::NoRoom => "no room",
+            Trouble::CutLarge | Trouble::CutRoom => "cut short",
+        }
+    }
+}
+
+/// What the settings window says about a picture may have changed: the deck tells it after its next frame.
+static NEWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn tell_news() {
+    NEWS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// True once after each `tell_news`.
+pub fn news() -> bool {
+    NEWS.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Drop for Frames {
@@ -77,35 +130,55 @@ static KEEP_FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 static DECODING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A picture being read on a helper thread (embedded edition): its result, when it is there.
-pub type Decoding = std::sync::mpsc::Receiver<Option<Frames>>;
+pub type Decoding = std::sync::mpsc::Receiver<std::result::Result<Frames, Trouble>>;
 
 pub enum Got {
     Ready(Frames),
     Wait,
-    Failed,
+    Failed(Trouble),
+}
+
+/// No memory for a picture (an error of the kind `decode_frames` tells apart from an unreadable file).
+fn no_room() -> windows::core::Error {
+    windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY)
+}
+
+fn too_large() -> windows::core::Error {
+    windows::core::Error::from(windows::Win32::Foundation::E_BOUNDS)
+}
+
+fn trouble(error: windows::core::Error) -> Trouble {
+    if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+        Trouble::NoRoom
+    } else if error.code() == windows::Win32::Foundation::E_BOUNDS {
+        Trouble::TooLarge
+    } else {
+        Trouble::Unreadable
+    }
 }
 
 /// The decoded picture of `path`. The standalone program reads it here and now. Inside a host a helper
 /// thread reads it, so that the deck's thread (which owns a child of the host's window) does not stand
 /// still for a large picture: `Wait` until it is done, and the deck is asked to paint again then.
-pub unsafe fn fetch(path: &str, pending: &RefCell<Option<Decoding>>) -> Got {
+/// `place`: see `decode_frames`.
+pub unsafe fn fetch(path: &str, pending: &RefCell<Option<Decoding>>, place: Option<(f32, i32)>) -> Got {
     if !crate::embed::loaded() {
-        return match decode_frames(path) {
+        return match decode_frames(path, place) {
             Ok(frames) => Got::Ready(frames),
-            Err(_) => Got::Failed,
+            Err(error) => Got::Failed(trouble(error)),
         };
     }
     let mut slot = pending.borrow_mut();
     if let Some(waiting) = slot.as_ref() {
         return match waiting.try_recv() {
-            Ok(Some(frames)) => {
+            Ok(Ok(frames)) => {
                 *slot = None;
                 Got::Ready(frames)
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => Got::Wait,
-            _ => {
+            other => {
                 *slot = None;
-                Got::Failed
+                Got::Failed(other.ok().and_then(|made| made.err()).unwrap_or(Trouble::Unreadable))
             }
         };
     }
@@ -115,13 +188,13 @@ pub unsafe fn fetch(path: &str, pending: &RefCell<Option<Decoding>>) -> Got {
         let frames = std::panic::catch_unwind(|| unsafe {
             let _one = DECODING.lock().unwrap_or_else(|e| e.into_inner());
             let com = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-            let frames = decode_frames(&path).ok();
+            let frames = decode_frames(&path, place).map_err(trouble);
             if com.is_ok() {
                 windows::Win32::System::Com::CoUninitialize();
             }
             frames
         });
-        let _ = tx.send(frames.ok().flatten());
+        let _ = tx.send(frames.unwrap_or(Err(Trouble::Unreadable)));
         unsafe {
             let deck = windows::Win32::Foundation::HWND(deck as *mut core::ffi::c_void);
             if !deck.0.is_null() {
@@ -130,7 +203,7 @@ pub unsafe fn fetch(path: &str, pending: &RefCell<Option<Decoding>>) -> Got {
         }
     });
     if started.is_err() {
-        return Got::Failed;
+        return Got::Failed(Trouble::Unreadable);
     }
     *slot = Some(rx);
     Got::Wait
@@ -139,7 +212,7 @@ pub unsafe fn fetch(path: &str, pending: &RefCell<Option<Decoding>>) -> Got {
 /// `len` zero bytes, or an error when there is no memory for them (never the end of the process).
 pub fn zeroed(len: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).map_err(|_| windows::core::Error::empty())?;
+    bytes.try_reserve_exact(len).map_err(|_| no_room())?;
     bytes.resize(len, 0);
     Ok(bytes)
 }
@@ -147,7 +220,7 @@ pub fn zeroed(len: usize) -> Result<Vec<u8>> {
 /// A copy of `source`, or an error when there is no memory for it.
 fn copy_of(source: &[u8]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(source.len()).map_err(|_| windows::core::Error::empty())?;
+    bytes.try_reserve_exact(source.len()).map_err(|_| no_room())?;
     bytes.extend_from_slice(source);
     Ok(bytes)
 }
@@ -216,11 +289,14 @@ pub struct PanelImage {
     pub opacity: u8,
     /// One bitmap per frame of the shown picture, each made when it is first drawn.
     bitmap: RefCell<Vec<Option<ID2D1Bitmap>>>,
-    /// The shown picture as decoded from its file, kept so that cutting its background anew is quick.
+    /// The knobs' picture only, which has frames of its own, no larger than a knob needs: the shown picture, while a
+    /// helper thread reads it (embedded edition), and the size in which it could not be had. The other
+    /// places take their pictures from `Theme::store`.
     pixels: RefCell<Option<Frames>>,
-    /// The shown picture while a helper thread reads it (embedded edition).
     pending: RefCell<Option<Decoding>>,
+    refused: Cell<u32>,
     failed: Cell<bool>,
+    trouble: Cell<Option<Trouble>>,
     /// Its bitmaps are made this many times smaller than the picture (the knobs' picture only).
     less: Cell<u32>,
     /// Width / height of the place as it was drawn last (0 = not drawn yet).
@@ -238,7 +314,7 @@ pub struct Theme {
     image_at: usize,
     /// The free pictures, over the background and under the controls.
     pub layers: Layers,
-    /// The decoded pictures of these two.
+    /// The decoded pictures of these two and of every place but the knobs.
     store: Store,
     /// The user's colour for outlines, and for text and numbers (0xRRGGBB). None = Voicemeeter's own.
     pub outlines: Option<u32>,
@@ -350,7 +426,7 @@ fn read_config() -> String {
 
 impl Theme {
     pub fn load() -> Theme {
-        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, opacity: 100, bitmap: RefCell::new(Vec::new()), pixels: RefCell::new(None), pending: RefCell::new(None), failed: Cell::new(false), less: Cell::new(1), shape: Cell::new(0.0) }), knob: knobs::Look::default(), lines: 100, bright: 100, opacity: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, images: Vec::new(), image_at: 0, layers: Layers::default(), store: Store::default(), width: W as i32, width_saved: false };
+        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, opacity: 100, bitmap: RefCell::new(Vec::new()), pixels: RefCell::new(None), pending: RefCell::new(None), refused: Cell::new(0), failed: Cell::new(false), trouble: Cell::new(None), less: Cell::new(1), shape: Cell::new(0.0) }), knob: knobs::Look::default(), lines: 100, bright: 100, opacity: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, images: Vec::new(), image_at: 0, layers: Layers::default(), store: Store::default(), width: W as i32, width_saved: false };
         let mut image = "";
         let text = read_config();
         crate::colours::set_used("");
@@ -585,10 +661,17 @@ impl Theme {
         }
     }
 
-    /// Call when background or free pictures came or went: the others' decoded files are let go of.
+    /// Call when pictures came or went: the others' decoded files are let go of.
     pub fn pictures_changed(&mut self) {
-        let used: Vec<&str> = self.image().into_iter().chain(self.layers.list.iter().map(|l| &l.path)).map(|s| s.as_str()).collect();
+        let places = self.panels.iter().enumerate().filter(|(i, _)| *i != KNOBS).filter_map(|(_, p)| p.paths.get(p.current));
+        let used: Vec<&str> = self.image().into_iter().chain(self.layers.list.iter().map(|l| &l.path)).chain(places).map(|s| s.as_str()).collect();
         self.store.keep(&used);
+        // There may be room now for what had none.
+        for panel in self.panels.iter().filter(|p| p.failed.get()) {
+            panel.failed.set(false);
+            panel.trouble.set(None);
+        }
+        tell_news();
         self.save();
     }
 
@@ -606,8 +689,10 @@ impl Theme {
         panel.bitmap.borrow_mut().clear();
         *panel.pixels.borrow_mut() = None;
         *panel.pending.borrow_mut() = None;
+        panel.refused.set(0);
         panel.failed.set(false);
-        self.save();
+        panel.trouble.set(None);
+        self.pictures_changed();
     }
 
     /// Adds a picture to place `i` and shows it.
@@ -678,6 +763,7 @@ impl Theme {
         let panel = &mut self.panels[i];
         let current = panel.current;
         if let Some(fit) = panel.fits.get_mut(current) {
+            let before = *fit;
             match which {
                 Some(k) if k < 2 => fit[k] = value.clamp(-100, 100),
                 Some(2) => fit[2] = value.clamp(10, 400),
@@ -686,12 +772,29 @@ impl Theme {
                 None => fit[..3].copy_from_slice(&DEFAULT_FIT[..3]),
             }
             // The background cut is part of the bitmap: make it anew.
-            if matches!(which, Some(3) | Some(4)) {
+            if before[3..] != fit[3..] {
                 panel.bitmap.borrow_mut().clear();
                 panel.failed.set(false);
             }
             self.save();
         }
+    }
+
+    /// What the settings window has to say about the picture shown in place `i`; empty when all is well.
+    pub fn note(&self, i: usize) -> &'static str {
+        let panel = &self.panels[i];
+        let shared = || panel.paths.get(panel.current).filter(|_| i != KNOBS).and_then(|path| self.store.trouble(path));
+        panel.trouble.get().or_else(shared).map_or("", Trouble::note)
+    }
+
+    /// The same for the background picture.
+    pub fn image_note(&self) -> &'static str {
+        self.image().and_then(|path| self.store.trouble(path)).map_or("", Trouble::note)
+    }
+
+    /// The same for free picture `n`.
+    pub fn layer_note(&self, n: usize) -> &'static str {
+        self.layers.list.get(n).and_then(|l| self.store.trouble(&l.path)).map_or("", Trouble::short)
     }
 
     /// What the Panel Images window shows for place `i`: "2/3  name.jpg".
@@ -739,6 +842,37 @@ impl Theme {
         self.draw_place(g, i, x, y, w, h, round, false, None)
     }
 
+    /// Sees to the frames of the knobs' picture: read, and in the size the knobs need now. Frames of another
+    /// size stay in use until the new ones are there.
+    unsafe fn knob_frames(&self, g: &Gfx, path: &str, size: i32) {
+        let panel = &self.panels[KNOBS];
+        // As much as the largest shape needs, so that a change of the shape needs no reading.
+        let px = knobs::STRIP_R * 2.0 * g.scale();
+        let (has, need) = panel.pixels.borrow().as_ref().map_or((0, 0), |f| (f.less, smaller(f.full.0, f.full.1, px, px, size)));
+        // The standalone program reads on this very thread: only when the picture would look coarse.
+        let fits = has == need || (has < need && !crate::embed::loaded());
+        if has > 0 && (fits || panel.refused.get() == need) {
+            return;
+        }
+        match fetch(path, &panel.pending, Some((px, size))) {
+            // No room for all of its frames in the new size: the old ones are better.
+            Got::Ready(new) if has > 0 && new.cut.is_some() => panel.refused.set(need),
+            Got::Ready(new) => {
+                panel.bitmap.borrow_mut().clear();
+                panel.trouble.set(new.cut);
+                *panel.pixels.borrow_mut() = Some(new);
+                tell_news();
+            }
+            Got::Wait => {}
+            Got::Failed(_) if has > 0 => panel.refused.set(need),
+            Got::Failed(why) => {
+                panel.failed.set(true);
+                panel.trouble.set(Some(why));
+                tell_news();
+            }
+        }
+    }
+
     /// `grow`: the picture's size setting resizes the place itself about its centre (the handles).
     /// `cut`: the picture is cut to this outline, not to the place's rectangle (the knobs).
     #[allow(clippy::too_many_arguments)]
@@ -748,7 +882,8 @@ impl Theme {
             panel.shape.set(w / h);
         }
         let Some(path) = panel.paths.get(panel.current) else { return false };
-        if panel.failed.get() {
+        // An invisible picture in a knob is none: the knob then shows its value.
+        if panel.failed.get() || (cut.is_some() && panel.opacity == 0) {
             return false;
         }
         let fit = panel.fits.get(panel.current).copied().unwrap_or(DEFAULT_FIT);
@@ -759,18 +894,20 @@ impl Theme {
             (x, y, w, h, fit, round)
         };
         unsafe {
-            if panel.pixels.borrow().is_none() {
-                match fetch(path, &panel.pending) {
-                    Got::Ready(frames) => *panel.pixels.borrow_mut() = Some(frames),
-                    Got::Wait => return false,
-                    Got::Failed => {
-                        panel.failed.set(true);
-                        return false;
-                    }
+            let shared;
+            let frames = if cut.is_some() {
+                self.knob_frames(g, path, fit[2]);
+                std::cell::Ref::filter_map(panel.pixels.borrow(), |frames| frames.as_ref()).ok()
+            } else {
+                shared = self.store.get(path);
+                let frames = shared.frames();
+                if shared.failed() {
+                    panel.failed.set(true);
                 }
-            }
-            let frames = panel.pixels.borrow();
-            let Some(frames) = frames.as_ref() else { return false };
+                frames
+            };
+            let Some(frames) = frames else { return false };
+            let frames = &*frames;
             let shown = frames.at(now_ms());
             let mut bitmaps = panel.bitmap.borrow_mut();
             if cut.is_some() {
@@ -807,9 +944,7 @@ impl Theme {
             let (cx, cy) = (x + w / 2.0 + w * fit[0] as f32 / 100.0, y + h / 2.0 + h * fit[1] as f32 / 100.0);
             let dest = D2D_RECT_F { left: cx - dw / 2.0, top: cy - dh / 2.0, right: cx + dw / 2.0, bottom: cy + dh / 2.0 };
             if let Some(outline) = cut {
-                if panel.opacity > 0 {
-                    g.picture_in(outline, bitmap, [frames.frames[shown].as_ptr() as u64, (fit[3] as u64) << 32 | fit[4] as u32 as u64], &dest, panel.opacity as f32 / 100.0);
-                }
+                g.picture_in(outline, bitmap, [frames.frames[shown].as_ptr() as u64, (fit[3] as u64) << 32 | fit[4] as u32 as u64], &dest, panel.opacity as f32 / 100.0);
                 return true;
             }
             let rounded = round > 0.0 && g.clip_round(x, y, w, h, round);
@@ -1027,8 +1162,11 @@ unsafe fn wic_frame(wic: &IWICImagingFactory, decoder: &windows::Win32::Graphics
     converter.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)?;
     let (mut w, mut h) = (0u32, 0u32);
     converter.GetSize(&mut w, &mut h)?;
-    if w == 0 || h == 0 || w as u64 * h as u64 * 4 > budget() as u64 {
+    if w == 0 || h == 0 {
         return Err(windows::core::Error::empty());
+    }
+    if w as u64 * h as u64 * 4 > budget() as u64 {
+        return Err(too_large());
     }
     let mut pixels = zeroed(w as usize * h as usize * 4)?;
     converter.CopyPixels(std::ptr::null(), w * 4, &mut pixels)?;
@@ -1036,16 +1174,21 @@ unsafe fn wic_frame(wic: &IWICImagingFactory, decoder: &windows::Win32::Graphics
 }
 
 /// Reads the picture; of a moving GIF, all its frames, each put together to a whole picture.
-unsafe fn decode_frames(path: &str) -> Result<Frames> {
+/// `place`: how many pixels wide and high it is shown, and its size there in percent. The frames are then only kept
+/// as large as that needs. Without it they stay as they are in the file.
+unsafe fn decode_frames(path: &str, place: Option<(f32, i32)>) -> Result<Frames> {
+    let less_for = |w: u32, h: u32| place.map_or(1, |(px, size)| smaller(w, h, px, px, size));
     let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
     let decoder = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
     let count = decoder.GetFrameCount().unwrap_or(1) as usize;
     let gif = if count > 1 { std::fs::read(path).ok().and_then(|bytes| gif_layout(&bytes)) } else { None };
     let Some((w, h, parts)) = gif.filter(|(w, h, parts)| *w > 0 && *h > 0 && parts.len() == count) else {
         let (w, h, pixels) = wic_frame(&wic, &decoder, 0)?;
-        let mut out = Frames { w, h, frames: Vec::new(), delays: vec![0], total: 0, counted: 0 };
+        let less = less_for(w, h);
+        let pixels = if less > 1 { shrink(&pixels, w as usize, h as usize, less as usize)? } else { pixels };
+        let mut out = Frames { w: w / less, h: h / less, frames: Vec::new(), delays: vec![0], total: 0, counted: 0, full: (w, h), less, cut: None };
         if !take_room(&mut out, pixels.len()) {
-            return Err(windows::core::Error::empty());
+            return Err(no_room());
         }
         out.frames.push(pixels);
         return Ok(out);
@@ -1053,12 +1196,15 @@ unsafe fn decode_frames(path: &str) -> Result<Frames> {
     let (cw, ch) = (w as usize, h as usize);
     let size = cw * ch * 4;
     if size > budget() {
-        return Err(windows::core::Error::empty());
+        return Err(too_large());
     }
     let mut canvas = zeroed(size)?;
-    let mut out = Frames { w: w as u32, h: h as u32, frames: Vec::new(), delays: Vec::new(), total: 0, counted: 0 };
+    let less = less_for(w as u32, h as u32);
+    let mut out = Frames { w: w as u32 / less, h: h as u32 / less, frames: Vec::new(), delays: Vec::new(), total: 0, counted: 0, full: (w as u32, h as u32), less, cut: None };
+    let size = out.w as usize * out.h as usize * 4;
     for (i, part) in parts.iter().enumerate() {
         if (out.frames.len() + 1) * size > budget() {
+            out.cut = Some(Trouble::CutLarge);
             break;
         }
         let (fw, fh, pixels) = wic_frame(&wic, &decoder, i as u32)?;
@@ -1076,10 +1222,11 @@ unsafe fn decode_frames(path: &str) -> Result<Frames> {
             }
         }
         // No memory, or the total passed: the picture keeps the frames it has.
-        let Ok(whole) = copy_of(&canvas) else { break };
-        if !take_room(&mut out, size) {
+        let whole = if less > 1 { shrink(&canvas, cw, ch, less as usize) } else { copy_of(&canvas) };
+        let Some(whole) = whole.ok().filter(|_| take_room(&mut out, size)) else {
+            out.cut = Some(Trouble::CutRoom);
             break;
-        }
+        };
         out.frames.push(whole);
         out.delays.push(part.delay);
         out.total = out.total.saturating_add(part.delay);
@@ -1100,7 +1247,7 @@ unsafe fn decode_frames(path: &str) -> Result<Frames> {
         }
     }
     if out.frames.is_empty() {
-        return Err(windows::core::Error::empty());
+        return Err(if out.cut.is_some() { no_room() } else { windows::core::Error::empty() });
     }
     Ok(out)
 }

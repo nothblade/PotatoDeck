@@ -499,7 +499,13 @@ impl App {
 
     /// The settings window, when open, shows the free pictures as they are now.
     fn tell_layers(&self) {
-        unsafe { panelwin::set_layers(panelwin::LayerRows::of(&self.theme.layers)) };
+        unsafe { panelwin::set_layers(panelwin::LayerRows::of(&self.theme)) };
+    }
+
+    /// The settings window, when open, says which pictures are not shown or not whole.
+    fn tell_notes(&self) {
+        unsafe { panelwin::set_notes((0..panelwin::COUNT).map(|i| self.theme.note(i)).chain([self.theme.image_note()])) };
+        self.tell_layers();
     }
 
     /// The settings window, when open, shows place `panel` as it is now.
@@ -2258,11 +2264,14 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
     // Mouse positions are turned into the 1645x770 units everything is laid out in.
     let zoom = zoom_of(hwnd);
     let mouse = || ((lparam.0 & 0xFFFF) as i16 as f32 / zoom, (lparam.0 >> 16 & 0xFFFF) as i16 as f32 / zoom);
-    // The Esc key ends the moving of pictures. Its way up is not the host's either.
+    // The Esc key ends the moving of pictures. Its repeats and its way up are not the host's either.
     if wparam.0 == VK_ESCAPE.0 as usize {
         thread_local!(static ENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
         match msg {
+            // Bit 30: the same press, still held.
+            WM_KEYDOWN if lparam.0 >> 30 & 1 == 1 && ENDED.with(|e| e.get()) => return LRESULT(0),
             WM_KEYDOWN => {
+                ENDED.with(|e| e.set(false));
                 let ended = cell.try_borrow_mut().is_ok_and(|mut app| {
                     let on = app.theme.layers.on;
                     if on {
@@ -2399,7 +2408,13 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             let mut ps = PAINTSTRUCT::default();
             BeginPaint(hwnd, &mut ps);
             static LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            let drawn = cell.try_borrow_mut().ok().map(|mut app| app.paint());
+            let drawn = cell.try_borrow_mut().ok().map(|mut app| {
+                let drawn = app.paint();
+                if theme::news() {
+                    app.tell_notes();
+                }
+                drawn
+            });
             let _ = EndPaint(hwnd, &ps);
             match drawn {
                 // After a lost target one more frame is asked for at once, but only one: while the
