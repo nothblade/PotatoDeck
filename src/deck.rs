@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::draw::*;
 use crate::layout::*;
 use crate::vm::Vm;
-use crate::{apps, detail, embed, eq, host, menu, pace, panelwin, recorder, theme, valedit};
+use crate::{apps, detail, embed, eq, host, lamps, menu, pace, panelwin, recorder, theme, valedit};
 
 const TIMER: usize = 1;
 /// For testing the embedded edition only: with the environment variable PD_EMBED_TEST set, this message
@@ -178,6 +178,8 @@ struct App {
     // Header text, menu state, cassette recorder
     header: menu::Header,
     recorder: recorder::Recorder,
+    /// Which of the header's R and A boxes are lit.
+    lamps: lamps::Lamps,
     /// The open panels of detailed compressor, gate and denoiser values.
     details: detail::Details,
     /// Ctrl and Shift as the last mouse message reported them.
@@ -1067,6 +1069,8 @@ impl App {
             self.theme.draw_handle(g, cx, cy, half);
             g.unclip();
         }
+        // Before the apps: their texts and the lamps' letters go out in one group.
+        self.draw_lamps(g);
         self.apps.draw(g);
         g.texts();
         self.draw_meters(g);
@@ -1202,7 +1206,7 @@ impl App {
         if brand[1] {
             g.text("Potato", 128.0, 2.0, 96.0, 38.0, 23.0, SCRIPT | BOLD, 0xD9B278, LEFT);
         }
-        // The original lights these for remote clients; the API does not say how many there are, so they stay dark.
+        // Dark here: the lit ones are drawn over them, by `draw_lamps`.
         for k in 0..if brand[5] { 8 } else { 0 } {
             let (x, y) = (230.0 + 20.0 * (k % 4) as f32, 6.0 + 20.0 * (k / 4) as f32);
             g.rr_o(x + 0.5, y + 0.5, 16.0, 14.0, 4.0, 2.0, 0x10181F, 1.0);
@@ -1431,6 +1435,30 @@ impl App {
         }
     }
 
+    /// The header's R and A boxes that are lit, over the dark ones of `draw_frame`. On every frame and not
+    /// on the sheets: while the deck works the mixer, its own R changes several times a second.
+    fn draw_lamps(&self, g: &Gfx) {
+        if !self.theme.brand[5] {
+            return;
+        }
+        let lit = |x: f32, y: f32, w: f32, letter: &str, look: lamps::Lit| {
+            // The face is drawn over a picture too: it covers the dark letter.
+            let pictured = g.see_through(false);
+            g.rr(x + 1.0, y + 1.0, w - 2.0, 13.0, 4.0, look.fill, 1.0);
+            g.see_through(pictured);
+            g.rr_o(x + 0.5, y + 0.5, w - 1.0, 14.0, 4.0, 2.0, look.line, 1.0);
+            g.text(letter, x, y, w, 15.0, 12.0, BOLD, look.letter, CENTER);
+        };
+        for k in 0..8 {
+            if let Some(look) = self.lamps.remote(k) {
+                lit(230.0 + 20.0 * (k % 4) as f32, 6.0 + 20.0 * (k / 4) as f32, 17.0, "R", look);
+            }
+        }
+        if let Some(look) = self.lamps.audio() {
+            lit(315.0, 13.0, 16.0, "A", look);
+        }
+    }
+
     fn draw_meters(&self, g: &Gfx) {
         // Positions and sizes measured on the original.
         for i in 0..5 {
@@ -1641,6 +1669,7 @@ pub(crate) unsafe fn run() -> Result<()> {
         apps: apps::Apps::start(),
         header: menu::Header::default(),
         recorder: recorder::Recorder::new(),
+        lamps: lamps::Lamps::new(),
         details: detail::Details::default(),
         ctrl: false,
         shift: false,
@@ -2355,7 +2384,11 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             let shown = !embed::on() || IsWindowVisible(hwnd).as_bool();
             let shown = shown && !IsIconic(embed::top(hwnd)).as_bool();
             pace::awake(shown && awake);
-            if shown && (awake || changed) {
+            let settle = cell.try_borrow_mut().is_ok_and(|mut app| {
+                let seen = shown && awake && app.theme.brand[5];
+                app.lamps.beat(seen)
+            });
+            if shown && (awake || changed || settle) {
                 let _ = InvalidateRect(hwnd, None, false);
             }
         }
