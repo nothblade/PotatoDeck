@@ -328,7 +328,7 @@ enum Item {
 }
 /// The sections of that page: the tab's name, what it holds from top to bottom, and a note below.
 const TABS: [(&str, &[Item], &str); 7] = [
-    ("Text and outlines", &[Item::Colour(1), Item::Colour(0), Item::Slide(0), Item::Colour(11), Item::Btn(Hit::Toggle(0)), Item::Slide(4), Item::Slide(5)], "Text, the outlines of buttons and knobs, and the separator lines between the strips\nand beside the section titles. Lit buttons keep their own colours."),
+    ("Text and outlines", &[Item::Colour(1), Item::Colour(0), Item::Colour(102), Item::Slide(0), Item::Colour(11), Item::Btn(Hit::Toggle(0)), Item::Slide(4), Item::Slide(5)], "Text, the outlines of buttons and knobs, and the separator lines between the strips\nand beside the section titles. Lit buttons keep their own colours."),
     ("Faders", &[Item::Colour(2), Item::Colour(3), Item::Colour(4), Item::Shapes, Item::Btn(Hit::KnobValue)], "The Fader Gain sliders of every strip and bus."),
     ("Meters", &[Item::Colour(5), Item::Colour(6), Item::Colour(7), Item::Colour(8), Item::Colour(9), Item::Slide(1), Item::Slide(2), Item::Slide(6), Item::Btn(Hit::Style)], "Meter background 0 % = no background. Fall speed: how fast a meter drops when the sound stops."),
     ("Handles", &[Item::Colour(10), Item::Colour(23), Item::Slide(3), Item::Btn(Hit::Toggle(3)), Item::Btn(Hit::Surround(0)), Item::Btn(Hit::Surround(1)), Item::Btn(Hit::Surround(2))], "The small squares of the panels. Hidden handles still work when dragged."),
@@ -392,7 +392,7 @@ const LOOK_SET: [(usize, u32); 24] = [(OUTLINES, crate::draw::DIM), (TEXT_COLOUR
 /// Colour `n` of the "Colours and lines" row (-1 = none of the user's).
 fn look_colour(row: &Row, n: usize) -> i32 {
     match n {
-        knobs::COLOUR_FIRST.. => row.knob.arrows[(n - knobs::COLOUR_FIRST).min(1)].map_or(-1, |c| c as i32),
+        knobs::COLOUR_FIRST.. => row.knob.colour(n - knobs::COLOUR_FIRST).map_or(-1, |c| c as i32),
         0..=3 => row.fit[n + 1],
         4 => row.extra[0],
         5 => row.extra[1],
@@ -432,7 +432,8 @@ fn look_reset(n: usize) -> (usize, isize) {
 fn row_switch(n: usize) -> Option<Hit> {
     match n.checked_sub(knobs::COLOUR_FIRST)? {
         0 => Some(Hit::Surround(3)),
-        _ => Some(Hit::OutArrows),
+        1 => Some(Hit::OutArrows),
+        _ => None,
     }
 }
 

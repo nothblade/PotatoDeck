@@ -545,9 +545,9 @@ impl App {
                 Kind::Surround { .. } => (theme::HANDLES, 0),
                 Kind::Fader { .. } => (look, 1),
                 Kind::Limit { .. } => (look, 2),
-                // Buttons that light up, and the knobs: the lit colours.
+                // Buttons that light up: the lit colours. (The round knobs: outline, dot and number, section 0.)
                 // The HARDWARE OUT buttons: their arrows are set there too.
-                Kind::Toggle { .. } | Kind::Knob { .. } | Kind::Insert { .. } | Kind::DeviceOut { .. } => (look, 4),
+                Kind::Toggle { .. } | Kind::Insert { .. } | Kind::DeviceOut { .. } => (look, 4),
                 _ => (look, 0),
             };
         }

@@ -3,6 +3,12 @@
 What is new and what was fixed in each version, the newest first.
 To update, close Voicemeeter and run `update.bat`.
 
+## 1.4 - 2026-12-26
+
+New
+- A colour for the small dots inside the round knobs ("Colours and lines", "Text and outlines"). A middle
+  click on a round knob opens that page.
+
 ## 1.3 - 2026-12-25
 
 New

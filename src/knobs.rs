@@ -14,13 +14,15 @@ pub struct Look {
     pub value: bool,
     /// The arrows' colours (None = Voicemeeter's own): on the routing buttons, on the HARDWARE OUT buttons.
     pub arrows: [Option<u32>; 2],
+    /// The colour of the small dots inside the round knobs (None = Voicemeeter's own).
+    pub dots: Option<u32>,
     /// The arrows of the HARDWARE OUT buttons are drawn. (Those of the routing buttons: `Theme::arrows`.)
     pub out_arrows: bool,
 }
 
 impl Default for Look {
     fn default() -> Look {
-        Look { shape: Shape::Circle, value: true, arrows: [None; 2], out_arrows: true }
+        Look { shape: Shape::Circle, value: true, arrows: [None; 2], dots: None, out_arrows: true }
     }
 }
 
@@ -30,17 +32,18 @@ pub const SHAPE: usize = 120;
 /// Shows or hides the value over the picture / the arrows of the HARDWARE OUT buttons.
 pub const VALUE: usize = 121;
 pub const OUT_ARROWS: usize = 122;
-/// The colour of the arrows: ARROW_FIRST + 0 (routing buttons) or + 1 (HARDWARE OUT), lparam = 0xRRGGBB.
+/// The colours: ARROW_FIRST + 0 (arrows of the routing buttons), + 1 (of HARDWARE OUT) or + 2 (dots of the
+/// round knobs), lparam = 0xRRGGBB.
 pub const ARROW_FIRST: usize = 123;
-/// One of these two colours back to Voicemeeter's: lparam = 0, 1.
-pub const ARROW_RESET: usize = 125;
+/// One of these colours back to Voicemeeter's: lparam = 0, 1, 2.
+pub const ARROW_RESET: usize = 126;
 
-/// The two colours count as numbers 100 and 101 among the colours of the settings window.
+/// These colours count as numbers 100 to 102 among the colours of the settings window.
 pub const COLOUR_FIRST: usize = 100;
 /// Their names there, and what they are without a colour of the user's.
-pub const COLOURS: [(&str, &str); 2] = [("Arrows on A1-B3", "as the button"), ("Arrows, HARDWARE OUT", "Voicemeeter's own")];
+pub const COLOURS: [(&str, &str); 3] = [("Arrows on A1-B3", "as the button"), ("Arrows, HARDWARE OUT", "Voicemeeter's own"), ("Dots inside the round knobs", "Voicemeeter's own")];
 /// The colour their dialog starts with when none is set.
-pub const COLOUR_START: [u32; 2] = [crate::draw::DIM, 0xB8C4CE];
+pub const COLOUR_START: [u32; 3] = [crate::draw::DIM, 0xB8C4CE, 0xD0D6DC];
 
 impl Look {
     /// One line of the settings file. False when it is not about any of this.
@@ -52,6 +55,7 @@ impl Look {
             "out_arrows" => self.out_arrows = value != "hidden",
             "route_arrow_colour" => self.arrows[0] = colour(value),
             "out_arrow_colour" => self.arrows[1] = colour(value),
+            "knob_dot_colour" => self.dots = colour(value),
             _ => return false,
         }
         true
@@ -60,7 +64,16 @@ impl Look {
     pub fn lines(&self) -> String {
         let hex = |c: Option<u32>| c.map(|c| format!("{c:06X}")).unwrap_or_default();
         let shown = |on: bool| if on { "shown" } else { "hidden" };
-        format!("knob_shape={}\nknob_value={}\nout_arrows={}\nroute_arrow_colour={}\nout_arrow_colour={}\n", self.shape.key(), shown(self.value), shown(self.out_arrows), hex(self.arrows[0]), hex(self.arrows[1]))
+        format!("knob_shape={}\nknob_value={}\nout_arrows={}\nroute_arrow_colour={}\nout_arrow_colour={}\nknob_dot_colour={}\n", self.shape.key(), shown(self.value), shown(self.out_arrows), hex(self.arrows[0]), hex(self.arrows[1]), hex(self.dots))
+    }
+
+    /// Colour `n` of `COLOURS`.
+    pub fn colour(&self, n: usize) -> Option<u32> {
+        self.arrows.get(n).copied().unwrap_or(self.dots)
+    }
+
+    fn colour_mut(&mut self, n: usize) -> &mut Option<u32> {
+        self.arrows.get_mut(n).unwrap_or(&mut self.dots)
     }
 
     /// An action of the settings window.
@@ -70,8 +83,8 @@ impl Look {
             SHAPE => self.shape = Shape::ALL.get(n).copied().unwrap_or_default(),
             VALUE => self.value = !self.value,
             OUT_ARROWS => self.out_arrows = !self.out_arrows,
-            ARROW_RESET => self.arrows[n.min(1)] = None,
-            a if (ARROW_FIRST..ARROW_FIRST + 2).contains(&a) => self.arrows[a - ARROW_FIRST] = Some(value as u32 & 0xFF_FFFF),
+            ARROW_RESET => *self.colour_mut(n) = None,
+            a if (ARROW_FIRST..ARROW_RESET).contains(&a) => *self.colour_mut(a - ARROW_FIRST) = Some(value as u32 & 0xFF_FFFF),
             _ => {}
         }
     }
@@ -281,7 +294,7 @@ mod tests {
     #[test]
     fn settings_come_back_as_they_were_written() {
         for shape in Shape::ALL {
-            let look = Look { shape, value: false, arrows: [Some(0x12AB00), None], out_arrows: false };
+            let look = Look { shape, value: false, arrows: [Some(0x12AB00), None], dots: Some(0x00FF7F), out_arrows: false };
             let mut back = Look::default();
             for line in look.lines().lines() {
                 let (key, value) = line.split_once('=').unwrap();
@@ -290,11 +303,24 @@ mod tests {
             assert_eq!(back, look);
         }
         let mut look = Look::default();
-        for (key, value) in [("knob_shape", "star"), ("knob_value", ""), ("out_arrows", "x"), ("route_arrow_colour", "FFFFFFFF"), ("out_arrow_colour", "zz")] {
+        for (key, value) in [("knob_shape", "star"), ("knob_value", ""), ("out_arrows", "x"), ("route_arrow_colour", "FFFFFFFF"), ("out_arrow_colour", "zz"), ("knob_dot_colour", "")] {
             assert!(look.read(key, value));
         }
         assert_eq!(look, Look::default());
         assert!(!look.read("panel1", "x"));
+    }
+
+    #[test]
+    fn each_colour_is_set_and_reset_alone() {
+        for k in 0..COLOURS.len() {
+            let mut look = Look::default();
+            look.change(ARROW_FIRST + k, 0x123456);
+            for other in 0..COLOURS.len() {
+                assert_eq!(look.colour(other), (other == k).then_some(0x123456));
+            }
+            look.change(ARROW_RESET, k as isize);
+            assert_eq!(look, Look::default());
+        }
     }
 
     #[test]

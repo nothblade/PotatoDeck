@@ -909,23 +909,24 @@ pub fn knob(g: &Gfx, wd: &Widget, v: f32, min: f32, max: f32, def: f32, style: K
     let t = ((v - min) / (max - min)).clamp(0.0, 1.0);
     // The dot runs clockwise from lower left, over the top, to lower right.
     let ang = (135.0 + 270.0 * t).to_radians();
+    let dot = g.knob_look().dots;
     match style {
         KnobStyle::Small => {
             // 40 px across, 2.5 px ring, value centred inside.
             g.ellipse_o(cx, cy, r - 1.25, r - 1.25, 2.5, if moved { GREEN } else { RING }, 1.0);
             g.text(&num(v), cx - r + 0.5, cy - 8.0, r * 2.0, 16.0, 12.0, CT, if moved { GREEN } else { 0x5B7A96 }, CENTER);
-            g.circ(cx + ang.cos() * (r - 8.0), cy + ang.sin() * (r - 8.0), 2.7, 0xD0D6DC, 1.0);
+            g.circ(cx + ang.cos() * (r - 8.0), cy + ang.sin() * (r - 8.0), 2.7, dot.unwrap_or(0xD0D6DC), 1.0);
         }
         KnobStyle::Eq(dx, dy) => {
             g.ellipse_o(cx, cy, r - 1.5, r - 1.5, 3.0, if moved { GREEN } else { RING }, 1.0);
-            g.circ(cx + ang.cos() * (r - 8.0), cy + ang.sin() * (r - 8.0), 3.0, 0xD8DEE4, 1.0);
+            g.circ(cx + ang.cos() * (r - 8.0), cy + ang.sin() * (r - 8.0), 3.0, dot.unwrap_or(0xD8DEE4), 1.0);
             // The original writes a boosted band in red and a cut one in green.
             let color = if v > 0.05 { RED } else if v < -0.05 { GREEN } else { DIM };
             g.text_sx(&format!("{v:.1}"), cx + dx - 25.0, cy + dy - 13.0, 50.0, 26.0, 22.0, 0, color, CENTER, 0.70);
         }
         KnobStyle::Tiny => {
             g.ellipse_o(cx, cy, r - 0.6, r - 0.6, 1.2, if moved { GREEN } else { 0x3F5365 }, 1.0);
-            g.circ(cx + ang.cos() * (r - 4.5), cy + ang.sin() * (r - 4.5), 1.4, 0xD0D6DC, 1.0);
+            g.circ(cx + ang.cos() * (r - 4.5), cy + ang.sin() * (r - 4.5), 1.4, dot.unwrap_or(0xD0D6DC), 1.0);
         }
     }
 }
