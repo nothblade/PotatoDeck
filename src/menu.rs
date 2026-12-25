@@ -13,10 +13,10 @@
 //!    are on now cannot be read from outside, so they are marked "(on/off)" and carry no tick.
 
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Controls::Dialogs::{
-    ChooseColorW, GetOpenFileNameW, GetSaveFileNameW, CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -551,22 +551,6 @@ pub const SETTINGS_FILTER: &str = "Voicemeeter settings (*.xml)\0*.xml\0All file
 
 pub fn settings_dir() -> String {
     std::env::var("USERPROFILE").map(|home| format!(r"{home}\Documents\Voicemeeter")).unwrap_or_default()
-}
-
-/// The Windows colour dialog, starting at `start` (0xRRGGBB). None when cancelled.
-pub unsafe fn color_dialog(hwnd: HWND, start: u32) -> Option<u32> {
-    // The dialog's 16 custom boxes, kept while the program runs.
-    static mut CUSTOM: [COLORREF; 16] = [COLORREF(0x00FF_FFFF); 16];
-    let swap = |c: u32| (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16 & 0xFF);
-    let mut cc = CHOOSECOLORW {
-        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-        hwndOwner: crate::embed::top(hwnd),
-        rgbResult: COLORREF(swap(start)),
-        lpCustColors: std::ptr::addr_of_mut!(CUSTOM) as *mut COLORREF,
-        Flags: CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR,
-        ..Default::default()
-    };
-    ChooseColorW(&mut cc).as_bool().then(|| swap(cc.rgbResult.0))
 }
 
 /// A file dialog. `filter` is pairs of caption and pattern, each ended by `\0`.

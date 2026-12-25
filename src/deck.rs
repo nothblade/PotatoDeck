@@ -2093,18 +2093,10 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
                         }
                     }
                 }
+                // Both are at the top of the settings' first section.
                 menu::Done::PickOutlines | menu::Done::PickText => {
-                    let outlines = done == menu::Done::PickOutlines;
-                    let now = cell.try_borrow().ok().and_then(|app| if outlines { app.theme.outlines } else { app.theme.text });
-                    if let Some(color) = menu::color_dialog(hwnd, now.unwrap_or(if outlines { 0x5F7889 } else { 0xFFFFFF })) {
-                        if let Ok(mut app) = cell.try_borrow_mut() {
-                            if outlines {
-                                app.theme.outlines = Some(color);
-                            } else {
-                                app.theme.text = Some(color);
-                            }
-                            app.theme.save();
-                        }
+                    if let Some(rows) = cell.try_borrow().ok().map(|app| panelwin::Row::all(&app.theme)) {
+                        panelwin::open_at(hwnd, &rows, panelwin::LOOK, 0);
                     }
                 }
                 menu::Done::Panels => {

@@ -353,6 +353,7 @@ impl Theme {
     pub fn load() -> Theme {
         let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, opacity: 100, bitmap: RefCell::new(Vec::new()), pixels: RefCell::new(None), pending: RefCell::new(None), failed: Cell::new(false), less: Cell::new(1), shape: Cell::new(0.0) }), knob: knobs::Look::default(), lines: 100, bright: 100, opacity: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, image: None, width: W as i32, width_saved: false, frames: RefCell::new(None), pending: RefCell::new(None), bitmap: RefCell::new(Vec::new()), failed: Cell::new(false) };
         let text = read_config();
+        crate::colours::set_used("");
         for line in text.lines() {
             match line.split_once('=') {
                 Some(("image", path)) if !path.trim().is_empty() => theme.image = Some(path.trim().to_string()),
@@ -386,6 +387,8 @@ impl Theme {
                         theme.brand = [false, false, false, false, false, true];
                     }
                 }
+                // The colour window's row of colours used last.
+                Some(("colours_used", c)) => crate::colours::set_used(c),
                 Some(("panel_marks", c)) => theme.marks = u32::from_str_radix(c.trim(), 16).ok(),
                 Some(("route_arrows", c)) => theme.arrows = c.trim() != "hidden",
                 Some(("surround_parts", c)) => {
@@ -495,6 +498,10 @@ impl Theme {
     }
 
     pub fn save(&self) {
+        // A colour that is only being tried in the colour window is not written.
+        if crate::colours::trying() {
+            return;
+        }
         if KEEP_FILE.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -504,6 +511,7 @@ impl Theme {
             text += &format!("header_parts={}\n", self.brand.iter().map(|b| if *b { '1' } else { '0' }).collect::<String>());
             text += &format!("surround_parts={}\n", self.surround.iter().map(|b| if *b { '1' } else { '0' }).collect::<String>());
             text += &format!("panel_marks={}\n", hex(self.marks));
+            text += &format!("colours_used={}\n", crate::colours::used_text());
             text += &format!("route_arrows={}\n", if self.arrows { "shown" } else { "hidden" });
             text += &format!("meter_fall={}\n", self.meter_fall);
             text += &format!("sleep_after={}\n", self.sleep_after);
