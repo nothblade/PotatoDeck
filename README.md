@@ -43,6 +43,8 @@ Voicemeeter starts with Windows, it starts with its original interface; close it
   Gate or Denoiser: their detailed values. On a fader: type its value (at its bottom end: the name). On
   VBAN: the chat room. On the cassette: the recorder options.
 - Drag in a level meter to set its limiter, double click to switch it off.
+- The small **i** at the top left of an input appears while a program uses the Voicemeeter insert driver, or
+  the insert is on: a click switches the insert of that input on and off.
 - **SEL** on a master bus turns the input faders to that bus's own mix; Ctrl+click selects several.
 - The **Menu** button opens Voicemeeter's own menu, with PotatoDeck's entries added.
 - **Menu - PotatoDeck settings...** opens the settings window. A middle click on any part of the

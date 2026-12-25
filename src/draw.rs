@@ -971,6 +971,20 @@ pub fn toggle(g: &Gfx, wd: &Widget, v: f32, label: &str, style: Tog, color: u32)
     }
 }
 
+/// The "i" and the arrow of the virtual insert, light blue while the insert is on.
+pub fn insert_button(g: &Gfx, wd: &Widget, on: bool) {
+    let c = if on { CYAN } else { g.ink(DIM) };
+    let (x, y) = (wd.x + 1.0, wd.y + 4.0);
+    // It is no panel: a dark colour of the user's is drawn over a picture, too.
+    let was = g.see_through(false);
+    g.fill(x + 2.0, y, 3.0, 2.0, c, 1.0);
+    g.fill(x + 1.0, y + 3.0, 4.0, 1.0, c, 1.0);
+    g.fill(x + 2.0, y + 4.0, 3.0, 4.0, c, 1.0);
+    g.fill(x + 1.0, y + 8.0, 5.0, 1.0, c, 1.0);
+    g.poly(&[(x + 9.0, y - 0.5), (x + 9.0, y + 9.5), (x + 15.0, y + 4.5)], c, 1.0);
+    g.see_through(was);
+}
+
 const PAD_DARK: u32 = 0x122029;
 const PAD_BAND: u32 = 0x202D35;
 /// How far the lighter band of a panel leans left per pixel of height.

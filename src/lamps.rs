@@ -2,19 +2,16 @@
 //!
 //! The original lights an R for every connected Remote API program and the A for programs connected to
 //! its audio callback. No Remote API parameter tells either, but the original takes both from named
-//! shared memory that its clients open too, and the deck looks at the same words there. The memory is
-//! opened for reading only, and closed again after each look: nothing of the original is asked, waited
-//! for or made to paint, and it does not matter how or whether it draws. Memory that is missing or not
-//! laid out as expected leaves the boxes dark.
+//! shared memory that its clients open too, and the deck looks at the same words there (see `shared`).
+//! Nothing of the original is asked, waited for or made to paint, and it does not matter how or whether
+//! it draws. Memory that is missing or not laid out as expected leaves the boxes dark.
 
 use std::time::{Duration, Instant};
 
-use windows::core::HSTRING;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS};
 
 use crate::embed;
+use crate::shared::{self, View, CLIENT};
 
 /// The time between two looks (the original compares its lamps as often).
 const EVERY: Duration = Duration::from_millis(250);
@@ -39,10 +36,6 @@ const AUDIO: [&str; 3] = [
     "VBVMCClientV2{D0E6B71F-8B6F-4cbc-8528-BCA32B887869}",
     "VBVMCClientV2{7AA1489A-9DF2-47c3-928F-8E8A907F0575}",
 ];
-const AUDIO_BYTES: usize = 0x280;
-const AUDIO_MARK: u32 = 0xFE25_D632;
-/// Not 0 while a client is connected.
-const AUDIO_CLIENT: usize = 0x64;
 
 /// The original's colours for a lit box: outline and letter, and the face behind the letter.
 const LIT: u32 = 0x68E6FA;
@@ -103,59 +96,14 @@ fn working(before: Option<(u8, [u32; 8])>, now: (u8, [u32; 8])) -> u8 {
     (0..8).filter(|k| before.1[*k] != now.1[*k]).fold(0, |mask, k| mask | 1 << k) & before.0 & now.0
 }
 
-/// Shared memory of another program, for reading.
-struct View(HANDLE, *const u8, usize);
-
-impl View {
-    fn open(name: &str, bytes: usize) -> windows::core::Result<View> {
-        unsafe {
-            let map = OpenFileMappingW(FILE_MAP_READ.0, false, &HSTRING::from(name))?;
-            let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, bytes);
-            if view.Value.is_null() {
-                let error = windows::core::Error::from_win32();
-                let _ = CloseHandle(map);
-                return Err(error);
-            }
-            Ok(View(map, view.Value as *const u8, bytes))
-        }
-    }
-
-    fn word(&self, at: usize) -> u32 {
-        assert!(at + 4 <= self.2 && at % 4 == 0);
-        unsafe { std::ptr::read_volatile(self.1.add(at) as *const u32) }
-    }
-}
-
-impl Drop for View {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.1 as *mut _ });
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
-/// Whether an audio callback program is connected to the memory of this name.
-fn audio_client(name: &str) -> bool {
-    View::open(name, AUDIO_BYTES).is_ok_and(|v| v.word(0) == AUDIO_MARK && v.word(AUDIO_CLIENT) != 0)
-}
-
-/// Whether a program is connected to the mixer's input insert now. It looks at that moment, in some
-/// microseconds: for a few calls a second, not for every frame. False too when it cannot be known.
-#[allow(dead_code)] // for the insert button
-pub fn insert_connected() -> bool {
-    prefix().is_some_and(|p| audio_client(&format!("{p}{}", AUDIO[0])))
-}
-
 /// What stands before the names. None: nothing is looked at.
 /// A test (PD_EMBED_TEST) reads its own memory, named with PD_LAMP_MAPS before, never a running mixer's;
 /// and so does nobody inside a host that is not the mixer.
 fn prefix() -> Option<String> {
-    if embed::testing() || cfg!(test) {
+    if shared::testing() {
         return std::env::var("PD_LAMP_MAPS").ok().filter(|p| !p.is_empty());
     }
-    let mixer = !embed::loaded() || unsafe { embed::measured_host() };
-    (mixer && std::env::var_os("PD_NO_LINK").is_none()).then(String::new)
+    shared::live().then(String::new)
 }
 
 pub struct Lamps {
@@ -207,7 +155,7 @@ impl Lamps {
         self.state = State {
             connected: found.map_or(0, |f| f.0),
             working: found.map_or(0, |f| working(self.before, f)),
-            audio: audio.iter().any(|name| audio_client(name)),
+            audio: audio.iter().any(|name| shared::client(name) == Some(true)),
         };
         self.before = found;
         if let Some(check) = &mut self.check {
@@ -252,8 +200,8 @@ impl Check {
         };
         text += &format!(", connected {:08b} working {:08b}, A {}", state.connected, state.working, state.audio);
         for name in audio {
-            text += &match View::open(name, AUDIO_BYTES) {
-                Ok(v) => format!(" [{:#x} {}]", v.word(0), v.word(AUDIO_CLIENT)),
+            text += &match View::open(name, CLIENT + 4) {
+                Ok(v) => format!(" [{:#x} {}]", v.word(0), v.word(CLIENT)),
                 Err(error) => format!(" [not opened ({:#x})]", error.code().0),
             };
         }
@@ -340,10 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_memory_is_not_opened() {
-        assert!(View::open("PotatoDeck test: no such memory", 0x1000).is_err());
-        assert!(!audio_client("PotatoDeck test: no such memory"));
-        // A test never looks at the mixer's own memory.
-        assert!(prefix().is_none() && !insert_connected());
+    fn a_test_has_its_own_memory() {
+        assert!(prefix().is_none());
     }
 }

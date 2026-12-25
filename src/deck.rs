@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::draw::*;
 use crate::layout::*;
 use crate::vm::Vm;
-use crate::{apps, detail, embed, eq, host, lamps, menu, pace, panelwin, recorder, theme, valedit};
+use crate::{apps, detail, embed, eq, host, insert, lamps, menu, pace, panelwin, recorder, theme, valedit};
 
 const TIMER: usize = 1;
 /// For testing the embedded edition only: with the environment variable PD_EMBED_TEST set, this message
@@ -193,6 +193,8 @@ struct App {
     bus_label: [String; 8],
     /// The limiter type of each input strip and each physical bus: true = the second one (green).
     limit_type: [bool; 13],
+    /// The virtual insert of each input strip.
+    inserts: insert::Inserts,
     /// A click to pass on when the button is released, and one that waits for the link.
     held: Option<Held>,
     waiting: Option<After>,
@@ -384,6 +386,17 @@ impl App {
             self.out_device = vm.get_string("Bus[0].device.name");
             self.out_rate = vm.get(&CString::new("Bus[0].device.sr").unwrap_or_default()).unwrap_or(0.0);
             self.header.refresh(&vm, &self.out_device, self.out_rate);
+            // Not during a drag, which has no time to spare.
+            if !self.dragging() {
+                if self.inserts.read(&vm) {
+                    CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.strings_due = self.inserts.unread();
+            }
+        }
+        // A program began or ceased to use the insert driver: looked at twice a second.
+        if self.ticks % 15 == 7 && !self.dragging() && self.inserts.look() {
+            CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         // How several selected sub-mixes move together: set in the original's System Settings at any time.
         if self.ticks % 4 == 2 {
@@ -519,7 +532,7 @@ impl App {
                 Kind::Fader { .. } => (look, 1),
                 Kind::Limit { .. } => (look, 2),
                 // Buttons that light up, and the knobs: the lit colours.
-                Kind::Toggle { .. } | Kind::Knob { .. } => (look, 4),
+                Kind::Toggle { .. } | Kind::Knob { .. } | Kind::Insert { .. } => (look, 4),
                 _ => (look, 0),
             };
         }
@@ -540,8 +553,11 @@ impl App {
     }
 
     /// The equalizer and panner of the first virtual input exist only in its second view;
-    /// in the first view the application list fills that place.
+    /// in the first view the application list fills that place. The insert buttons come and go, whatever the view.
     fn hidden(&self, w: &Widget) -> bool {
+        if let Kind::Insert { strip } = w.kind {
+            return !self.inserts.shown(strip);
+        }
         self.apps.place == apps::Place::Top && w.x >= VIRT_COLUMN.0 && w.x + w.w <= VIRT_COLUMN.1 && w.y >= 105.0 && w.y < 345.0
     }
 
@@ -558,8 +574,9 @@ impl App {
         if self.barred(x, y) {
             return if y < HEADER_H && self.hit(x, y).is_none() { After::MoveWindow { x, y } } else { After::Nothing };
         }
-        // The application list takes its own clicks.
-        if self.apps.down(x, y) {
+        // The application list takes its own clicks, but for the insert button at its top edge.
+        let inserted = self.hit(x, y).is_some_and(|i| matches!(self.widgets[i].kind, Kind::Insert { .. }));
+        if !inserted && self.apps.down(x, y) {
             return After::Capture;
         }
         // So do the open panels of detailed values.
@@ -658,6 +675,7 @@ impl App {
             }
             // The original opens its dialog over its own window at these places (measured).
             Kind::DeviceOut { bus } => return After::Device { target: format!("Bus[{bus}]"), output: true, x: wd.x + wd.w / 2.0, y: wd.y + wd.h / 2.0, at: (1041, 42) },
+            Kind::Insert { strip } => self.inserts.switch(strip, self.vm.as_ref()),
             Kind::DeviceIn { strip } => {
                 return After::Device { target: format!("Strip[{strip}]"), output: false, x: wd.x + 57.0, y: wd.y + 31.0, at: (wd.x as i32, 98) }
             }
@@ -1410,6 +1428,7 @@ impl App {
                 Kind::DeviceOut { bus } => device_out(g, wd, *bus),
                 // Drawn over the meters, by `draw_limits`.
                 Kind::DeviceIn { .. } | Kind::Limit { .. } => {}
+                Kind::Insert { strip } => insert_button(g, wd, self.inserts.on(*strip)),
                 Kind::Win(button) => win_button(g, wd, *button),
             }
         }
@@ -1678,6 +1697,7 @@ pub(crate) unsafe fn run() -> Result<()> {
         relative: false,
         bus_label: Default::default(),
         limit_type: [false; 13],
+        inserts: insert::Inserts::default(),
         held: None,
         waiting: None,
         tape: None,
