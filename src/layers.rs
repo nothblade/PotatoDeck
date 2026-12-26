@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 use crate::draw::{Gfx, BOLD, CENTER, LEFT};
 use crate::layout::{GREEN, H, W};
-use crate::theme::{bitmap_of, fetch, now_ms, tell_news, zeroed, Decoding, Frames, Got, Trouble};
+use crate::theme::{bitmap_of, copy_of, cut_background, fetch, now_ms, tell_news, zeroed, Decoding, Frames, Got, Trouble};
 
 /// So many free pictures at most.
 pub const LIMIT: usize = 10;
@@ -22,6 +22,8 @@ pub const LIMIT: usize = 10;
 pub const SIZE_MIN: i32 = 5;
 pub const SIZE_MAX: i32 = 300;
 pub const SIZE_NEW: i32 = 40;
+/// How much "Remove background" cuts when a background colour is chosen while it is off.
+pub const CUT_NEW: i32 = 20;
 /// So much of a picture stays inside the window, so that it can always be taken hold of again.
 const REACH: f32 = 40.0;
 /// Half the side of a corner handle, and half of the area that takes hold of it.
@@ -44,13 +46,17 @@ pub fn name_of(path: &str) -> String {
     std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
 }
 
+/// How a picture's background is removed: 0 (not) to 100, and its colour (0xRRGGBB, or -1 = the colour of the
+/// picture's top left corner). See `theme::cut_background`.
+pub type Cut = (i32, i32);
+
 /// A picture file, decoded once, with its bitmaps for the current render target.
 pub struct Shared {
     path: String,
     frames: RefCell<Option<Frames>>,
     pending: RefCell<Option<Decoding>>,
-    /// Each made when first drawn: the frame, and how many times its size was halved.
-    bitmaps: RefCell<HashMap<(usize, u8), ID2D1Bitmap>>,
+    /// Each made when first drawn: the frame, how many times its size was halved, and its background's cut.
+    bitmaps: RefCell<HashMap<(usize, u8, Cut), ID2D1Bitmap>>,
     /// The file could not be read: do not try again on every frame.
     failed: Cell<bool>,
     trouble: Cell<Option<Trouble>>,
@@ -98,26 +104,40 @@ impl Shared {
     /// The frame to show now, as a bitmap, and the number that tells its pixels from others (see
     /// `Gfx::picture`). `width`: the pixels it will take on the screen; a much larger picture is halved
     /// until it is near that, as drawing it so much smaller would leave pixels out. None = as it is.
-    pub fn bitmap(&self, g: &Gfx, width: Option<f32>) -> Option<(ID2D1Bitmap, [u64; 2])> {
+    pub fn bitmap(&self, g: &Gfx, width: Option<f32>, cut: Cut) -> Option<(ID2D1Bitmap, [u64; 2])> {
         self.ready()?;
         let frames = self.frames.borrow();
         let frames = frames.as_ref()?;
         let shown = frames.at(now_ms());
         let source = frames.frames.get(shown)?;
         let halved = width.map_or(0, |width| halvings(frames.w, frames.h, width));
-        let id = [source.as_ptr() as u64, halved as u64];
+        // Without a cut the colour does not matter.
+        let cut = if cut.0 > 0 { cut } else { (0, -1) };
+        let id = [source.as_ptr() as u64, halved as u64 | (cut.0 as u64) << 8 | (cut.1 as u32 as u64) << 32];
         let mut bitmaps = self.bitmaps.borrow_mut();
-        if let Some(bitmap) = bitmaps.get(&(shown, halved)) {
+        if let Some(bitmap) = bitmaps.get(&(shown, halved, cut)) {
             return Some((bitmap.clone(), id));
         }
         let made = (0..halved).try_fold((None::<Vec<u8>>, frames.w, frames.h), |(px, w, h), _| {
             let less = half(px.as_deref().unwrap_or(source), w as usize, h as usize)?;
             Some((Some(less), w / 2, h / 2))
         });
+        // The background goes after the halving: there is much less to look through then.
+        let made = made.and_then(|(px, w, h)| {
+            if cut.0 <= 0 {
+                return Some((px, w, h));
+            }
+            let mut px = match px {
+                Some(px) => px,
+                None => copy_of(source).ok()?,
+            };
+            cut_background(&mut px, w as usize, h as usize, cut.0, cut.1);
+            Some((Some(px), w, h))
+        });
         let bitmap = made.and_then(|(px, w, h)| unsafe { bitmap_of(g, w, h, px.as_deref().unwrap_or(source)) }.ok());
         match bitmap {
             Some(bitmap) => {
-                bitmaps.insert((shown, halved), bitmap.clone());
+                bitmaps.insert((shown, halved, cut), bitmap.clone());
                 Some((bitmap, id))
             }
             None => {
@@ -186,6 +206,13 @@ impl Store {
         }
     }
 
+    /// Lets go of the bitmaps of `path`: another cut is wanted.
+    pub fn forget(&self, path: &str) {
+        for p in self.0.borrow().iter().filter(|p| p.path == path) {
+            p.bitmaps.borrow_mut().clear();
+        }
+    }
+
     /// Why the picture of `path` is not shown, or not whole. None as well when it was not needed yet.
     pub fn trouble(&self, path: &str) -> Option<Trouble> {
         self.0.borrow().iter().find(|p| p.path == path)?.trouble.get()
@@ -211,13 +238,14 @@ pub struct Layer {
     /// 0 = invisible, 100 = solid.
     pub opacity: u8,
     pub shown: bool,
+    pub cut: Cut,
     /// The picture's own width and height, once known.
     shape: Cell<(f32, f32)>,
 }
 
 impl Layer {
     fn new(path: String) -> Layer {
-        Layer { path, x: W / 2.0, y: H / 2.0, size: SIZE_NEW as f32, opacity: 100, shown: true, shape: Cell::new((1.0, 1.0)) }
+        Layer { path, x: W / 2.0, y: H / 2.0, size: SIZE_NEW as f32, opacity: 100, shown: true, cut: (0, -1), shape: Cell::new((1.0, 1.0)) }
     }
 
     /// Where it is drawn: never quite outside the window.
@@ -244,7 +272,7 @@ impl Layer {
         let Some(shape) = picture.ready() else { return false };
         self.shape.set(shape);
         let (x, y, w, h) = self.rect();
-        let Some((bitmap, id)) = picture.bitmap(g, Some(w * g.scale())) else { return false };
+        let Some((bitmap, id)) = picture.bitmap(g, Some(w * g.scale()), self.cut) else { return false };
         g.picture(&bitmap, id, &D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, self.opacity as f32 / 100.0, None);
         true
     }
@@ -293,7 +321,7 @@ pub struct Layers {
 }
 
 impl Layers {
-    /// From the settings file: path*x*y*size*opacity*shown, separated by |.
+    /// From the settings file: path*x*y*size*opacity*shown*cut*colour, separated by |.
     pub fn parse(text: &str) -> Layers {
         let mut out = Layers::default();
         for entry in text.split('|').map(str::trim).filter(|s| !s.is_empty()).take(LIMIT) {
@@ -308,6 +336,7 @@ impl Layers {
             layer.size = number(layer.size, SIZE_MIN as f32, SIZE_MAX as f32);
             layer.opacity = number(100.0, 0.0, 100.0) as u8;
             layer.shown = number(1.0, 0.0, 1.0) > 0.5;
+            layer.cut = (number(0.0, 0.0, 100.0) as i32, number(-1.0, -1.0, 0xFF_FFFF as f32) as i32);
             out.list.push(layer);
         }
         out.at = out.list.len().saturating_sub(1);
@@ -315,7 +344,7 @@ impl Layers {
     }
 
     pub fn text(&self) -> String {
-        let all: Vec<String> = self.list.iter().map(|l| format!("{}*{:.1}*{:.1}*{:.2}*{}*{}", l.path, l.x, l.y, l.size, l.opacity, l.shown as u8)).collect();
+        let all: Vec<String> = self.list.iter().map(|l| format!("{}*{:.1}*{:.1}*{:.2}*{}*{}*{}*{}", l.path, l.x, l.y, l.size, l.opacity, l.shown as u8, l.cut.0, l.cut.1)).collect();
         all.join("|")
     }
 
@@ -532,10 +561,14 @@ mod tests {
         all.list[0].size = 33.333;
         all.list[1].opacity = 7;
         all.list[1].shown = false;
+        (all.list[0].cut, all.list[1].cut) = ((35, 0xFF_FFFF), (100, -1));
         let text = all.text();
         let again = Layers::parse(&text);
         assert_eq!(again.text(), text);
         assert!(!again.on && again.list.len() == 2 && !again.list[1].shown && again.list[1].opacity == 7);
+        assert_eq!((again.list[0].cut, again.list[1].cut), ((35, 0xFF_FFFF), (100, -1)));
+        // A file of an older version: nothing is cut.
+        assert_eq!(Layers::parse(r"C:\a.png*800*400*40*100*1").list[0].cut, (0, -1));
     }
 
     #[test]

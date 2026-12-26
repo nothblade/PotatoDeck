@@ -3,6 +3,15 @@
 What is new and what was fixed in each version, the newest first.
 To update, close Voicemeeter and run `update.bat`.
 
+## 1.5 - 2026-12-26
+
+New
+- Free pictures: "Remove background" makes the plain colour around a picture see-through, for each picture
+  on its own. The colour comes from the picture's corner, the colour window or the eyedropper.
+- Colours for the application list: the lines under the names, and the sound level.
+- The settings window can be made smaller and larger with the grip in its bottom right corner. It keeps its
+  size; a double click on the grip puts it back.
+
 ## 1.4 - 2026-12-26
 
 New

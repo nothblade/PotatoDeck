@@ -204,6 +204,12 @@ impl Apps {
         let _ = self.tx.send(Cmd::Vol(id, v));
     }
 
+    /// The point is on an application of the list.
+    pub fn over(&self, x: f32, y: f32) -> bool {
+        let top = AREA.1 + self.view().1;
+        x >= AREA.0 && x < AREA.0 + AREA.2 && y >= top && y < top + PITCH * self.snapshot().len() as f32 + 4.0
+    }
+
     /// Left button down. True when the click belongs to the list (the caller then captures the mouse).
     pub fn down(&mut self, x: f32, y: f32) -> bool {
         let (count, top) = self.view();
@@ -289,6 +295,8 @@ impl Apps {
 
     pub fn draw(&self, g: &Gfx) {
         let rows = self.snapshot();
+        let [line, level_colour] = g.knob_look().apps;
+        let (line, level_colour) = (line.unwrap_or(LINE), level_colour.unwrap_or(LEVEL));
         // Bitmaps of sessions that are gone.
         self.bitmaps.borrow_mut().retain(|id, _| rows.iter().any(|r| r.id == *id));
         for (k, row) in rows.iter().enumerate() {
@@ -302,10 +310,10 @@ impl Apps {
             // Level tick above the line, then the line: black with a light edge under it.
             let level = (row.peak * LEVEL_PX).round().clamp(0.0, TRACK_W);
             if level >= 1.0 && !row.mute {
-                g.fill(TRACK_X, LINE_Y - 3.0 + dy, level, 3.0, LEVEL, 1.0);
+                g.fill(TRACK_X, LINE_Y - 3.0 + dy, level, 3.0, level_colour, 1.0);
             }
             g.fill(TRACK_X, LINE_Y + dy, LINE_W, 1.0, 0x000000, 1.0);
-            g.fill(TRACK_X, LINE_Y + 1.0 + dy, LINE_W, 1.0, LINE, 1.0);
+            g.fill(TRACK_X, LINE_Y + 1.0 + dy, LINE_W, 1.0, line, 1.0);
 
             let hx = (TRACK_X + row.vol.clamp(0.0, 1.0) * TRACK_W).round();
             g.fill(hx, HANDLE.0 + dy, HANDLE.1, HANDLE.2, BG, 1.0);

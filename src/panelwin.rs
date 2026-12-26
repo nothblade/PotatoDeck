@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, InvalidateRect, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeMedianCut,
     WICDecodeMetadataCacheOnDemand,
@@ -139,6 +139,11 @@ pub const LAYER_OPACITY: usize = 146;
 pub const LAYER_SIZE: usize = 147;
 pub const LAYER_RESET: usize = 148;
 pub const LAYER_MOVE: usize = 149;
+/// The chosen one's background: how much of it is removed (0..100), and its colour as with `KEY`.
+pub const LAYER_CUT: usize = 150;
+pub const LAYER_KEY: usize = 151;
+/// Place LOOK: this window has another size now (see `percent`): to be saved.
+pub const SETTINGS_SIZE: usize = 152;
 
 pub const SIZE_MIN: isize = 10;
 pub const SIZE_MAX: isize = 400;
@@ -328,7 +333,7 @@ enum Item {
 }
 /// The sections of that page: the tab's name, what it holds from top to bottom, and a note below.
 const TABS: [(&str, &[Item], &str); 7] = [
-    ("Text and outlines", &[Item::Colour(1), Item::Colour(0), Item::Colour(102), Item::Slide(0), Item::Colour(11), Item::Btn(Hit::Toggle(0)), Item::Slide(4), Item::Slide(5)], "Text, the outlines of buttons and knobs, and the separator lines between the strips\nand beside the section titles. Lit buttons keep their own colours."),
+    ("Text and outlines", &[Item::Colour(1), Item::Colour(0), Item::Colour(102), Item::Colour(103), Item::Colour(104), Item::Slide(0), Item::Colour(11), Item::Btn(Hit::Toggle(0)), Item::Slide(4), Item::Slide(5)], "Text, the outlines of buttons and knobs, and the separator lines between the strips\nand beside the section titles. Lit buttons keep their own colours."),
     ("Faders", &[Item::Colour(2), Item::Colour(3), Item::Colour(4), Item::Shapes, Item::Btn(Hit::KnobValue)], "The Fader Gain sliders of every strip and bus."),
     ("Meters", &[Item::Colour(5), Item::Colour(6), Item::Colour(7), Item::Colour(8), Item::Colour(9), Item::Slide(1), Item::Slide(2), Item::Slide(6), Item::Btn(Hit::Style)], "Meter background 0 % = no background. Fall speed: how fast a meter drops when the sound stops."),
     ("Handles", &[Item::Colour(10), Item::Colour(23), Item::Slide(3), Item::Btn(Hit::Toggle(3)), Item::Btn(Hit::Surround(0)), Item::Btn(Hit::Surround(1)), Item::Btn(Hit::Surround(2))], "The small squares of the panels. Hidden handles still work when dragged."),
@@ -682,6 +687,8 @@ struct State {
     pressed: Hit,
     /// The slider being dragged.
     drag: Option<usize>,
+    /// The grip in the bottom right corner is held: window width and height minus the mouse, at the grab.
+    sizing: Option<(i32, i32)>,
     /// The mouse is over the window and its leaving is asked for.
     tracking: bool,
     /// The eyedropper that runs for a colour here: its number, and the colour's place and action.
@@ -699,6 +706,20 @@ struct State {
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static OWNER: AtomicIsize = AtomicIsize::new(0);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
+/// The size of this window in percent of its normal one. The user's, kept in the settings file.
+static PERCENT: AtomicIsize = AtomicIsize::new(100);
+const PERCENTS: (f32, f32) = (60.0, 250.0);
+/// Side of the area in the bottom right corner that resizes the window.
+const GRIP: f32 = 18.0;
+
+pub fn percent() -> isize {
+    PERCENT.load(Ordering::Relaxed)
+}
+
+pub fn set_percent(n: isize) {
+    PERCENT.store(n.clamp(PERCENTS.0 as isize, PERCENTS.1 as isize), Ordering::Relaxed);
+}
+
 static PICKED: Mutex<Option<String>> = Mutex::new(None);
 
 thread_local! {
@@ -774,6 +795,38 @@ pub unsafe fn set_row(place: usize, new: Row) {
     redraw();
 }
 
+/// The part of the window's screen that programs may use.
+unsafe fn work_area(window: HWND) -> RECT {
+    let mut screen = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut screen).as_bool() {
+        return screen.rcWork;
+    }
+    RECT { left: 0, top: 0, right: 1920, bottom: 1040 }
+}
+
+/// The largest scale at which the window with its frame fits into `work`.
+unsafe fn largest(style: WINDOW_STYLE, work: &RECT) -> f32 {
+    let mut frame = RECT::default();
+    let _ = AdjustWindowRectEx(&mut frame, style, false, WINDOW_EX_STYLE(0));
+    let (w, h) = (work.right - work.left - (frame.right - frame.left), work.bottom - work.top - (frame.bottom - frame.top));
+    (w as f32 / CW).min(h as f32 / CH).max(0.5)
+}
+
+/// Gives the window's inside the scale `scale`; its top left corner stays.
+unsafe fn resize(window: HWND, scale: f32) {
+    let normal = GetDpiForWindow(window).max(96) as f32 / 96.0;
+    let style = WINDOW_STYLE(GetWindowLongPtrW(window, GWL_STYLE) as u32);
+    let scale = scale.clamp(normal * PERCENTS.0 / 100.0, normal * PERCENTS.1 / 100.0).min(largest(style, &work_area(window)));
+    let mut frame = RECT { left: 0, top: 0, right: (CW * scale).round() as i32, bottom: (CH * scale).round() as i32 };
+    let _ = AdjustWindowRectEx(&mut frame, style, false, WINDOW_EX_STYLE(0));
+    set_percent((scale / normal * 100.0).round() as isize);
+    let _ = SetWindowPos(window, None, 0, 0, frame.right - frame.left, frame.bottom - frame.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+fn in_grip(x: f32, y: f32) -> bool {
+    x >= CW - GRIP && y >= CH - GRIP
+}
+
 /// Asks Windows for a dark title bar (Windows 10 2004 and later; nothing happens on older ones).
 unsafe fn dark_title(window: HWND) {
     type SetAttribute = unsafe extern "system" fn(HWND, u32, *const core::ffi::c_void, u32) -> i32;
@@ -832,14 +885,19 @@ pub unsafe fn open(owner: HWND, rows: &[Row]) {
         });
     }
     // Sized for the screen the owner is on.
-    let dpi = GetDpiForWindow(owner).max(96);
-    let scale = dpi as f32 / 96.0;
+    let normal = GetDpiForWindow(owner).max(96) as f32 / 96.0;
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    let work = work_area(owner);
+    let scale = (normal * percent() as f32 / 100.0).min(largest(style, &work));
     // Beside the owner's top left corner.
     let mut at = RECT::default();
     let _ = GetWindowRect(owner, &mut at);
     let mut frame = RECT { left: 0, top: 0, right: (CW * scale).round() as i32, bottom: (CH * scale).round() as i32 };
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     let _ = AdjustWindowRectEx(&mut frame, style, false, WINDOW_EX_STYLE(0));
+    // All of it on the screen, whatever its size.
+    let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+    let left = (at.left + (60.0 * normal) as i32).min(work.right - width).max(work.left);
+    let top = (at.top + (20.0 * normal) as i32).min(work.bottom - height).max(work.top);
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(State {
             d2d,
@@ -851,6 +909,7 @@ pub unsafe fn open(owner: HWND, rows: &[Row]) {
             hover: Hit::Nothing,
             pressed: Hit::Nothing,
             drag: None,
+            sizing: None,
             tab: 0,
             tracking: false,
             picking: None,
@@ -866,10 +925,10 @@ pub unsafe fn open(owner: HWND, rows: &[Row]) {
         class,
         w!("PotatoDeck - Settings"),
         style,
-        at.left + (60.0 * scale) as i32,
-        (at.top + (20.0 * scale) as i32).max(0),
-        frame.right - frame.left,
-        frame.bottom - frame.top,
+        left,
+        top,
+        width,
+        height,
         owner,
         None,
         module,
@@ -980,7 +1039,7 @@ impl State {
     fn slider_value(&self, k: usize) -> i32 {
         let row = self.row();
         if self.on_layers() {
-            return self.layers.rows.get(self.layers.at).map_or(0, |row| if k == 0 { row.opacity as i32 } else { row.size });
+            return self.layers.rows.get(self.layers.at).map_or(0, |row| [row.opacity as i32, row.size, row.cut.0][k.min(2)]);
         }
         if self.selected == LOOK && k > 0 {
             return row.extra[look_slot(k)];
@@ -1163,10 +1222,10 @@ impl State {
         if self.on_layers() {
             let at = self.layers.at;
             if let Some(row) = self.layers.rows.get_mut(at) {
-                if k == 0 {
-                    row.opacity = value as u8;
-                } else {
-                    row.size = value;
+                match k {
+                    0 => row.opacity = value as u8,
+                    1 => row.size = value,
+                    _ => row.cut.0 = value,
                 }
             }
             return Act::Send(BACKGROUND, slide.action, value as isize);
@@ -1338,6 +1397,7 @@ impl State {
                 let top = tab_layout(self.tab).0.into_iter().find_map(|(item, y)| matches!(item, Item::Colour(c) if c == n).then_some(y)).unwrap_or(ITEMS_Y);
                 (look_name(n).0.to_string(), if now >= 0 { (action, now as isize) } else { look_reset(n) }, colour_row(top))
             }
+            None if action == LAYER_KEY => self.layer_asked(),
             _ => ("Background to remove".to_string(), (action, self.rows[place.min(TOTAL - 1)].fit[4] as isize), (RX, KEY_BTN.1, RW, KEY_BTN.3)),
         }
     }
@@ -1420,6 +1480,11 @@ impl State {
         g.t.Clear(Some(&D2D1_COLOR_F { r: (BG >> 16 & 255) as f32 / 255.0, g: (BG >> 8 & 255) as f32 / 255.0, b: (BG & 255) as f32 / 255.0, a: 1.0 }));
         self.draw_list(g);
         self.draw_place(g);
+        // The resize grip: three strokes in the bottom right corner, as on the deck.
+        for k in 0..3 {
+            let d = 4.0 + 4.0 * k as f32;
+            g.line(CW - 2.0, CH - d, CW - d, CH - 2.0, 1.3, 0xAEBBC6, 0.8);
+        }
         // A failed EndDraw (device lost) means a new target next time.
         if g.t.EndDraw(None, None).is_err() {
             self.gfx = None;
@@ -1789,6 +1854,9 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_SIZE => {
             let (width, height) = ((lparam.0 & 0xFFFF) as u32, (lparam.0 >> 16 & 0xFFFF) as u32);
             with(|state| {
+                if width > 0 {
+                    state.scale = width as f32 / CW;
+                }
                 if let Some(g) = &state.gfx {
                     if width > 0 && height > 0 && g.resize(width, height).is_err() {
                         state.gfx = None;
@@ -1807,6 +1875,12 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_MOUSEMOVE => {
             let (x, y) = mouse();
+            if let Some((dx, dy)) = with(|state| state.sizing).flatten() {
+                // Along the diagonal: both directions count.
+                let (w, h) = ((lparam.0 & 0xFFFF) as i16 as i32 + dx, (lparam.0 >> 16 & 0xFFFF) as i16 as i32 + dy);
+                resize(window, (w as f32 / CW + h as f32 / CH) / 2.0);
+                return LRESULT(0);
+            }
             let (act, track) = with(|state| {
                 let track = !std::mem::replace(&mut state.tracking, true);
                 if let Some(k) = state.drag {
@@ -1829,6 +1903,34 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             });
             redraw();
         }
+        // Over the grip the cursor becomes the diagonal arrow, as on the deck.
+        WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = ScreenToClient(window, &mut pt);
+            let (x, y) = point(pt.x, pt.y);
+            if !in_grip(x, y) {
+                return DefWindowProcW(window, msg, wparam, lparam);
+            }
+            SetCursor(LoadCursorW(None, IDC_SIZENWSE).unwrap_or_default());
+            return LRESULT(1);
+        }
+        // A double click on the grip: the normal size.
+        WM_LBUTTONDBLCLK if in_grip(mouse().0, mouse().1) => {
+            resize(window, GetDpiForWindow(window).max(96) as f32 / 96.0);
+            run(window, Act::Send(LOOK, SETTINGS_SIZE, percent()));
+        }
+        WM_LBUTTONDOWN if in_grip(mouse().0, mouse().1) => {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(window, &mut rc);
+            let (px, py) = ((lparam.0 & 0xFFFF) as i16 as i32, (lparam.0 >> 16 & 0xFFFF) as i16 as i32);
+            with(|state| state.sizing = Some((rc.right - px, rc.bottom - py)));
+            SetCapture(window);
+        }
+        WM_LBUTTONUP if with(|state| state.sizing.take()).flatten().is_some() => {
+            let _ = ReleaseCapture();
+            run(window, Act::Send(LOOK, SETTINGS_SIZE, percent()));
+        }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = mouse();
             let act = with(|state| state.down(x, y, msg == WM_LBUTTONDBLCLK)).unwrap_or(Act::Nothing);
@@ -1846,6 +1948,7 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             if msg == WM_CANCELMODE || lparam.0 != window.0 as isize {
                 with(|state| {
                     state.drag = None;
+                    state.sizing = None;
                     state.pressed = Hit::Nothing;
                 });
                 redraw();

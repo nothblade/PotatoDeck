@@ -218,7 +218,7 @@ pub fn zeroed(len: usize) -> Result<Vec<u8>> {
 }
 
 /// A copy of `source`, or an error when there is no memory for it.
-fn copy_of(source: &[u8]) -> Result<Vec<u8>> {
+pub fn copy_of(source: &[u8]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(source.len()).map_err(|_| no_room())?;
     bytes.extend_from_slice(source);
@@ -492,6 +492,7 @@ impl Theme {
                     theme.width_saved = w.trim().parse::<i32>().is_ok();
                     theme.width = w.trim().parse().unwrap_or(W as i32).clamp(MIN_WIDTH, MAX_WIDTH);
                 }
+                Some(("settings_size", n)) => crate::panelwin::set_percent(n.trim().parse().unwrap_or(100)),
                 Some((key, value)) if theme.knob.read(key, value) => {}
                 // panel1 ... panel5 = picture path, panel1_opacity ... = 0..100
                 Some((key, value)) if key.starts_with("panel") || key.starts_with(KNOB_KEY) => {
@@ -552,12 +553,12 @@ impl Theme {
         Theme::preset_path(n).is_some_and(|p| p.exists())
     }
 
-    /// Keeps everything the user set (colours, pictures, sliders) as theme n. The window size is not part of a theme.
+    /// Keeps everything the user set (colours, pictures, sliders) as theme n. The sizes of the windows are not part of a theme.
     pub fn save_preset(&self, n: usize) {
         self.save();
         let (Some(from), Some(to)) = (config_path(), Theme::preset_path(n)) else { return };
         if let Ok(text) = std::fs::read_to_string(from) {
-            let text: String = text.lines().filter(|line| !line.starts_with("width=")).map(|line| format!("{line}\n")).collect();
+            let text: String = text.lines().filter(|line| !line.starts_with("width=") && !line.starts_with("settings_size=")).map(|line| format!("{line}\n")).collect();
             write_config(&to, &text);
         }
     }
@@ -589,7 +590,7 @@ impl Theme {
             let mut text = format!("width={}\nimage={}\noutlines={}\ntext={}\nlines={}\nbright={}\nimage_opacity={}\nfader={}\nfader_line={}\nmeter={}\nmeter_back={}\nfader_text={}\nmeter_frame={}\nmeter_style={}\nmeter_mid={}\nmeter_opacity={}\nmeter_bright={}\nmeter_top={}\nheader_names={}\nhandle={}\nlines_colour={}\ntape_edge={}\ntape_buttons={}\nshow_lines={}\nshow_tape_edge={}\nshow_tape_buttons={}\nshow_handles={}\nhandle_size={}\n", self.width, self.image().map_or("", |s| s.as_str()), hex(self.outlines), hex(self.text), self.lines, self.bright, self.opacity, hex(self.fader), hex(self.fader_line), hex(self.meter), hex(self.meter_back), hex(self.fader_text), hex(self.meter_frame), if self.meter_bars { "bars" } else { "cells" }, hex(self.meter_mid), self.meter_opacity, self.meter_bright, hex(self.meter_top), if self.brand.iter().any(|b| *b) { "shown" } else { "hidden" }, hex(self.handle), hex(self.sep), hex(self.tape_edge), hex(self.tape_btn), if self.shown[0] { "yes" } else { "no" }, if self.shown[1] { "yes" } else { "no" }, if self.shown[2] { "yes" } else { "no" }, if self.shown[3] { "yes" } else { "no" }, self.handle_size);
             text += &format!("header_parts={}\n", self.brand.iter().map(|b| if *b { '1' } else { '0' }).collect::<String>());
             text += &format!("surround_parts={}\n", self.surround.iter().map(|b| if *b { '1' } else { '0' }).collect::<String>());
-            text += &format!("panel_marks={}\n", hex(self.marks));
+            text += &format!("panel_marks={}\nsettings_size={}\n", hex(self.marks), crate::panelwin::percent());
             text += &format!("colours_used={}\n", crate::colours::used_text());
             text += &format!("route_arrows={}\n", if self.arrows { "shown" } else { "hidden" });
             text += &format!("meter_fall={}\n", self.meter_fall);
@@ -658,6 +659,25 @@ impl Theme {
         if n > 1 {
             self.image_at = (self.image_at + if forward { 1 } else { n - 1 }) % n;
             self.pictures_changed();
+        }
+    }
+
+    /// How much of the chosen free picture's background is removed, or its colour.
+    pub fn cut_layer(&mut self, cut: Option<i32>, colour: Option<i32>) {
+        let Some(layer) = self.layers.chosen() else { return };
+        let mut new = layer.cut;
+        if let Some(cut) = cut {
+            new.0 = cut.clamp(0, 100);
+        }
+        if let Some(colour) = colour {
+            new.1 = colour.clamp(-1, 0xFF_FFFF);
+            // A colour is chosen to see it go.
+            if new.0 == 0 {
+                new.0 = crate::layers::CUT_NEW;
+            }
+        }
+        if new != std::mem::replace(&mut layer.cut, new) {
+            self.store.forget(&layer.path);
         }
     }
 
@@ -995,7 +1015,7 @@ impl Theme {
     pub fn draw(&self, g: &Gfx) -> bool {
         let Some(path) = self.image() else { return false };
         // A moving GIF shows the frame whose time it is.
-        let Some((bitmap, id)) = self.store.get(path).bitmap(g, None) else { return false };
+        let Some((bitmap, id)) = self.store.get(path).bitmap(g, None, (0, -1)) else { return false };
         unsafe {
             let size = bitmap.GetSize();
             if size.width < 1.0 || size.height < 1.0 {
@@ -1083,7 +1103,7 @@ pub unsafe fn bitmap_of(g: &Gfx, w: u32, h: u32, pixels: &[u8]) -> Result<ID2D1B
 /// Makes the picture's background see-through: every area of the background colour that reaches the
 /// picture's edge. The same colour inside the subject stays, as it is not connected to the edge.
 /// `cut` (1..100) is how far a colour may be from the background's to count as background.
-fn cut_background(px: &mut [u8], w: usize, h: usize, cut: i32, key: i32) {
+pub fn cut_background(px: &mut [u8], w: usize, h: usize, cut: i32, key: i32) {
     if w == 0 || h == 0 || px.len() < w * h * 4 {
         return;
     }
@@ -1323,6 +1343,26 @@ mod tests {
             let k = (41.0 / w as f32).max(41.0 / h as f32) * size as f32 / 100.0;
             assert!(less == 1 || k * less as f32 <= 1.0);
         }
+    }
+
+    #[test]
+    fn only_the_background_joined_to_the_edge_goes() {
+        // 5 x 5: white, a black ring in it, and a white middle inside the ring.
+        let ring = |x: usize, y: usize| (1..4).contains(&x) && (1..4).contains(&y) && (x, y) != (2, 2);
+        let picture: Vec<u8> = (0..25).flat_map(|i| if ring(i % 5, i / 5) { [0, 0, 0, 255] } else { [255; 4] }).collect();
+        for key in [-1, 0xFFFFFF] {
+            let mut px = picture.clone();
+            cut_background(&mut px, 5, 5, 20, key);
+            for i in 0..25 {
+                let (x, y) = (i % 5, i / 5);
+                let inside = (1..4).contains(&x) && (1..4).contains(&y);
+                assert_eq!(px[i * 4 + 3], if inside { 255 } else { 0 }, "{x},{y}");
+            }
+        }
+        // Another colour than the background's: nothing goes.
+        let mut px = picture.clone();
+        cut_background(&mut px, 5, 5, 20, 0x0000FF);
+        assert_eq!(px, picture);
     }
 
     #[test]

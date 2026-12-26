@@ -535,6 +535,10 @@ impl App {
         if in_meter || bus_meter {
             return (look, 2);
         }
+        // The list of applications: its lines.
+        if self.apps.over(x, y) {
+            return (look, 0);
+        }
         // The cassette with its buttons.
         if (1156.0..1392.0).contains(&x) && (111.0..285.0).contains(&y) {
             return (look, 6);
@@ -2644,6 +2648,8 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                                 layer.size = value.clamp(layers::SIZE_MIN as isize, layers::SIZE_MAX as isize) as f32;
                             }
                         }
+                        (panelwin::BACKGROUND, panelwin::LAYER_CUT) => app.theme.cut_layer(Some(value as i32), None),
+                        (panelwin::BACKGROUND, panelwin::LAYER_KEY) => app.theme.cut_layer(None, Some(value as i32)),
                         (panelwin::BACKGROUND, panelwin::LAYER_RESET) => app.theme.layers.reset(),
                         (panelwin::BACKGROUND, panelwin::LAYER_MOVE) => app.theme.layers.arrange(value != 0),
                         (panelwin::BACKGROUND, 0) => app.theme.opacity = value.clamp(0, 100) as u8,

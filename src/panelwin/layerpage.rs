@@ -2,7 +2,7 @@
 //! previews, the topmost first, and the sliders of the chosen one (see layers.rs).
 
 use super::*;
-use crate::layers::{name_of, LIMIT, SIZE_MAX, SIZE_MIN, SIZE_NEW};
+use crate::layers::{name_of, Cut, LIMIT, SIZE_MAX, SIZE_MIN, SIZE_NEW};
 
 /// One free picture as this page shows it.
 #[derive(Clone)]
@@ -10,6 +10,7 @@ pub struct LayerRow {
     path: String,
     pub(super) opacity: u8,
     pub(super) size: i32,
+    pub(super) cut: Cut,
     shown: bool,
     /// Why it is not shown, or not whole ("" = all is well).
     note: &'static str,
@@ -26,7 +27,7 @@ pub struct LayerRows {
 impl LayerRows {
     pub fn of(theme: &Theme) -> LayerRows {
         let layers = &theme.layers;
-        let rows = layers.list.iter().enumerate().map(|(n, l)| LayerRow { note: theme.layer_note(n), path: l.path.clone(), opacity: l.opacity, size: l.size.round() as i32, shown: l.shown }).collect();
+        let rows = layers.list.iter().enumerate().map(|(n, l)| LayerRow { note: theme.layer_note(n), path: l.path.clone(), opacity: l.opacity, size: l.size.round() as i32, shown: l.shown, cut: l.cut }).collect();
         LayerRows { rows, at: layers.at, moving: layers.on }
     }
 }
@@ -36,6 +37,10 @@ pub(super) enum Part {
     Add,
     Move,
     Reset,
+    /// The colour of the background to remove: the colour window, the eyedropper, the picture's corner.
+    Key,
+    Dropper,
+    Corner,
     /// With the picture's place in the list.
     Row(usize),
     Up(usize),
@@ -44,16 +49,20 @@ pub(super) enum Part {
     Remove(usize),
 }
 
-pub(super) const LAYER_SLIDES: [Slide; 2] = [
+pub(super) const LAYER_SLIDES: [Slide; 3] = [
     Slide { name: "Opacity", action: LAYER_OPACITY, low: 0, high: 100, default: 100, wheel: 2, style: 0 },
     Slide { name: "Size", action: LAYER_SIZE, low: SIZE_MIN, high: SIZE_MAX, default: SIZE_NEW, wheel: 2, style: 0 },
+    Slide { name: "Remove background", action: LAYER_CUT, low: 0, high: 100, default: 0, wheel: 2, style: 2 },
 ];
 
 const ADD: Rc = (RX, 50.0, 259.0, 30.0);
 const MOVE: Rc = (RX + 267.0, 50.0, 259.0, 30.0);
 const LIST_Y: f32 = 112.0;
 const PITCH: f32 = 36.0;
-const RESET: Rc = (RX, 562.0, 259.0, 30.0);
+const RESET: Rc = (RX, 592.0, 158.0, 30.0);
+const KEY_BUTTON: Rc = (RX + 166.0, 592.0, 158.0, 30.0);
+const KEY_DROPPER: Rc = (RX + 328.0, 592.0, 30.0, 30.0);
+const KEY_CORNER: Rc = (RX + 366.0, 592.0, 160.0, 30.0);
 
 /// The two parts of the page, beside the title.
 pub(super) fn tab_rect(free: bool) -> Rc {
@@ -105,7 +114,7 @@ impl State {
         let count = self.layers.rows.len();
         match part {
             Part::Add => count < LIMIT,
-            Part::Move | Part::Reset => count > 0,
+            Part::Move | Part::Reset | Part::Key | Part::Dropper | Part::Corner => count > 0,
             Part::Up(n) => n + 1 < count,
             Part::Down(n) => n > 0,
             _ => true,
@@ -113,7 +122,7 @@ impl State {
     }
 
     pub(super) fn layer_hit(&self, x: f32, y: f32) -> Hit {
-        for (rect, part) in [(ADD, Part::Add), (MOVE, Part::Move), (RESET, Part::Reset)] {
+        for (rect, part) in [(ADD, Part::Add), (MOVE, Part::Move), (RESET, Part::Reset), (KEY_BUTTON, Part::Key), (KEY_DROPPER, Part::Dropper), (KEY_CORNER, Part::Corner)] {
             if self.layer_usable(part) && inside(rect, x, y) {
                 return Hit::Layer(part);
             }
@@ -130,6 +139,18 @@ impl State {
         Hit::Nothing
     }
 
+    /// How the chosen picture's background is removed.
+    fn layer_cut(&self) -> Cut {
+        self.layers.rows.get(self.layers.at).map_or((0, -1), |row| row.cut)
+    }
+
+    /// See `State::asked`. Where nothing was removed before, putting the colour back turns that off again.
+    pub(super) fn layer_asked(&self) -> (String, (usize, isize), Rc) {
+        let (cut, colour) = self.layer_cut();
+        let back = if cut > 0 { (LAYER_KEY, colour as isize) } else { (LAYER_CUT, 0) };
+        ("Background to remove".to_string(), back, (RX, KEY_BUTTON.1, RW, KEY_BUTTON.3))
+    }
+
     /// A button of the page was pressed.
     pub(super) fn layer_up(&self, part: Part) -> Act {
         let send = |action: usize, value: usize| Act::Send(BACKGROUND, action, value as isize);
@@ -137,6 +158,12 @@ impl State {
             Part::Add => Act::LayerDialog,
             Part::Move => send(LAYER_MOVE, !self.layers.moving as usize),
             Part::Reset => send(LAYER_RESET, 0),
+            Part::Key => {
+                let colour = self.layer_cut().1;
+                Act::ColourDialog(BACKGROUND, LAYER_KEY, if colour >= 0 { colour as u32 } else { 0xFFFFFF })
+            }
+            Part::Dropper => Act::Pick(BACKGROUND, LAYER_KEY),
+            Part::Corner => Act::Send(BACKGROUND, LAYER_KEY, -1),
             Part::Row(n) => send(LAYER_PICK, n),
             Part::Up(n) => send(LAYER_UP, n),
             Part::Down(n) => send(LAYER_DOWN, n),
@@ -251,8 +278,21 @@ impl State {
             self.slider(g, k);
         }
         self.button(g, RESET, "Reset position and size", Hit::Layer(Part::Reset), !rows.is_empty());
-        g.text("The sliders and Reset work on the chosen picture. Size 100 % = the whole picture just fits the deck.", RX, 600.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
-        g.text("Move pictures: drag them on the deck, or a corner to resize. The deck's controls wait until it is off.", RX, 616.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
-        g.text("A click on a picture that is already chosen goes on to the one under it.", RX, 632.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+        self.button(g, KEY_BUTTON, "Background colour...", Hit::Layer(Part::Key), !rows.is_empty());
+        self.dropper(g, KEY_DROPPER, Hit::Layer(Part::Dropper), !rows.is_empty(), (BACKGROUND, LAYER_KEY));
+        self.button(g, KEY_CORNER, "Colour from corner", Hit::Layer(Part::Corner), !rows.is_empty());
+        // The background colour in use, while something is removed.
+        let (cut, colour) = self.layer_cut();
+        if cut > 0 {
+            let (x, y, w, h) = if colour >= 0 { KEY_BUTTON } else { KEY_CORNER };
+            g.rr_o(x, y, w, h, 7.0, 1.4, GREEN, 1.0);
+            if colour >= 0 {
+                g.rr(x + 6.0, y + 10.0, 10.0, 10.0, 2.5, colour as u32, 1.0);
+                g.rr_o(x + 6.0, y + 10.0, 10.0, 10.0, 2.5, 1.0, TEXT, 1.0);
+            }
+        }
+        g.text("Remove background: the plain colour around the chosen picture turns see-through. Higher = cuts more.", RX, 628.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+        g.text("Move pictures: drag them on the deck, or a corner to resize. The deck's controls wait until it is off.", RX, 643.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+        g.text("A click on a picture that is already chosen goes on to the one under it.", RX, 658.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
     }
 }
