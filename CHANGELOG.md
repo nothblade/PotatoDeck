@@ -3,6 +3,16 @@
 What is new and what was fixed in each version, the newest first.
 To update, close Voicemeeter and run `update.bat`.
 
+## 1.6 - 2026-12-26
+
+New
+- The AUX and VAIO3 virtual inputs have an application list of their own, under their equalizer.
+- A virtual input that was renamed shows its name in the middle of its column.
+
+Fixed
+- An application sent to another device in Windows moves to the list of that device, also while it is silent.
+  Before, it stayed in the first list.
+
 ## 1.5 - 2026-12-26
 
 New

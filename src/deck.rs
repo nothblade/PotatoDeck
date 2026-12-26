@@ -1374,7 +1374,13 @@ impl App {
         // The original adds a second line ("48.0 kHz - 7168 L") under each name; the API has no parameter for it.
         for (k, name) in ["Voicemeeter Input", "Voicemeeter AUX Input", "Voicemeeter VAIO3"].iter().enumerate() {
             let label = &self.strip_label[5 + k];
-            g.text(if label.is_empty() { name } else { label.as_str() }, [811.0, 921.0, 1031.0][k], 67.0, [86.0, 89.0, 94.0][k], 14.0, 11.0, CT, 0xC8D2DA, LEFT);
+            if label.is_empty() {
+                g.text(name, [811.0, 921.0, 1031.0][k], 67.0, [86.0, 89.0, 94.0][k], 14.0, 11.0, CT, 0xC8D2DA, LEFT);
+            } else {
+                // A name of the user's stands in the middle of its column. One without room keeps its beginning.
+                let (x, w) = ([800.0, 909.0, 1021.0][k], [104.0, 108.0, 110.0][k]);
+                g.text(label, x, 67.0, w, 14.0, 11.0, CT, 0xC8D2DA, if g.fits(label, w, 14.0, 11.0, CT) { CENTER } else { LEFT });
+            }
         }
         for bx in &VIRT_EQ_X[if self.apps.place == apps::Place::Top { 1 } else { 0 }..] {
             g.text_sx("EQUALIZER", bx - 25.0, 108.0, 100.0, 16.0, 14.0, BOLD, caption, CENTER, 0.84);

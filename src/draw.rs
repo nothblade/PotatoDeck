@@ -15,7 +15,7 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteRenderingParams, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MATRIX, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_PIXEL_GEOMETRY_RGB,
     DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_GDI_CLASSIC, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
@@ -756,6 +756,12 @@ impl Gfx {
         if mode != 2 {
             self.text_mode(2);
         }
+    }
+
+    /// The text is not wider than `w`.
+    pub fn fits(&self, s: &str, w: f32, h: f32, size: f32, flags: u8) -> bool {
+        let mut size_of = DWRITE_TEXT_METRICS::default();
+        self.layout(s, w, h, size, flags, LEFT, 2).is_some_and(|layout| unsafe { layout.GetMetrics(&mut size_of) }.is_ok()) && size_of.width <= w
     }
 
     /// The text laid out, from the store when it was there before.

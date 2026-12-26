@@ -1,11 +1,14 @@
-//! The application list of the first virtual input (x 798..905, y 108..275 in the Potato window).
+//! The application lists of the virtual inputs (the first one's: x 798..905, y 108..275 in the Potato window).
 //!
-//! Voicemeeter shows there the applications that play into its "Voicemeeter Input" device: icon,
+//! Voicemeeter shows there the applications that play into the "Voicemeeter Input" device: icon,
 //! name, a small level tick, a volume slider and an M (mute) button. The Remote API cannot read
 //! that list (`Strip[5].App[k].*` is write-only and carries no name), so it is built the way
 //! Voicemeeter builds it: from the Windows audio sessions of that render endpoint, in the order
 //! Windows lists them, without the system-sounds session. The slider and the M button are the
 //! session's own volume and mute, which is the very value Voicemeeter's row shows and changes.
+//!
+//! The other two virtual inputs have a list of their own under their equalizer. An application sent to
+//! another device leaves its old session behind for a while: `places` tells where it really is.
 //!
 //! A worker thread owns every COM object; the window thread only reads a snapshot and sends commands.
 //!
@@ -19,7 +22,7 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::{Interface, Result, GUID, PCWSTR, PWSTR};
+use windows::core::{IInspectable, IUnknown, Interface, Result, GUID, HRESULT, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U};
@@ -30,12 +33,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    eRender, AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+    eMultimedia, eRender, AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
     DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DrawIconEx, EnumWindows, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PrivateExtractIconsW, DI_NORMAL, GW_OWNER,
     HICON,
@@ -54,6 +58,10 @@ pub enum Place {
 
 // ---- Geometry, measured from the original window (in the `Place::Top` view). Row k is 32 px below row k-1.
 const PITCH: f32 = 32.0;
+/// How far right the list of each virtual input is from the first one's.
+const COLUMN_DX: [f32; 3] = [0.0, 110.0, 222.0];
+/// What the names of the three virtual inputs' playback devices begin with.
+const DEVICES: [&str; 3] = ["voicemeeter input", "voicemeeter aux input", "voicemeeter vaio3 input"];
 /// The list area (x, y, width): clicks inside it never reach another control.
 const AREA: (f32, f32, f32) = (798.0, 108.0, 107.0);
 /// How much lower everything is in the `Place::Below` view.
@@ -83,6 +91,8 @@ const HOLD: Duration = Duration::from_millis(350);
 pub struct Row {
     /// Stable while the audio session lives.
     pub id: u64,
+    /// The virtual input it plays into, 0..=2.
+    pub column: usize,
     pub pid: u32,
     pub name: String,
     /// 16x16 premultiplied BGRA, when the executable carries an icon.
@@ -110,7 +120,7 @@ enum Cmd {
 pub struct Apps {
     rows: Arc<Mutex<Vec<Row>>>,
     tx: Sender<Cmd>,
-    /// Row being dragged: (id, grab offset from the handle's left edge).
+    /// Row being dragged: (id, grab offset from the handle's left edge, with the list's own offset).
     drag: Option<(u64, f32)>,
     /// Values written here a moment ago: id -> (volume, mute, when).
     held: HashMap<u64, (Option<f32>, Option<bool>, Instant)>,
@@ -118,8 +128,8 @@ pub struct Apps {
     bitmaps: RefCell<HashMap<u64, ID2D1Bitmap>>,
     /// Which of Voicemeeter's two views to follow. The Remote API does not tell, so it is set by hand.
     pub place: Place,
-    /// How many applications are scrolled off the top of the list.
-    first: f32,
+    /// How many applications are scrolled off the top of each list.
+    first: [f32; 3],
 }
 
 impl Apps {
@@ -164,22 +174,31 @@ impl Apps {
             }
             CoUninitialize();
         });
-        Apps { rows, tx, drag: None, held: HashMap::new(), bitmaps: RefCell::new(HashMap::new()), place: Place::Top, first: 0.0 }
+        Apps { rows, tx, drag: None, held: HashMap::new(), bitmaps: RefCell::new(HashMap::new()), place: Place::Top, first: [0.0; 3] }
     }
 
-    /// (rows shown, Y offset of the whole list) of the current view.
-    fn view(&self) -> (usize, f32) {
+    /// (rows shown, Y offset of the whole list) of a virtual input's list in the current view.
+    fn view(&self, column: usize) -> (usize, f32) {
         match self.place {
-            Place::Top => (5, 0.0),
-            Place::Below => (4, BELOW_DY),
+            Place::Top if column == 0 => (5, 0.0),
+            _ => (4, BELOW_DY),
         }
     }
 
+    /// The virtual input whose list area holds the point, and the point as the first list would see it.
+    fn area(&self, x: f32, y: f32) -> Option<(usize, f32, f32)> {
+        (0..3).find_map(|column| {
+            let (count, top) = self.view(column);
+            let (x, y) = (x - COLUMN_DX[column], y - top);
+            (x >= AREA.0 && x < AREA.0 + AREA.2 && y >= AREA.1 && y < AREA.1 + PITCH * count as f32 + 4.0).then_some((column, x, y))
+        })
+    }
+
     /// The rows to show, with values written here a moment ago still winning.
-    fn snapshot(&self) -> Vec<Row> {
-        let mut rows = self.rows.lock().map(|r| r.clone()).unwrap_or_default();
-        let shown = self.view().0;
-        rows.drain(..(self.first as usize).min(rows.len().saturating_sub(shown)));
+    fn snapshot(&self, column: usize) -> Vec<Row> {
+        let mut rows: Vec<Row> = self.rows.lock().map(|r| r.iter().filter(|r| r.column == column).cloned().collect()).unwrap_or_default();
+        let shown = self.view(column).0;
+        rows.drain(..(self.first[column] as usize).min(rows.len().saturating_sub(shown)));
         rows.truncate(shown);
         for r in &mut rows {
             if let Some((vol, mute, at)) = self.held.get(&r.id) {
@@ -206,19 +225,17 @@ impl Apps {
 
     /// The point is on an application of the list.
     pub fn over(&self, x: f32, y: f32) -> bool {
-        let top = AREA.1 + self.view().1;
-        x >= AREA.0 && x < AREA.0 + AREA.2 && y >= top && y < top + PITCH * self.snapshot().len() as f32 + 4.0
+        self.area(x, y).is_some_and(|(column, _, y)| {
+            let rows = self.snapshot(column).len();
+            rows > 0 && y < AREA.1 + PITCH * rows as f32 + 4.0
+        })
     }
 
     /// Left button down. True when the click belongs to the list (the caller then captures the mouse).
     pub fn down(&mut self, x: f32, y: f32) -> bool {
-        let (count, top) = self.view();
-        let y = y - top;
-        if x < AREA.0 || x >= AREA.0 + AREA.2 || y < AREA.1 || y >= AREA.1 + PITCH * count as f32 + 4.0 {
-            return false;
-        }
+        let Some((column, x, y)) = self.area(x, y) else { return false };
         self.held.retain(|_, h| h.2.elapsed() < HOLD);
-        let rows = self.snapshot();
+        let rows = self.snapshot(column);
         // A row's controls reach 9 px into the next 32 px band (the M button ends at y 147 in row 1).
         let k = ((y - AREA.1 - 9.0).max(0.0) / PITCH) as usize;
         let Some(row) = rows.get(k) else { return true };
@@ -232,8 +249,8 @@ impl Apps {
             // Grabbing the handle keeps it under the cursor; clicking the line jumps there.
             let hx = TRACK_X + row.vol * TRACK_W;
             let off = if x >= hx - 1.0 && x < hx + HANDLE.1 + 1.0 { x - hx } else { HANDLE.1 / 2.0 };
-            self.drag = Some((row.id, off));
-            self.moved(x);
+            self.drag = Some((row.id, off + COLUMN_DX[column]));
+            self.moved(x + COLUMN_DX[column]);
         }
         true
     }
@@ -241,13 +258,11 @@ impl Apps {
     /// The wheel over the list scrolls it when it has more applications than places. True when the
     /// point is on the list.
     pub fn wheel(&mut self, x: f32, y: f32, notches: f32) -> bool {
-        let (count, top) = self.view();
-        if x < AREA.0 || x >= AREA.0 + AREA.2 || y - top < AREA.1 || y - top >= AREA.1 + PITCH * count as f32 + 4.0 {
-            return false;
-        }
-        let more = self.rows.lock().map_or(0, |rows| rows.len()).saturating_sub(count);
+        let Some((column, _, _)) = self.area(x, y) else { return false };
+        let rows = self.rows.lock().map_or(0, |rows| rows.iter().filter(|r| r.column == column).count());
+        let more = rows.saturating_sub(self.view(column).0);
         if self.drag.is_none() {
-            self.first = (self.first.min(more as f32) - notches).clamp(0.0, more as f32);
+            self.first[column] = (self.first[column].min(more as f32) - notches).clamp(0.0, more as f32);
         }
         true
     }
@@ -294,38 +309,38 @@ impl Apps {
     }
 
     pub fn draw(&self, g: &Gfx) {
-        let rows = self.snapshot();
+        let lists: [Vec<Row>; 3] = std::array::from_fn(|column| self.snapshot(column));
         let [line, level_colour] = g.knob_look().apps;
         let (line, level_colour) = (line.unwrap_or(LINE), level_colour.unwrap_or(LEVEL));
         // Bitmaps of sessions that are gone.
-        self.bitmaps.borrow_mut().retain(|id, _| rows.iter().any(|r| r.id == *id));
-        for (k, row) in rows.iter().enumerate() {
-            let dy = PITCH * k as f32 + self.view().1;
+        self.bitmaps.borrow_mut().retain(|id, _| lists.iter().flatten().any(|r| r.id == *id));
+        for (column, k, row) in lists.iter().enumerate().flat_map(|(column, rows)| rows.iter().enumerate().map(move |(k, row)| (column, k, row))) {
+            let (dx, dy) = (COLUMN_DX[column], PITCH * k as f32 + self.view(column).1);
             if let Some(b) = self.bitmap(g, row) {
-                let rc = D2D_RECT_F { left: ICON_X, top: ICON_Y + dy, right: ICON_X + ICON as f32, bottom: ICON_Y + dy + ICON as f32 };
+                let rc = D2D_RECT_F { left: ICON_X + dx, top: ICON_Y + dy, right: ICON_X + dx + ICON as f32, bottom: ICON_Y + dy + ICON as f32 };
                 unsafe { g.t.DrawBitmap(&b, Some(&rc), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
             }
-            g.text(&row.name, NAME_X, ICON_Y - 1.0 + dy, NAME_W, 16.0, 11.0, 0, NAME, LEFT);
+            g.text(&row.name, NAME_X + dx, ICON_Y - 1.0 + dy, NAME_W, 16.0, 11.0, 0, NAME, LEFT);
 
             // Level tick above the line, then the line: black with a light edge under it.
             let level = (row.peak * LEVEL_PX).round().clamp(0.0, TRACK_W);
             if level >= 1.0 && !row.mute {
-                g.fill(TRACK_X, LINE_Y - 3.0 + dy, level, 3.0, level_colour, 1.0);
+                g.fill(TRACK_X + dx, LINE_Y - 3.0 + dy, level, 3.0, level_colour, 1.0);
             }
-            g.fill(TRACK_X, LINE_Y + dy, LINE_W, 1.0, 0x000000, 1.0);
-            g.fill(TRACK_X, LINE_Y + 1.0 + dy, LINE_W, 1.0, line, 1.0);
+            g.fill(TRACK_X + dx, LINE_Y + dy, LINE_W, 1.0, 0x000000, 1.0);
+            g.fill(TRACK_X + dx, LINE_Y + 1.0 + dy, LINE_W, 1.0, line, 1.0);
 
-            let hx = (TRACK_X + row.vol.clamp(0.0, 1.0) * TRACK_W).round();
+            let hx = (TRACK_X + dx + row.vol.clamp(0.0, 1.0) * TRACK_W).round();
             g.fill(hx, HANDLE.0 + dy, HANDLE.1, HANDLE.2, BG, 1.0);
             g.rr_o(hx, HANDLE.0 + dy, HANDLE.1, HANDLE.2, 0.0, 1.0, LINE, 1.0);
 
             // Muted: the button is filled red with a white M.
             if row.mute {
-                g.rr(MUTE.0, MUTE.1 + dy, MUTE.2, MUTE.3, 3.0, MUTED, 1.0);
+                g.rr(MUTE.0 + dx, MUTE.1 + dy, MUTE.2, MUTE.3, 3.0, MUTED, 1.0);
             } else {
-                g.rr_o(MUTE.0, MUTE.1 + dy, MUTE.2, MUTE.3, 2.5, 1.0, LINE, 1.0);
+                g.rr_o(MUTE.0 + dx, MUTE.1 + dy, MUTE.2, MUTE.3, 2.5, 1.0, LINE, 1.0);
             }
-            g.text("M", MUTE.0, MUTE.1 + dy, MUTE.2 + 1.0, MUTE.3 + 1.0, 10.0, if row.mute { BOLD } else { 0 }, if row.mute { 0xFFFFFF } else { LINE }, CENTER);
+            g.text("M", MUTE.0 + dx, MUTE.1 + dy, MUTE.2 + 1.0, MUTE.3 + 1.0, 10.0, if row.mute { BOLD } else { 0 }, if row.mute { 0xFFFFFF } else { LINE }, CENTER);
         }
     }
 }
@@ -338,6 +353,7 @@ const LEVEL_PX: f32 = 72.0;
 
 struct Sess {
     id: u64,
+    column: usize,
     inst: String,
     pid: u32,
     exe: String,
@@ -352,7 +368,12 @@ struct Sess {
 
 #[derive(Default)]
 struct Worker {
-    mgr: Option<IAudioSessionManager2>,
+    devices: Vec<Device>,
+    /// Refreshes left until the playback devices are looked up again.
+    keep: u32,
+    /// Where each process last played.
+    last: HashMap<u32, Vec<usize>>,
+    choice: Option<Choice>,
     sess: Vec<Sess>,
     next_id: u64,
 }
@@ -373,23 +394,32 @@ impl Worker {
         }
     }
 
-    /// Reads the session list of the Voicemeeter Input endpoint again, keeping what is known of old sessions.
+    /// Reads the session lists of the playback devices again, keeping what is known of old sessions.
     unsafe fn refresh(&mut self) {
-        if self.mgr.is_none() {
-            self.mgr = find_endpoint().ok().flatten();
+        if self.keep == 0 || self.devices.is_empty() {
+            self.devices = devices().unwrap_or_default();
+            self.keep = 10;
         }
-        let Some(mgr) = &self.mgr else {
-            self.sess.clear();
-            return;
-        };
-        let Ok(list) = sessions(mgr) else {
-            // The device went away (driver restart): look for it again next time.
-            self.mgr = None;
-            self.sess.clear();
-            return;
-        };
+        self.keep -= 1;
+        let mut all = Vec::new();
+        for (d, device) in self.devices.iter().enumerate() {
+            match sessions(&device.mgr) {
+                Ok(list) => all.extend(list.into_iter().map(|s| (d, s))),
+                // The device went away (driver restart): look for them all again next time.
+                Err(_) => self.keep = 0,
+            }
+        }
+        let seen: Vec<Seen> = all.iter().map(|(d, s)| Seen { pid: s.pid, device: *d, active: s.active }).collect();
+        let (devices, choice) = (&self.devices, &mut self.choice);
+        let shown = places(&seen, &mut self.last, |pid| {
+            let id = choice.get_or_insert_with(|| Choice::new()).of(pid)?;
+            devices.iter().position(|d| id.contains(&d.id))
+        }, devices.iter().position(|d| d.default));
+        let list = all.into_iter().zip(shown).filter_map(|((_, s), at)| Some((self.devices[at?].column?, s)));
+        let mut list: Vec<(usize, Found)> = list.collect();
+        list.sort_by_key(|(column, _)| *column);
         let mut old = std::mem::take(&mut self.sess);
-        for (ctl, inst, pid) in list {
+        for (column, Found { ctl, inst, pid, .. }) in list {
             let Ok(vol) = ctl.cast::<ISimpleAudioVolume>() else { continue };
             let meter = ctl.cast::<IAudioMeterInformation>().ok();
             let mut s = match old.iter().position(|o| o.inst == inst) {
@@ -397,6 +427,7 @@ impl Worker {
                     let mut s = old.swap_remove(i);
                     s.vol = vol;
                     s.meter = meter;
+                    s.column = column;
                     s
                 }
                 None => {
@@ -404,6 +435,7 @@ impl Worker {
                     self.next_id += 1;
                     Sess {
                         id: self.next_id,
+                        column,
                         inst,
                         pid,
                         product: product_name(&exe),
@@ -432,6 +464,7 @@ impl Worker {
             .iter()
             .map(|s| Row {
                 id: s.id,
+                column: s.column,
                 pid: s.pid,
                 name: s.name.clone(),
                 icon: s.icon.clone(),
@@ -443,28 +476,128 @@ impl Worker {
     }
 }
 
-/// The render endpoint named "Voicemeeter Input (...)": the device behind the first virtual input.
-unsafe fn find_endpoint() -> Result<Option<IAudioSessionManager2>> {
-    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let col = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-    for i in 0..col.GetCount()? {
-        let dev = col.Item(i)?;
-        let name = dev.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string();
-        if name.to_ascii_lowercase().starts_with("voicemeeter input") {
-            return Ok(Some(dev.Activate(CLSCTX_ALL, None)?));
-        }
-    }
-    Ok(None)
+/// A playback device of Windows.
+struct Device {
+    /// Its identifier, in small letters.
+    id: String,
+    /// The virtual input behind it. `None` for all other devices.
+    column: Option<usize>,
+    default: bool,
+    mgr: IAudioSessionManager2,
 }
 
-/// The application sessions of an endpoint in Windows' order: (control, instance identifier, process id).
-unsafe fn sessions(mgr: &IAudioSessionManager2) -> Result<Vec<(IAudioSessionControl2, String, u32)>> {
+/// The playback devices in use. The others than the virtual inputs' only tell that an application left.
+unsafe fn devices() -> Result<Vec<Device>> {
+    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let default = en.GetDefaultAudioEndpoint(eRender, eMultimedia).and_then(|d| d.GetId()).map(|p| take(p).to_lowercase()).unwrap_or_default();
+    let col = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+    let mut out = Vec::new();
+    for i in 0..col.GetCount()? {
+        let dev = col.Item(i)?;
+        let Ok(id) = dev.GetId().map(|p| take(p).to_lowercase()) else { continue };
+        let Ok(name) = dev.OpenPropertyStore(STGM_READ).and_then(|p| p.GetValue(&PKEY_Device_FriendlyName)) else { continue };
+        let name = name.to_string().to_ascii_lowercase();
+        let Ok(mgr) = dev.Activate(CLSCTX_ALL, None) else { continue };
+        out.push(Device { column: DEVICES.iter().position(|d| name.starts_with(d)), default: id == default, id, mgr });
+    }
+    Ok(out)
+}
+
+/// A session of a process on a device.
+struct Seen {
+    pid: u32,
+    device: usize,
+    active: bool,
+}
+
+/// On which device to show each session, `None`: not at all. A process is shown where it plays. While it
+/// is silent it is where the user sent it in Windows, even before it has a session there; else where it
+/// played last, else on the default device.
+fn places(seen: &[Seen], last: &mut HashMap<u32, Vec<usize>>, mut chosen: impl FnMut(u32) -> Option<usize>, default: Option<usize>) -> Vec<Option<usize>> {
+    last.retain(|pid, _| seen.iter().any(|s| s.pid == *pid));
+    let mut out = vec![None; seen.len()];
+    for (first, s) in seen.iter().enumerate() {
+        if seen[..first].iter().any(|o| o.pid == s.pid) {
+            continue;
+        }
+        let of = |active: bool| seen.iter().filter(move |o| o.pid == s.pid && (o.active || !active)).map(|o| o.device).collect::<Vec<_>>();
+        let (on, playing) = (of(false), of(true));
+        let place = if !playing.is_empty() {
+            last.insert(s.pid, playing.clone());
+            playing
+        } else if let Some(d) = chosen(s.pid) {
+            // Once the choice is taken back, it is on the default device.
+            last.insert(s.pid, default.into_iter().collect());
+            if !on.contains(&d) {
+                // One of its old sessions stands for it until it plays there.
+                out[first] = Some(d);
+                continue;
+            }
+            vec![d]
+        } else if let Some(before) = last.get(&s.pid).filter(|b| b.iter().any(|d| on.contains(d))) {
+            before.clone()
+        } else if let Some(d) = default.filter(|d| on.contains(d)) {
+            vec![d]
+        } else {
+            on
+        };
+        for (o, out) in seen.iter().zip(&mut out) {
+            if o.pid == s.pid && place.contains(&o.device) {
+                *out = Some(o.device);
+            }
+        }
+    }
+    out
+}
+
+/// Reads which playback device the user gave an application in Windows' volume mixer. Windows has no
+/// public interface for it; without the known one the answer is always `None`.
+struct Choice(Option<IUnknown>);
+
+impl Choice {
+    /// Windows 11, and Windows 10 before it: the same methods under two identifiers.
+    const IDS: [GUID; 2] = [GUID::from_u128(0xab3d4648_e242_459f_b02f_541c70306324), GUID::from_u128(0x2a59116d_6c4f_45e0_a74f_707e3fef9258)];
+    /// The place of the reading method in the interface.
+    const READ: usize = 26;
+
+    unsafe fn new() -> Choice {
+        let factory = RoGetActivationFactory::<IInspectable>(&HSTRING::from("Windows.Media.Internal.AudioPolicyConfig"));
+        Choice(factory.ok().and_then(|f| {
+            Self::IDS.iter().find_map(|id| {
+                let mut p = std::ptr::null_mut();
+                (f.query(id, &mut p).is_ok() && !p.is_null()).then(|| IUnknown::from_raw(p))
+            })
+        }))
+    }
+
+    /// The identifier of the device, in small letters. `None` when the application follows the default.
+    unsafe fn of(&self, pid: u32) -> Option<String> {
+        type Read = unsafe extern "system" fn(*mut c_void, u32, i32, i32, *mut HSTRING) -> HRESULT;
+        let this = self.0.as_ref()?.as_raw();
+        let read: Read = std::mem::transmute(*(*(this as *const *const *const c_void)).add(Self::READ));
+        let mut id = HSTRING::new();
+        read(this, pid, eRender.0, eMultimedia.0, &mut id).ok().ok()?;
+        (!id.is_empty()).then(|| id.to_string_lossy().to_lowercase())
+    }
+}
+
+/// An application's session on a device.
+struct Found {
+    ctl: IAudioSessionControl2,
+    inst: String,
+    pid: u32,
+    active: bool,
+}
+
+/// The application sessions of an endpoint in Windows' order.
+unsafe fn sessions(mgr: &IAudioSessionManager2) -> Result<Vec<Found>> {
     let list = mgr.GetSessionEnumerator()?;
     let mut out = Vec::new();
     for j in 0..list.GetCount()? {
         let Ok(ctl) = list.GetSession(j).and_then(|c| c.cast::<IAudioSessionControl2>()) else { continue };
         // S_OK (0) = the system-sounds session, which Voicemeeter does not list.
-        if ctl.IsSystemSoundsSession().0 == 0 || ctl.GetState().map_or(true, |s| s == AudioSessionStateExpired) {
+        let Ok(state) = ctl.GetState() else { continue };
+        if ctl.IsSystemSoundsSession().0 == 0 || state == AudioSessionStateExpired {
             continue;
         }
         let pid = ctl.GetProcessId().unwrap_or(0);
@@ -472,7 +605,7 @@ unsafe fn sessions(mgr: &IAudioSessionManager2) -> Result<Vec<(IAudioSessionCont
             continue;
         }
         let inst = ctl.GetSessionInstanceIdentifier().map(|p| take(p)).unwrap_or_default();
-        out.push((ctl, inst, pid));
+        out.push(Found { ctl, inst, pid, active: state == AudioSessionStateActive });
     }
     Ok(out)
 }
@@ -631,7 +764,7 @@ unsafe fn icon_pixels(exe: &str) -> Option<Vec<u8>> {
 
 /// Handles `--apps`, `--apps-vol <row> <0..1>` and `--apps-mute <row> <0|1>`. False when `args` is something else.
 ///
-/// `--apps` prints the list exactly as the window shows it. The other two write one row's volume
+/// `--apps` prints the lists exactly as the window shows them, `--apps-where` every session of every device. The other two write one row's volume
 /// or mute (row 1 = the top row) and leave it.
 pub fn cli(args: &[String]) -> bool {
     let Some(first) = args.first() else { return false };
@@ -642,8 +775,19 @@ pub fn cli(args: &[String]) -> bool {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let mut w = Worker::default();
         w.refresh();
-        if w.mgr.is_none() {
-            println!("no \"Voicemeeter Input\" playback device");
+        if w.devices.iter().all(|d| d.column.is_none()) {
+            println!("no playback device of Voicemeeter");
+        }
+        // Every session on every device, and the device chosen in Windows for its process.
+        if first == "--apps-where" {
+            let choice = Choice::new();
+            for d in &w.devices {
+                println!("{:?} default={} {}", d.column.map(|c| c + 1), d.default as u8, d.id);
+                for s in sessions(&d.mgr).unwrap_or_default() {
+                    println!("    pid={} playing={} chosen={:?} {}", s.pid, s.active as u8, choice.of(s.pid), exe_path(s.pid).rsplit('\\').next().unwrap_or(""));
+                }
+            }
+            return true;
         }
         let row = args.get(1).and_then(|a| a.parse::<usize>().ok()).and_then(|n| w.sess.get(n.wrapping_sub(1)));
         match (first.as_str(), row, args.get(2).and_then(|a| a.parse::<f32>().ok())) {
@@ -658,8 +802,9 @@ pub fn cli(args: &[String]) -> bool {
         let rows = w.rows();
         for (k, (s, r)) in w.sess.iter().zip(rows).enumerate() {
             println!(
-                "{} pid={} vol={:.3} mute={} peak={:.4} icon={} name={:?} exe={}",
+                "{} input={} pid={} vol={:.3} mute={} peak={:.4} icon={} name={:?} exe={}",
                 k + 1,
+                r.column + 1,
                 r.pid,
                 r.vol,
                 r.mute as u8,
@@ -671,4 +816,59 @@ pub fn cli(args: &[String]) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(list: &[(u32, usize, bool)]) -> Vec<Seen> {
+        list.iter().map(|&(pid, device, active)| Seen { pid, device, active }).collect()
+    }
+
+    #[test]
+    fn an_application_is_shown_where_it_plays() {
+        let mut last = HashMap::new();
+        // Playing on 0, then moved to 2 with the old session left behind, then silent.
+        assert_eq!(places(&seen(&[(7, 0, true)]), &mut last, |_| None, None), [Some(0)]);
+        assert_eq!(places(&seen(&[(7, 0, false), (7, 2, true)]), &mut last, |_| None, Some(0)), [None, Some(2)]);
+        assert_eq!(places(&seen(&[(7, 0, false), (7, 2, false)]), &mut last, |_| None, Some(0)), [None, Some(2)]);
+        // Sent elsewhere while silent: to a device it was on before, and to a new one.
+        assert_eq!(places(&seen(&[(7, 0, false), (7, 2, false)]), &mut last, |_| Some(0), None), [Some(0), None]);
+        assert_eq!(places(&seen(&[(7, 0, false), (7, 2, false)]), &mut last, |_| Some(1), Some(0)), [Some(1), None]);
+        // And back to the default device.
+        assert_eq!(places(&seen(&[(7, 0, false), (7, 2, false)]), &mut last, |_| None, Some(0)), [Some(0), None]);
+        assert_eq!(places(&seen(&[(9, 0, false)]), &mut HashMap::new(), |_| Some(1), Some(0)), [Some(1)]);
+        // Two devices at once, and another process beside it.
+        assert_eq!(places(&seen(&[(7, 0, true), (7, 1, true), (8, 0, false)]), &mut last, |_| None, None), [Some(0), Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn the_mouse_works_on_every_list() {
+        let row = |id, column| Row { id, column, pid: 1, name: String::new(), icon: None, vol: 1.0, mute: false, peak: 0.0 };
+        let (tx, rx) = channel();
+        let rows = Arc::new(Mutex::new(vec![row(1, 0), row(2, 1), row(3, 2), row(4, 2)]));
+        let mut apps = Apps { rows, tx, drag: None, held: HashMap::new(), bitmaps: RefCell::new(HashMap::new()), place: Place::Top, first: [0.0; 3] };
+        // The second application of the third list: its line in the middle, then dragged to a quarter.
+        let (x, y) = (TRACK_X + COLUMN_DX[2], LINE_Y + BELOW_DY + PITCH);
+        assert!(apps.down(x + TRACK_W / 2.0 + 3.0, y));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Vol(4, v)) if (v - 0.5).abs() < 0.02));
+        apps.moved(x + TRACK_W / 4.0 + 3.0);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Vol(4, v)) if (v - 0.25).abs() < 0.02));
+        apps.up();
+        // Its M button on the second list, and the first list where it always was.
+        assert!(apps.down(MUTE.0 + COLUMN_DX[1] + 5.0, MUTE.1 + BELOW_DY + 5.0));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Mute(2, true))));
+        assert!(apps.down(MUTE.0 + 5.0, MUTE.1 + 5.0));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Mute(1, true))));
+        // The equalizer above the second list is not the list's.
+        assert!(!apps.down(MUTE.0 + COLUMN_DX[1] + 5.0, MUTE.1 + 5.0));
+    }
+
+    #[test]
+    fn a_silent_application_nothing_is_known_of() {
+        let two = [(7, 0, false), (7, 2, false)];
+        assert_eq!(places(&seen(&two), &mut HashMap::new(), |_| None, Some(2)), [None, Some(2)]);
+        assert_eq!(places(&seen(&two), &mut HashMap::new(), |_| None, None), [Some(0), Some(2)]);
+    }
 }
