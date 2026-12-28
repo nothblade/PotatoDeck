@@ -39,6 +39,11 @@ pub struct Recorder {
     pub channels: f32,
 }
 
+/// A colour made darker or lighter, in percent.
+fn shade(c: u32, percent: u32) -> u32 {
+    [16, 8, 0].into_iter().fold(0, |out, shift| out | ((c >> shift & 255) * percent / 100).min(255) << shift)
+}
+
 impl Recorder {
     pub fn new() -> Recorder {
         Recorder::default()
@@ -106,9 +111,10 @@ impl Recorder {
     /// The reels, which `draw` leaves out: they turn while the tape runs, and so are drawn on every frame.
     pub fn draw_reels(&self, g: &Gfx) {
         let turn = if self.since.is_some() { self.seconds() * 2.5 } else { 0.0 };
+        let wheels = g.knob_look().tape[5];
         for cx in [1226.5, 1319.5] {
             let cy = 175.0;
-            g.circ(cx, cy, 10.5, 0xCAE0F6, 1.0);
+            g.in_own(wheels, 0xCAE0F6, |c| g.circ(cx, cy, 10.5, c, 1.0));
             g.circ(cx, cy, 6.9, 0x24272A, 1.0);
             for k in 0..6 {
                 let a = turn + k as f32 * std::f32::consts::PI / 3.0;
@@ -122,12 +128,17 @@ impl Recorder {
     /// `housing`: paint the grey-blue housing around the bay (left out over a background picture).
     /// `edge`: the user's colour for the shell's outline over a picture, or None to leave it out.
     pub fn draw(&self, g: &Gfx, playing: bool, recording: bool, housing: bool, edge: Option<u32>) {
+        let [label, writing, body, lower, strip, _] = g.knob_look().tape;
         // Housing, the black bay and the cassette shell.
         if housing {
             g.rr(1145.0, 100.0, 306.0, 181.0, 16.0, 0x212E36, 1.0);
             g.rr(1156.0, 111.0, 236.0, 170.0, 5.0, 0x000000, 1.0);
-            g.rr(1163.0, 119.0, 221.0, 120.0, 4.0, 0x57616C, 1.0);
+            g.in_own(body, 0x57616C, |c| g.rr(1163.0, 119.0, 221.0, 120.0, 4.0, c, 1.0));
         } else {
+            // A body in the user's colour is there over a picture, too.
+            if let Some(c) = body {
+                g.own(|| g.rr(1163.0, 119.0, 221.0, 120.0, 4.0, c, 1.0));
+            }
             // Over a picture only the outline of the shell is left.
             if let Some(c) = edge {
                 g.rr_o(1163.0, 119.0, 221.0, 120.0, 4.0, 1.0, c, 1.0);
@@ -135,22 +146,23 @@ impl Recorder {
         }
 
         // Label.
-        g.rr(LABEL.0, LABEL.1, LABEL.2, LABEL.3, 4.0, 0xDCDCC8, 1.0);
+        g.in_own(label, 0xDCDCC8, |c| g.rr(LABEL.0, LABEL.1, LABEL.2, LABEL.3, 4.0, c, 1.0));
+        let line = |text: &str, y: f32, usual: u32| g.in_own(writing, usual, |c| g.text(text, 1171.0, y, 206.0, 14.0, 11.0, 0, c, LEFT));
         if self.file.is_empty() {
-            g.text("Click to Select Audio file for Playback", 1171.0, 125.0, 206.0, 14.0, 11.0, 0, 0x111111, LEFT);
-            g.text("Or click on Record Button below", 1171.0, 140.0, 206.0, 14.0, 11.0, 0, 0x6A6A62, LEFT);
+            line("Click to Select Audio file for Playback", 125.0, 0x111111);
+            line("Or click on Record Button below", 140.0, 0x6A6A62);
         } else {
             let path = std::path::Path::new(&self.file);
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let folder = path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            g.text(&name, 1171.0, 125.0, 206.0, 14.0, 11.0, 0, 0x111111, LEFT);
-            g.text(&folder, 1171.0, 140.0, 206.0, 14.0, 11.0, 0, 0x6A6A62, LEFT);
+            line(&name, 125.0, 0x111111);
+            line(&folder, 140.0, 0x6A6A62);
         }
 
         // The darker window across the middle of the shell.
-        if housing {
-            g.fill(1168.0, 161.0, 211.0, 1.0, 0x3F464E, 1.0);
-            g.fill(1168.0, 162.0, 211.0, 73.0, 0x454A52, 1.0);
+        if housing || body.is_some() {
+            g.in_own(body.map(|c| shade(c, 72)), 0x3F464E, |c| g.fill(1168.0, 161.0, 211.0, 1.0, c, 1.0));
+            g.in_own(body.map(|c| shade(c, 78)), 0x454A52, |c| g.fill(1168.0, 162.0, 211.0, 73.0, c, 1.0));
         }
 
         // Level grid: 13 columns by 8 rows of 2x2 cells. The recorder's level is not in the API, so no cell is lit.
@@ -167,8 +179,8 @@ impl Recorder {
         }
 
         // Clock.
-        g.fill(1244.0, 164.0, 59.0, 22.0, 0x2F3237, 1.0);
-        g.fill(1246.0, 166.0, 55.0, 18.0, 0x373433, 1.0);
+        g.in_own(strip.map(|c| shade(c, 80)), 0x2F3237, |c| g.fill(1244.0, 164.0, 59.0, 22.0, c, 1.0));
+        g.in_own(strip, 0x373433, |c| g.fill(1246.0, 166.0, 55.0, 18.0, c, 1.0));
         let s = self.seconds() as u32;
         let clock = if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{:02}:{:02}", s / 60, s % 60) };
         g.text(&clock, 1244.0, 164.0, 59.0, 22.0, 11.0, 0, 0xC8C8C8, CENTER);
@@ -191,17 +203,22 @@ impl Recorder {
         }
 
         // The strip of tape.
-        g.fill(1170.0, 189.0, 207.0, 16.0, 0x6E6E6E, 1.0);
-        g.fill(1171.0, 190.0, 205.0, 14.0, 0x545454, 1.0);
+        g.in_own(strip.map(|c| shade(c, 130)), 0x6E6E6E, |c| g.fill(1170.0, 189.0, 207.0, 16.0, c, 1.0));
+        g.in_own(strip, 0x545454, |c| g.fill(1171.0, 190.0, 205.0, 14.0, c, 1.0));
 
         // The trapezoid at the bottom: one pixel row at a time, with its light left and top edge and dark right edge.
         for row in 0..30 {
             let y = 209.0 + row as f32;
             let left = 1208.5 - row as f32 * 0.27;
             let right = 1339.0 + row as f32 * 0.23;
-            g.fill(left, y, right - left, 1.0, if row == 0 { 0x7D8C9C } else { 0x57616C }, 1.0);
-            g.fill(left, y, 1.0, 1.0, 0x7D8C9C, 1.0);
-            g.fill(right, y, 1.0, 1.0, 0x343135, 1.0);
+            let part = |usual: u32, percent: u32, x: f32, w: f32| g.in_own(lower.map(|c| shade(c, percent)), usual, |c| g.fill(x, y, w, 1.0, c, 1.0));
+            if row == 0 {
+                part(0x7D8C9C, 140, left, right - left);
+            } else {
+                part(0x57616C, 100, left, right - left);
+            }
+            part(0x7D8C9C, 140, left, 1.0);
+            part(0x343135, 55, right, 1.0);
         }
         let (rate, channels) = (if self.rate > 0.0 { self.rate } else { 48000.0 }, if self.channels > 0.0 { self.channels } else { 2.0 });
         g.text(&format!("{rate:.0} Hz"), 1212.0, 211.0, 70.0, 16.0, 11.0, 0, 0xD8D8D8, LEFT);

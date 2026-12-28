@@ -19,7 +19,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
-use crate::knobs;
+use crate::knobs::{self, Inside};
 use crate::layout::*;
 
 pub const BOLD: u8 = 1;
@@ -334,6 +334,23 @@ impl Gfx {
         self.see_through.set(was);
         self.lit.set(lit);
         self.tints.set(tints);
+    }
+
+    /// Draws in the user's colour as it is, or else in Voicemeeter's.
+    pub fn in_own(&self, own: Option<u32>, usual: u32, draw: impl FnOnce(u32)) {
+        match own {
+            Some(c) => self.own(|| draw(c)),
+            None => draw(usual),
+        }
+    }
+
+    /// Fills the inside of a control with the user's colour. False when they chose none.
+    pub fn inside(&self, kind: knobs::Inside, fill: impl FnOnce(u32)) -> bool {
+        let own = self.knob_look.get().fills[kind as usize];
+        if let Some(hex) = own {
+            self.own(|| fill(hex));
+        }
+        own.is_some()
     }
 
     pub fn surround_look(&self, parts: [bool; 3]) {
@@ -919,11 +936,13 @@ pub fn knob(g: &Gfx, wd: &Widget, v: f32, min: f32, max: f32, def: f32, style: K
     match style {
         KnobStyle::Small => {
             // 40 px across, 2.5 px ring, value centred inside.
+            g.inside(Inside::RoundKnob, |hex| g.circ(cx, cy, r - 1.25, hex, 1.0));
             g.ellipse_o(cx, cy, r - 1.25, r - 1.25, 2.5, if moved { GREEN } else { RING }, 1.0);
             g.text(&num(v), cx - r + 0.5, cy - 8.0, r * 2.0, 16.0, 12.0, CT, if moved { GREEN } else { 0x5B7A96 }, CENTER);
             g.circ(cx + ang.cos() * (r - 8.0), cy + ang.sin() * (r - 8.0), 2.7, dot.unwrap_or(0xD0D6DC), 1.0);
         }
         KnobStyle::Eq(dx, dy) => {
+            g.inside(Inside::RoundKnob, |hex| g.circ(cx, cy, r - 1.5, hex, 1.0));
             g.ellipse_o(cx, cy, r - 1.5, r - 1.5, 3.0, if moved { GREEN } else { RING }, 1.0);
             g.circ(cx + ang.cos() * (r - 8.0), cy + ang.sin() * (r - 8.0), 3.0, dot.unwrap_or(0xD8DEE4), 1.0);
             // The original writes a boosted band in red and a cut one in green.
@@ -931,6 +950,7 @@ pub fn knob(g: &Gfx, wd: &Widget, v: f32, min: f32, max: f32, def: f32, style: K
             g.text_sx(&format!("{v:.1}"), cx + dx - 25.0, cy + dy - 13.0, 50.0, 26.0, 22.0, 0, color, CENTER, 0.70);
         }
         KnobStyle::Tiny => {
+            g.inside(Inside::FxReturn, |hex| g.circ(cx, cy, r - 0.6, hex, 1.0));
             g.ellipse_o(cx, cy, r - 0.6, r - 0.6, 1.2, if moved { GREEN } else { 0x3F5365 }, 1.0);
             g.circ(cx + ang.cos() * (r - 4.5), cy + ang.sin() * (r - 4.5), 1.4, dot.unwrap_or(0xD0D6DC), 1.0);
         }
@@ -970,7 +990,7 @@ pub fn fader(g: &Gfx, wd: &Widget, v: f32, zero_y: f32, px_db: f32, r: f32, half
         return knobs::knob(g, cx, ky, r, v, ring, picture);
     }
     let track = || g.rr_o(cx - half - 0.5, top, half * 2.0 + 1.0, h, half + 0.5, 1.5, line, 1.0);
-    match g.knob_look().shape.tag(ky, r) {
+    match g.knob_look().tag(ky, r) {
         // The value stands over the knob: the track leaves a gap for it.
         Some((gap, high)) => {
             g.clip(cx - half - 4.0, top - 4.0, half * 2.0 + 8.0, gap - top + 4.0);
@@ -1030,6 +1050,8 @@ pub fn toggle(g: &Gfx, wd: &Widget, v: f32, label: &str, style: Tog, color: u32)
             // 1 px outline, small arrow, bus name in regular weight.
             let c = if on { color } else { DIM };
             let small = w < 38.0;
+            let round = if small { 8.0 } else { 7.0 };
+            g.inside(Inside::Routing, |hex| g.rr(x + 0.5, y + 0.5, w - 1.0, h - 1.0, round, hex, 1.0));
             g.rr_o(x, y, w, h, if small { 8.0 } else { 7.0 }, if on { 1.3 } else { 1.0 }, c, 1.0);
             let cy = y + h / 2.0;
             let (ax, ah) = if small { (x + 5.0, 5.0) } else { (x + 7.0, 5.5) };
@@ -1050,6 +1072,8 @@ pub fn toggle(g: &Gfx, wd: &Widget, v: f32, label: &str, style: Tog, color: u32)
             let state = v.round() as i32;
             let tiny = h < 20.0;
             let c = if on { color } else { DIM };
+            let round = if tiny { 4.0 } else { 7.0 };
+            g.inside(Inside::Button, |hex| g.rr(x + 0.5, y + 0.5, w - 1.0, h - 1.0, round, hex, 1.0));
             if on && tiny {
                 g.rr(x, y, w, h, 4.0, color, 0.14);
             }
@@ -1077,6 +1101,7 @@ pub fn toggle(g: &Gfx, wd: &Widget, v: f32, label: &str, style: Tog, color: u32)
         }
         Tog::Post => {
             let c = if on { color } else { DIM };
+            g.inside(Inside::Button, |hex| g.rr(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 4.0, hex, 1.0));
             if on {
                 g.rr(x, y, w, h, 4.0, color, 0.14);
             }
@@ -1084,7 +1109,9 @@ pub fn toggle(g: &Gfx, wd: &Widget, v: f32, label: &str, style: Tog, color: u32)
             g.text_sx(label, x, y, w, h, 9.0, PIXEL, c, CENTER, 0.95);
         }
         Tog::Box => {
-            g.rr(x, y, w, h, 9.0, 0x22303C, 1.0);
+            if !g.inside(Inside::Effect, |hex| g.rr(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 9.0, hex, 1.0)) {
+                g.rr(x, y, w, h, 9.0, 0x22303C, 1.0);
+            }
             g.rr_o(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 9.0, 2.0, if on { color } else { 0x4B6980 }, 1.0);
             let c = if on { color } else { 0x6F8CA0 };
             g.text_sx(label, x + 6.0, y + 4.0, w - 9.0, 17.0, 13.0, BOLD | CT, c, LEFT, 0.95);
@@ -1253,10 +1280,13 @@ pub fn mode(g: &Gfx, wd: &Widget, active: usize) {
         Some(c) if active != 0 => ((c >> 16 & 255) * 3 / 10) << 16 | ((c >> 8 & 255) * 3 / 10) << 8 | (c & 255) * 3 / 10,
         _ => dot,
     };
+    let filled = g.inside(Inside::Button, |hex| g.rr(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 7.0, hex, 1.0));
     if active == 0 {
         g.rr_o(x, y, w, h, 7.0, 1.0, DIM, 1.0);
     } else {
-        g.rr(x, y, w, h, 7.0, 0x212F3A, 1.0);
+        if !filled {
+            g.rr(x, y, w, h, 7.0, 0x212F3A, 1.0);
+        }
         g.rr_o(x, y, w, h, 7.0, 1.3, main, 1.0);
     }
     let mut lines = MODES[active.min(MODE_COUNT - 1)].1.split('\n');
@@ -1277,7 +1307,9 @@ pub fn action(g: &Gfx, wd: &Widget, icon: Icon, lit: bool) {
     // Over a picture, or in a colour of the user's, the lit button is as empty as the others: only its
     // icon is white.
     let plain = own.is_some() || g.pictured();
-    g.rr(x, y, w, h, 3.0, if lit && !plain { 0x71899B } else { 0x11222C }, 1.0);
+    if !g.inside(Inside::Cassette, |hex| g.rr(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 3.0, hex, 1.0)) {
+        g.rr(x, y, w, h, 3.0, if lit && !plain { 0x71899B } else { 0x11222C }, 1.0);
+    }
     match own {
         Some(c) => g.rr_o_own(x, y, w, h, 3.0, c),
         None => g.rr_o(x, y, w, h, 3.0, 1.0, 0x3E566B, 1.0),
@@ -1303,7 +1335,9 @@ pub fn action(g: &Gfx, wd: &Widget, icon: Icon, lit: bool) {
 /// Hardware output selector in the top bar: flat box, bus name, arrow.
 pub fn device_out(g: &Gfx, wd: &Widget, bus: usize) {
     let (x, y, w, h) = (wd.x, wd.y, wd.w, wd.h);
-    g.fill(x, y, w, h, 0x3C5267, 1.0);
+    if !g.inside(Inside::DeviceOut, |hex| g.fill(x, y, w, h, hex, 1.0)) {
+        g.fill(x, y, w, h, 0x3C5267, 1.0);
+    }
     g.rr_o(x, y, w, h, 0.0, 1.0, 0x5B6C76, 1.0);
     let look = g.knob_look.get();
     if !look.out_arrows {
@@ -1324,6 +1358,7 @@ pub fn win_button(g: &Gfx, wd: &Widget, button: WinBtn) {
     let (x, y, w, h) = (wd.x, wd.y, wd.w, wd.h);
     match button {
         WinBtn::Menu => {
+            g.inside(Inside::Top, |hex| g.rr(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 4.0, hex, 1.0));
             g.rr_o(x, y, w, h, 4.0, 1.0, 0x5F717D, 1.0);
             // The dark inner line on the right and bottom that gives the original its bevel.
             g.fill(x + w, y + 3.0, 1.0, h - 5.0, 0x293845, 1.0);
@@ -1333,6 +1368,7 @@ pub fn win_button(g: &Gfx, wd: &Widget, button: WinBtn) {
             );
         }
         WinBtn::Settings => {
+            g.inside(Inside::Top, |hex| g.rr(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 4.0, hex, 1.0));
             g.rr_o(x, y, w, h, 4.0, 1.0, 0x5F717D, 1.0);
             for (k, knob_x) in [14.0, 8.0, 14.0].iter().enumerate() {
                 let ly = y + 6.0 + 6.0 * k as f32;
@@ -1505,6 +1541,7 @@ pub fn thin_meter(g: &Gfx, x: f32, y: f32, h: f32, inset: f32, levels: &[f32]) {
 /// bus in place of the bus name, no arrow. Lit like the plain button when the strip is sent to the bus.
 pub fn route_value(g: &Gfx, wd: &Widget, v: f32, gain: f32, color: u32) {
     let on = v > 0.5;
+    g.inside(Inside::Routing, |hex| g.rr(wd.x + 0.5, wd.y + 0.5, wd.w - 1.0, wd.h - 1.0, 7.0, hex, 1.0));
     g.rr_o(wd.x, wd.y, wd.w, wd.h, 7.0, if on { 1.3 } else { 1.0 }, if on { color } else { DIM }, 1.0);
     g.text(&format!("{gain:.1}"), wd.x, wd.y, wd.w + 1.0, wd.h, 13.0, BOLD | CT, if on { color } else { 0x5B7A96 }, CENTER);
 }

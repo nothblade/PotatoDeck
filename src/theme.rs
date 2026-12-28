@@ -933,7 +933,7 @@ impl Theme {
             if cut.is_some() {
                 // A knob is small: its bitmaps are made close to the size of the largest knob on the screen, so
                 // that a large picture is drawn smoothly and a GIF stays cheap.
-                let most = self.knob.shape.outline(0.0, 0.0, knobs::STRIP_R, 0.0);
+                let most = self.knob.outline(0.0, 0.0, knobs::STRIP_R, 0.0);
                 let less = smaller(frames.w, frames.h, most.hw * 2.0 * g.scale(), most.hh * 2.0 * g.scale(), fit[2]);
                 if panel.less.replace(less) != less {
                     bitmaps.clear();

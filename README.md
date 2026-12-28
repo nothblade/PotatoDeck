@@ -59,10 +59,12 @@ Voicemeeter starts with Windows, it starts with its original interface; close it
 - **Free pictures** (Background and themes page): up to ten pictures over the background and under every
   control. "Move pictures" lets you drag and resize them on the deck; Esc or Done ends it.
 - **Knobs and arrows**: the Faders page has seven knob shapes and a picture inside the knob. The Lit buttons
-  page has the colour of the small arrows, and shows or hides them. The dots inside the round knobs have
+  page has the colour of the small arrows, and shows or hides them. "Knob size" on the Faders page makes
+  the knobs smaller and larger. The dots inside the round knobs have
   their colour on the Text and outlines page, as have the lines of the application list.
 - **Colours**: "Change..." opens a colour window beside the row, the eyedropper takes a colour from anywhere
-  on the screen, "Reset" puts one colour back.
+  on the screen, "Reset" puts one colour back. "Inside colours" fills knobs and buttons; the Header and
+  Cassette pages have the colours of the logo and of the cassette.
 - Pictures may take 64 MB each and 256 MB together inside Voicemeeter. A picture that does not fit is marked
   in the settings window; a long GIF then loses its last frames.
 - **Themes**: the General page of the settings window keeps up to five complete looks (Save 1-5, Load 1-5)

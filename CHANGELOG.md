@@ -3,6 +3,21 @@
 What is new and what was fixed in each version, the newest first.
 To update, close Voicemeeter and run `update.bat`.
 
+## 1.7 - 2026-12-28
+
+New
+- "Inside colours": a colour for the inside of the fader knobs, the round knobs, the A1-B3 buttons, the
+  HARDWARE OUT buttons, Reverb and Delay, the cassette buttons, Menu and the other buttons, each on its own.
+  "Reset" takes it away.
+- Colours for the VOICEMEETER logo and the word Potato, on the Header page.
+- Colours for the cassette: the label and its writing, the body, the lower part, the tape and the wheels.
+- "Knob size" on the Faders page makes the fader knobs smaller and larger, in every shape.
+
+Fixed
+- A right click in the virtual inputs changes the view of the column under the mouse. Before, it always
+  changed the first one.
+- The old version number under the logo is gone.
+
 ## 1.6 - 2026-12-26
 
 New

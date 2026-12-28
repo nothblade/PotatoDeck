@@ -180,13 +180,13 @@ pub const TOTAL: usize = COUNT + 2;
 /// The five panels are one entry of the list, and so are the five strips: which of the five is picked
 /// with the numbers beside the title.
 /// The list on the left, from top to bottom: the place an entry opens, and for "Colours and lines" its section.
-const LIST: [(usize, usize); 15] = [(BACKGROUND, 0), (LOOK, 0), (LOOK, 1), (LOOK, 2), (LOOK, 3), (LOOK, 4), (LOOK, 5), (LOOK, 6), (0, 0), (HANDLES, 0), (KNOBS, 0), (5, 0), (6, 0), (7, 0), (8, 0)];
+const LIST: [(usize, usize); 16] = [(BACKGROUND, 0), (LOOK, 0), (LOOK, 1), (LOOK, 2), (LOOK, 3), (LOOK, 4), (LOOK, 7), (LOOK, 5), (LOOK, 6), (0, 0), (HANDLES, 0), (KNOBS, 0), (5, 0), (6, 0), (7, 0), (8, 0)];
 
 fn list_rect(n: usize) -> Rc {
     let y = match n {
         0 => GROUPS[0].1,
-        1..=7 => GROUPS[1].1 + ENTRY_STEP * (n - 1) as f32,
-        _ => GROUPS[2].1 + ENTRY_STEP * (n - 8) as f32,
+        1..=8 => GROUPS[1].1 + ENTRY_STEP * (n - 1) as f32,
+        _ => GROUPS[2].1 + ENTRY_STEP * (n - 9) as f32,
     };
     (LX + 8.0, y, LW - 16.0, 28.0)
 }
@@ -266,7 +266,7 @@ const SHORT: [&str; COUNT] = [
     "Fader knobs",
 ];
 /// The groups of the list: heading, first place, Y of its first entry.
-const GROUPS: [(&str, f32); 3] = [("General", 46.0), ("Colours and lines", 106.0), ("Pictures", 346.0)];
+const GROUPS: [(&str, f32); 3] = [("General", 46.0), ("Colours and lines", 106.0), ("Pictures", 376.0)];
 
 // The layout, in units of one pixel at 100% DPI.
 const CW: f32 = 820.0;
@@ -332,14 +332,15 @@ enum Item {
     Btn(Hit),
 }
 /// The sections of that page: the tab's name, what it holds from top to bottom, and a note below.
-const TABS: [(&str, &[Item], &str); 7] = [
+const TABS: [(&str, &[Item], &str); 8] = [
     ("Text and outlines", &[Item::Colour(1), Item::Colour(0), Item::Colour(102), Item::Colour(103), Item::Colour(104), Item::Slide(0), Item::Colour(11), Item::Btn(Hit::Toggle(0)), Item::Slide(4), Item::Slide(5)], "Text, the outlines of buttons and knobs, and the separator lines between the strips\nand beside the section titles. Lit buttons keep their own colours."),
-    ("Faders", &[Item::Colour(2), Item::Colour(3), Item::Colour(4), Item::Shapes, Item::Btn(Hit::KnobValue)], "The Fader Gain sliders of every strip and bus."),
+    ("Faders", &[Item::Colour(2), Item::Colour(3), Item::Colour(4), Item::Shapes, Item::Slide(8), Item::Btn(Hit::KnobValue)], "The Fader Gain sliders of every strip and bus."),
     ("Meters", &[Item::Colour(5), Item::Colour(6), Item::Colour(7), Item::Colour(8), Item::Colour(9), Item::Slide(1), Item::Slide(2), Item::Slide(6), Item::Btn(Hit::Style)], "Meter background 0 % = no background. Fall speed: how fast a meter drops when the sound stops."),
     ("Handles", &[Item::Colour(10), Item::Colour(23), Item::Slide(3), Item::Btn(Hit::Toggle(3)), Item::Btn(Hit::Surround(0)), Item::Btn(Hit::Surround(1)), Item::Btn(Hit::Surround(2))], "The small squares of the panels. Hidden handles still work when dragged."),
     ("Lit buttons", &[Item::Colour(14), Item::Colour(15), Item::Colour(16), Item::Colour(17), Item::Colour(18), Item::Colour(19), Item::Colour(20), Item::Colour(21), Item::Colour(22), Item::Colour(100), Item::Colour(101)], "The colours of what is switched on, and the small arrows of the buttons."),
-    ("Header", &[Item::Btn(Hit::Brand(0)), Item::Btn(Hit::Brand(1)), Item::Btn(Hit::Brand(2)), Item::Btn(Hit::Brand(3)), Item::Btn(Hit::Brand(4)), Item::Btn(Hit::Brand(5))], "The pieces of the strip at the top of the deck."),
-    ("Cassette", &[Item::Colour(12), Item::Btn(Hit::Toggle(1)), Item::Colour(13), Item::Btn(Hit::Toggle(2))], "Hidden cassette buttons still work when clicked."),
+    ("Header", &[Item::Colour(114), Item::Colour(115), Item::Colour(116), Item::Colour(117), Item::Btn(Hit::Brand(0)), Item::Btn(Hit::Brand(1)), Item::Btn(Hit::Brand(2)), Item::Btn(Hit::Brand(3)), Item::Btn(Hit::Brand(4)), Item::Btn(Hit::Brand(5))], "The pieces of the strip at the top of the deck."),
+    ("Cassette", &[Item::Colour(118), Item::Colour(119), Item::Colour(120), Item::Colour(121), Item::Colour(122), Item::Colour(123), Item::Colour(12), Item::Btn(Hit::Toggle(1)), Item::Colour(13), Item::Btn(Hit::Toggle(2))], "Hidden cassette buttons still work when clicked."),
+    ("Inside colours", &[Item::Colour(105), Item::Colour(106), Item::Colour(107), Item::Colour(108), Item::Colour(109), Item::Colour(111), Item::Colour(112), Item::Colour(113), Item::Colour(110)], "Reset takes a fill away. The other buttons: mono, solo, Mute, EQ, SEL, Post, bus modes."),
 ];
 const ITEMS_Y: f32 = 56.0;
 
@@ -493,7 +494,7 @@ const BACKGROUND_SLIDES: [Slide; 3] = [
     Slide { name: "Brightness", action: BG_BRIGHT, low: 10, high: 150, default: 100, wheel: 5, style: 0 },
     Slide { name: "Sleep after", action: SLEEP_AFTER, low: 0, high: 60, default: 10, wheel: 1, style: 3 },
 ];
-const LOOK_SLIDES: [Slide; 8] = [
+const LOOK_SLIDES: [Slide; 9] = [
     Slide { name: "Line thickness", action: LINES, low: 25, high: 200, default: 100, wheel: 5, style: 0 },
     Slide { name: "Meter background", action: METER_OPACITY, low: 0, high: 100, default: 100, wheel: 5, style: 0 },
     Slide { name: "Meter brightness", action: METER_BRIGHT, low: 10, high: 150, default: 100, wheel: 5, style: 0 },
@@ -502,6 +503,7 @@ const LOOK_SLIDES: [Slide; 8] = [
     Slide { name: "Separator opacity", action: SEP_OPACITY, low: 0, high: 100, default: 100, wheel: 5, style: 0 },
     Slide { name: "Meter fall speed", action: METER_FALL, low: 10, high: 400, default: 100, wheel: 10, style: 0 },
     Slide { name: "Sleep after", action: SLEEP_AFTER, low: 0, high: 60, default: 10, wheel: 1, style: 3 },
+    Slide { name: "Knob size", action: knobs::SIZE, low: knobs::SIZES.0, high: knobs::SIZES.1, default: 100, wheel: 5, style: 0 },
 ];
 /// Where the value of that page's slider k (1..) is in `Row::extra`.
 fn look_slot(k: usize) -> usize {
@@ -510,6 +512,7 @@ fn look_slot(k: usize) -> usize {
         5 => 26,
         6 => 32,
         7 => 33,
+        8 => 34,
         3 => 17,
         _ => 5 + k,
     }
@@ -640,7 +643,7 @@ pub struct Row {
     /// Then the three colours of the mode buttons.
     /// Then the colour of the panels' three marks.
     /// Then the meters' fall speed.
-    pub extra: [i32; 34],
+    pub extra: [i32; 35],
     /// Colours and lines only.
     pub knob: knobs::Look,
 }
@@ -648,19 +651,19 @@ pub struct Row {
 impl Row {
     pub fn of(theme: &Theme, i: usize) -> Row {
         let panel = &theme.panels[i];
-        Row { caption: theme.caption(i), note: theme.note(i), opacity: panel.opacity, path: panel.paths.get(panel.current).cloned(), count: panel.paths.len(), fit: theme.fit(i), shape: panel.shape.get(), extra: [-1; 34], knob: theme.knob }
+        Row { caption: theme.caption(i), note: theme.note(i), opacity: panel.opacity, path: panel.paths.get(panel.current).cloned(), count: panel.paths.len(), fit: theme.fit(i), shape: panel.shape.get(), extra: [-1; 35], knob: theme.knob }
     }
 
     /// The main background picture: `fit[0]` is its brightness.
     pub fn background(theme: &Theme) -> Row {
         let path = theme.image().cloned();
-        Row { caption: theme.image_caption(), note: theme.image_note(), opacity: theme.opacity, count: theme.image_count(), path, fit: [theme.bright as i32, theme.sleep_after as i32, 0, 0, -1], shape: 0.0, extra: [-1; 34], knob: theme.knob }
+        Row { caption: theme.image_caption(), note: theme.image_note(), opacity: theme.opacity, count: theme.image_count(), path, fit: [theme.bright as i32, theme.sleep_after as i32, 0, 0, -1], shape: 0.0, extra: [-1; 35], knob: theme.knob }
     }
 
     /// Colours and lines: `fit` = line thickness, outline colour, text colour, fader colour (-1 = none of the user's).
     pub fn look(theme: &Theme) -> Row {
         let colour = |c: Option<u32>| c.map(|c| c as i32).unwrap_or(-1);
-        Row { caption: String::new(), note: "", opacity: 100, path: None, count: 0, fit: [theme.lines as i32, colour(theme.outlines), colour(theme.text), colour(theme.fader), colour(theme.fader_line)], shape: 0.0, extra: [colour(theme.fader_text), colour(theme.meter), colour(theme.meter_back), colour(theme.meter_frame), theme.meter_bars as i32, colour(theme.meter_mid), theme.meter_opacity as i32, theme.meter_bright as i32, colour(theme.meter_top), theme.brand.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>(), colour(theme.handle), colour(theme.sep), colour(theme.tape_edge), colour(theme.tape_btn), theme.shown[0] as i32, theme.shown[1] as i32, theme.shown[2] as i32, theme.handle_size as i32, theme.shown[3] as i32, colour(theme.lit[0]), colour(theme.lit[1]), colour(theme.lit[2]), colour(theme.lit[3]), colour(theme.lit[4]), colour(theme.lit[5]), theme.sep_thick as i32, theme.sep_opacity as i32, theme.surround.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>() + ((theme.arrows as i32) << 3), colour(theme.lit[6]), colour(theme.lit[7]), colour(theme.lit[8]), colour(theme.marks), theme.meter_fall as i32, theme.sleep_after as i32], knob: theme.knob }
+        Row { caption: String::new(), note: "", opacity: 100, path: None, count: 0, fit: [theme.lines as i32, colour(theme.outlines), colour(theme.text), colour(theme.fader), colour(theme.fader_line)], shape: 0.0, extra: [colour(theme.fader_text), colour(theme.meter), colour(theme.meter_back), colour(theme.meter_frame), theme.meter_bars as i32, colour(theme.meter_mid), theme.meter_opacity as i32, theme.meter_bright as i32, colour(theme.meter_top), theme.brand.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>(), colour(theme.handle), colour(theme.sep), colour(theme.tape_edge), colour(theme.tape_btn), theme.shown[0] as i32, theme.shown[1] as i32, theme.shown[2] as i32, theme.handle_size as i32, theme.shown[3] as i32, colour(theme.lit[0]), colour(theme.lit[1]), colour(theme.lit[2]), colour(theme.lit[3]), colour(theme.lit[4]), colour(theme.lit[5]), theme.sep_thick as i32, theme.sep_opacity as i32, theme.surround.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>() + ((theme.arrows as i32) << 3), colour(theme.lit[6]), colour(theme.lit[7]), colour(theme.lit[8]), colour(theme.marks), theme.meter_fall as i32, theme.sleep_after as i32, theme.knob.size as i32], knob: theme.knob }
     }
 
     /// Every entry of the window's list.

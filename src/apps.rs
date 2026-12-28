@@ -56,6 +56,9 @@ pub enum Place {
     Below,
 }
 
+/// The views at the start.
+const PLACES: [Place; 3] = [Place::Top, Place::Below, Place::Below];
+
 // ---- Geometry, measured from the original window (in the `Place::Top` view). Row k is 32 px below row k-1.
 const PITCH: f32 = 32.0;
 /// How far right the list of each virtual input is from the first one's.
@@ -126,8 +129,9 @@ pub struct Apps {
     held: HashMap<u64, (Option<f32>, Option<bool>, Instant)>,
     /// Icon bitmaps made for the current render target: id -> bitmap. Emptied by `new_target`.
     bitmaps: RefCell<HashMap<u64, ID2D1Bitmap>>,
-    /// Which of Voicemeeter's two views to follow. The Remote API does not tell, so it is set by hand.
-    pub place: Place,
+    /// Which of Voicemeeter's two views each virtual input shows. The Remote API does not tell, so it is
+    /// set by hand.
+    pub place: [Place; 3],
     /// How many applications are scrolled off the top of each list.
     first: [f32; 3],
 }
@@ -174,14 +178,14 @@ impl Apps {
             }
             CoUninitialize();
         });
-        Apps { rows, tx, drag: None, held: HashMap::new(), bitmaps: RefCell::new(HashMap::new()), place: Place::Top, first: [0.0; 3] }
+        Apps { rows, tx, drag: None, held: HashMap::new(), bitmaps: RefCell::new(HashMap::new()), place: PLACES, first: [0.0; 3] }
     }
 
     /// (rows shown, Y offset of the whole list) of a virtual input's list in the current view.
     fn view(&self, column: usize) -> (usize, f32) {
-        match self.place {
-            Place::Top if column == 0 => (5, 0.0),
-            _ => (4, BELOW_DY),
+        match self.place[column] {
+            Place::Top => (5, 0.0),
+            Place::Below => (4, BELOW_DY),
         }
     }
 
@@ -848,7 +852,7 @@ mod tests {
         let row = |id, column| Row { id, column, pid: 1, name: String::new(), icon: None, vol: 1.0, mute: false, peak: 0.0 };
         let (tx, rx) = channel();
         let rows = Arc::new(Mutex::new(vec![row(1, 0), row(2, 1), row(3, 2), row(4, 2)]));
-        let mut apps = Apps { rows, tx, drag: None, held: HashMap::new(), bitmaps: RefCell::new(HashMap::new()), place: Place::Top, first: [0.0; 3] };
+        let mut apps = Apps { rows, tx, drag: None, held: HashMap::new(), bitmaps: RefCell::new(HashMap::new()), place: PLACES, first: [0.0; 3] };
         // The second application of the third list: its line in the middle, then dragged to a quarter.
         let (x, y) = (TRACK_X + COLUMN_DX[2], LINE_Y + BELOW_DY + PITCH);
         assert!(apps.down(x + TRACK_W / 2.0 + 3.0, y));
@@ -863,6 +867,10 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Cmd::Mute(1, true))));
         // The equalizer above the second list is not the list's.
         assert!(!apps.down(MUTE.0 + COLUMN_DX[1] + 5.0, MUTE.1 + 5.0));
+        // Until that input alone shows its list on top.
+        apps.place[1] = Place::Top;
+        assert!(apps.down(MUTE.0 + COLUMN_DX[1] + 5.0, MUTE.1 + 5.0));
+        assert!(!apps.down(MUTE.0 + COLUMN_DX[2] + 5.0, MUTE.1 + 5.0));
     }
 
     #[test]

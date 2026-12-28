@@ -574,18 +574,18 @@ impl App {
     /// A fader is found as wide as its knob's shape is (the round one fills the whole lane).
     fn reached(&self, w: &Widget, x: f32) -> bool {
         match w.kind {
-            Kind::Fader { r, half, .. } => (x - w.x - w.w / 2.0).abs() <= self.theme.knob.shape.reach(r, half),
+            Kind::Fader { r, half, .. } => (x - w.x - w.w / 2.0).abs() <= self.theme.knob.reach(r, half),
             _ => true,
         }
     }
 
-    /// The equalizer and panner of the first virtual input exist only in its second view;
+    /// The equalizer and panner of a virtual input exist only in its second view;
     /// in the first view the application list fills that place. The insert buttons come and go, whatever the view.
     fn hidden(&self, w: &Widget) -> bool {
         if let Kind::Insert { strip } = w.kind {
             return !self.inserts.shown(strip);
         }
-        self.apps.place == apps::Place::Top && w.x >= VIRT_COLUMN.0 && w.x + w.w <= VIRT_COLUMN.1 && w.y >= 105.0 && w.y < 345.0
+        (105.0..345.0).contains(&w.y) && virtual_input(w.x + w.w / 2.0).is_some_and(|k| self.apps.place[k] == apps::Place::Top)
     }
 
     /// Remembers Ctrl and Shift from a mouse message.
@@ -856,8 +856,7 @@ impl App {
         }
         // The name of a virtual input.
         if x >= VIRT_COLUMN.0 && x < 1133.0 && (46.0..105.0).contains(&y) {
-            let k = if x < 906.0 { 0 } else if x < 1019.0 { 1 } else { 2 };
-            return After::Virtual { k, x, y };
+            return After::Virtual { k: virtual_input(x).unwrap_or(2), x, y };
         }
         // The INTELLIPAN caption: the strip's menu (reset, copy, paste, save, load).
         if (105.0..125.0).contains(&y) && STRIP_X.iter().any(|x0| x >= x0 + 7.0 && x < x0 + 120.0) {
@@ -872,12 +871,14 @@ impl App {
         }
         // The captions of the three knobs count as the knobs.
         let y = if (262.0..290.0).contains(&y) && x < VIRT_COLUMN.0 { 310.0 } else { y };
-        // A right-click on the application list, or on the equalizer knobs above it, switches the first
+        // A right-click on the application list, or on the equalizer knobs above it, switches that
         // virtual input between its two views: application list alone, or equalizer and panner with the
         // list under them. (What switches the view in the original was not found; it has both views.)
         // Any right-click in the virtual inputs' upper area does it: application list, equalizer or panner.
         if x >= VIRT_COLUMN.0 && x < 1133.0 && (105.0..490.0).contains(&y) {
-            self.apps.place = if self.apps.place == apps::Place::Top { apps::Place::Below } else { apps::Place::Top };
+            if let Some(k) = virtual_input(x) {
+                self.apps.place[k] = if self.apps.place[k] == apps::Place::Top { apps::Place::Below } else { apps::Place::Top };
+            }
             return After::Nothing;
         }
         let Some(i) = self.hit(x, y) else { return After::Nothing };
@@ -1269,14 +1270,14 @@ impl App {
         // Logo block. The name is this program's own; the layout follows the original.
         // The user can hide it, with the banner in the middle of the header.
         let brand = self.theme.brand;
+        let logo = self.theme.knob.logo;
         if brand[0] {
-            g.fill(12.0, 12.0, 49.0, 19.0, 0xFF4628, 1.0);
-            g.text_sx("VOICE", 12.0, 12.0, 49.0, 19.0, 16.0, BOLD, 0xF4F0F0, CENTER, 0.88);
-            g.text_sx("MEETER", 64.0, 12.0, 60.0, 19.0, 16.0, BOLD, 0xCCCDD1, LEFT, 0.73);
-            g.text("deck v0.1", 64.0, 30.0, 48.0, 13.0, 11.0, CT, 0x7F93A5, CENTER);
+            g.in_own(logo[0], 0xFF4628, |c| g.fill(12.0, 12.0, 49.0, 19.0, c, 1.0));
+            g.in_own(logo[1], 0xF4F0F0, |c| g.text_sx("VOICE", 12.0, 12.0, 49.0, 19.0, 16.0, BOLD, c, CENTER, 0.88));
+            g.in_own(logo[2], 0xCCCDD1, |c| g.text_sx("MEETER", 64.0, 12.0, 60.0, 19.0, 16.0, BOLD, c, LEFT, 0.73));
         }
         if brand[1] {
-            g.text("Potato", 128.0, 2.0, 96.0, 38.0, 23.0, SCRIPT | BOLD, 0xD9B278, LEFT);
+            g.in_own(logo[3], 0xD9B278, |c| g.text("Potato", 128.0, 2.0, 96.0, 38.0, 23.0, SCRIPT | BOLD, c, LEFT));
         }
         // Dark here: the lit ones are drawn over them, by `draw_lamps`.
         for k in 0..if brand[5] { 8 } else { 0 } {
@@ -1382,7 +1383,7 @@ impl App {
                 g.text(label, x, 67.0, w, 14.0, 11.0, CT, 0xC8D2DA, if g.fits(label, w, 14.0, 11.0, CT) { CENTER } else { LEFT });
             }
         }
-        for bx in &VIRT_EQ_X[if self.apps.place == apps::Place::Top { 1 } else { 0 }..] {
+        for (_, bx) in VIRT_EQ_X.iter().enumerate().filter(|(k, _)| self.apps.place[*k] == apps::Place::Below) {
             g.text_sx("EQUALIZER", bx - 25.0, 108.0, 100.0, 16.0, 14.0, BOLD, caption, CENTER, 0.84);
             g.text("Treble", bx + 24.0, 126.0, 50.0, 14.0, 11.0, CT, 0x5F86A8, CENTER);
             g.text("Bass", bx + 27.0, 247.0, 50.0, 14.0, 11.0, CT, 0x5F86A8, CENTER);
@@ -1565,15 +1566,20 @@ impl App {
             strip_meter(g, STRIP_X[i] + 6.0, self.in_shown[i * 2], self.in_shown[i * 2 + 1]);
         }
         // Virtual inputs carry 8 channels each, after the 10 hardware channels.
-        if self.apps.place == apps::Place::Below {
-            thin_meter(g, 884.0, 273.0, 66.0, 0.0, &self.in_shown[10..18]);
+        for (k, x) in [884.0, 994.0, 1104.0].into_iter().enumerate() {
+            if self.apps.place[k] == apps::Place::Below {
+                thin_meter(g, x, 273.0, 66.0, 0.0, &self.in_shown[10 + k * 8..18 + k * 8]);
+            }
         }
-        thin_meter(g, 994.0, 273.0, 66.0, 0.0, &self.in_shown[18..26]);
-        thin_meter(g, 1104.0, 273.0, 66.0, 0.0, &self.in_shown[26..34]);
         for (bus, x) in BUS_METER_X.iter().enumerate() {
             thin_meter(g, *x, 604.0, 143.0, 2.0, &self.out_shown[bus * 8..bus * 8 + 8]);
         }
     }
+}
+
+/// The virtual input whose column holds this X.
+fn virtual_input(x: f32) -> Option<usize> {
+    (VIRT_COLUMN.0..1133.0).contains(&x).then_some(if x < VIRT_COLUMN.1 { 0 } else if x < 1019.0 { 1 } else { 2 })
 }
 
 /// The number between the brackets of a parameter name that begins with `start`.
@@ -2680,7 +2686,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                                 app.theme.surround[part] = !app.theme.surround[part];
                             }
                         }
-                        (panelwin::LOOK, n) if (knobs::SHAPE..=knobs::ARROW_RESET).contains(&n) => app.theme.knob.change(n, value),
+                        (panelwin::LOOK, n) if n == knobs::SIZE || (knobs::SHAPE..=knobs::OUT_ARROWS).contains(&n) || (knobs::ARROW_FIRST..=knobs::ARROW_RESET).contains(&n) => app.theme.knob.change(n, value),
                         (panelwin::LOOK, panelwin::MARKS) => app.theme.marks = Some(value as u32 & 0xFF_FFFF),
                         (panelwin::LOOK, panelwin::SEP_THICK) => app.theme.sep_thick = value.clamp(10, 400) as u16,
                         (_, panelwin::SLEEP_AFTER) => app.theme.sleep_after = value.clamp(0, 60) as u16,
@@ -2753,7 +2759,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                         app.theme.save();
                     }
                     // Not while a slider is dragged: it already shows the value.
-                    if !matches!(action, 0 | panelwin::BG_BRIGHT | panelwin::LINES | panelwin::METER_OPACITY | panelwin::METER_BRIGHT | panelwin::HANDLE_SIZE | panelwin::SEP_THICK | panelwin::SEP_OPACITY | panelwin::METER_FALL | panelwin::SLEEP_AFTER) {
+                    if !matches!(action, 0 | panelwin::BG_BRIGHT | panelwin::LINES | panelwin::METER_OPACITY | panelwin::METER_BRIGHT | panelwin::HANDLE_SIZE | panelwin::SEP_THICK | panelwin::SEP_OPACITY | panelwin::METER_FALL | panelwin::SLEEP_AFTER | knobs::SIZE) {
                         let row = if panel == panelwin::BACKGROUND { panelwin::Row::background(&app.theme) } else { panelwin::Row::look(&app.theme) };
                         panelwin::set_row(panel, row);
                     }
