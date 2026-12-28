@@ -64,11 +64,6 @@ const KEY_BUTTON: Rc = (RX + 166.0, 592.0, 158.0, 30.0);
 const KEY_DROPPER: Rc = (RX + 328.0, 592.0, 30.0, 30.0);
 const KEY_CORNER: Rc = (RX + 366.0, 592.0, 160.0, 30.0);
 
-/// The two parts of the page, beside the title.
-pub(super) fn tab_rect(free: bool) -> Rc {
-    (RX + if free { 224.0 } else { 100.0 }, 14.0, 118.0, 26.0)
-}
-
 pub(super) fn slider_top(k: usize) -> f32 {
     492.0 + SLIDER_STEP * k as f32
 }
@@ -186,18 +181,6 @@ impl State {
         let made = decode(g, &path, 128).ok();
         self.thumbs.insert(path, made);
         more
-    }
-
-    pub(super) fn draw_tabs(&self, g: &Gfx) {
-        for (free, label) in [(false, "Background"), (true, "Free pictures")] {
-            let (x, y, w, h) = tab_rect(free);
-            let (on, over) = (self.free == free, self.hover == Hit::Page(free));
-            g.rr(x, y, w, h, 7.0, if on { 0x1F3A2E } else if over { HOVER } else { CARD }, 1.0);
-            g.rr_o(x, y, w, h, 7.0, if on { 1.4 } else { 1.0 }, if on { GREEN } else if over { HOVER_LINE } else { RING }, 1.0);
-            let count = self.layers.rows.len();
-            let label = if free && count > 0 { format!("{label} ({count})") } else { label.to_string() };
-            g.text(&label, x, y, w, h, 12.5, if on { BOLD } else { 0 }, if on { 0xFFFFFF } else { TEXT }, CENTER);
-        }
     }
 
     pub(super) unsafe fn draw_layers(&self, g: &Gfx) {

@@ -3,6 +3,24 @@
 What is new and what was fixed in each version, the newest first.
 To update, close Voicemeeter and run `update.bat`.
 
+## 1.9 - 2026-12-28
+
+New
+- The settings window goes by place: every part of the mixer has one page with all of its settings (inside,
+  outline, text, when on, arrows). Its list is sorted into the whole mixer, the pictures and the parts.
+- A small live picture of the mixer in the settings window: point at a part to see its name, click it to open
+  its page. While the window is open, the part under the mouse is marked on the mixer too, and pointing at an
+  entry of the list marks its places.
+- Outlines, texts and "when on" colours of their own for the A1-B3 buttons, the other buttons, HARDWARE OUT,
+  the round knobs, FX Return, Reverb and Delay, and Menu. Without one, the common colour stays.
+- The panels that a right click on Comp., Gate and Denoiser opens have their own page: seven colours, a
+  background that can be made see-through or taken away, and a picture. A middle click on a panel opens it.
+
+Fixed
+- The text in those panels could not be read with a dark text colour.
+- Names given to the virtual inputs are large and bold like those of the stereo inputs, and the input's own
+  name stays under them.
+
 ## 1.8 - 2026-12-28
 
 New

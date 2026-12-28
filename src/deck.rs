@@ -19,6 +19,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
 };
 use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -31,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::draw::*;
 use crate::layout::*;
 use crate::vm::Vm;
-use crate::{apps, detail, embed, eq, host, insert, knobs, lamps, layers, menu, pace, panelwin, recorder, theme, valedit};
+use crate::{aim, apps, detail, embed, eq, host, insert, knobs, lamps, layers, menu, pace, panelwin, recorder, theme, valedit};
 
 const TIMER: usize = 1;
 /// For testing the embedded edition only: with the environment variable PD_EMBED_TEST set, this message
@@ -518,53 +519,75 @@ impl App {
         }
     }
 
-    /// What a middle click at the point opens in the settings window: the entry of its list, and the
-    /// section of "Colours and lines".
-    fn settings_for(&self, x: f32, y: f32) -> (usize, usize) {
-        let look = panelwin::LOOK;
+    /// What is at the point, and the page of the settings window that changes it.
+    fn settings_for(&self, x: f32, y: f32) -> aim::Aim {
+        use panelwin::{APPS, BACKGROUND, BUTTONS, CASSETTE, COMMON, DETAILS, EFFECTS, FADERS, HEADER, LOOK, METERS, OUTPUTS, PANELS, ROUNDS, ROUTING};
+        let found = |name: &str, area: Option<aim::Area>, page: (usize, usize), spot: Option<usize>| aim::Aim { name: name.to_string(), areas: area.into_iter().collect(), page, spot, on_deck: false };
         if self.theme.layers.on {
-            return (panelwin::BACKGROUND, 1);
+            return found("Free pictures", None, (BACKGROUND, 1), None);
         }
-        // A panel's handle: its own page, before the panel around it.
+        // An open panel of Comp., Gate or Denoiser lies over everything else.
+        if let Some(strip) = self.details.at(x, y) {
+            return found("Comp., Gate, Denoiser panel", Some(detail::Details::area(strip)), (LOOK, DETAILS), Some(140));
+        }
+        // A panel's handle, before the panel around it.
         if self.gfx.iter().chain(self.sheets.as_ref().map(|s| &s.top.g)).any(|g| g.handle_near(x, y)) {
-            return (theme::HANDLES, 0);
+            return found("Handle", Some((x - 11.0, y - 11.0, 22.0, 22.0)), (LOOK, PANELS), Some(10));
         }
         // The level meters.
-        let in_meter = (0..5).any(|i| x >= STRIP_X[i] + 4.0 && x < STRIP_X[i] + 47.0) && (495.0..748.0).contains(&y);
-        let bus_meter = BUS_METER_X.iter().any(|m| x >= *m - 2.0 && x < *m + 19.0) && (602.0..749.0).contains(&y);
-        if in_meter || bus_meter {
-            return (look, 2);
+        let within = |a: &aim::Area| x >= a.0 && x < a.0 + a.2 && y >= a.1 && y < a.1 + a.3;
+        let shown = |a: &aim::Area| virtual_input(a.0).is_none_or(|k| self.apps.place[k] == apps::Place::Below);
+        if let Some(area) = aim::meters().into_iter().find(|a| within(a) && shown(a)) {
+            return found("Level meter", Some(area), (LOOK, METERS), None);
         }
-        // The list of applications: its lines.
         if self.apps.over(x, y) {
-            return (look, 0);
-        }
-        // The cassette with its buttons.
-        if (1156.0..1392.0).contains(&x) && (111.0..285.0).contains(&y) {
-            return (look, 6);
+            return found("App list", virtual_input(x).map(|k| ([800.0, 908.0, 1021.0][k], y - 16.0, 104.0, 32.0)), (LOOK, APPS), Some(103));
         }
         if let Some(i) = self.hit(x, y) {
-            return match &self.widgets[i].kind {
-                Kind::Pad { strip, .. } => (*strip, 0),
-                Kind::Surround { .. } => (theme::HANDLES, 0),
-                Kind::Fader { .. } => (look, 1),
-                Kind::Limit { .. } => (look, 2),
-                // Buttons that light up: the lit colours. (The round knobs: outline, dot and number, section 0.)
-                // The HARDWARE OUT buttons: their arrows are set there too.
-                Kind::Toggle { .. } | Kind::Insert { .. } | Kind::DeviceOut { .. } => (look, 4),
-                _ => (look, 0),
+            let wd = &self.widgets[i];
+            let area = Some((wd.x, wd.y, wd.w, wd.h));
+            let look = |name: &str, tab: usize, spot: usize| found(name, area, (LOOK, tab), Some(spot));
+            return match &wd.kind {
+                Kind::Pad { strip, .. } => found("INTELLIPAN panel", area, (*strip, 0), None),
+                Kind::Surround { .. } => look("Front / Rear panel", PANELS, 10),
+                Kind::Fader { .. } => look("Fader", FADERS, 2),
+                Kind::Limit { .. } => found("Level meter", area, (LOOK, METERS), None),
+                Kind::Toggle { label, style: Tog::Bus, .. } => look(&format!("{label} button"), ROUTING, 108),
+                Kind::Toggle { label, style: Tog::Box, .. } => look(label, EFFECTS, 111),
+                Kind::Toggle { label, color, .. } => {
+                    let spot = match *color {
+                        RED => 15,
+                        YELLOW => 16,
+                        BLUE => 18,
+                        SAND => 19,
+                        _ => 17,
+                    };
+                    look(&format!("{label} button"), BUTTONS, spot)
+                }
+                Kind::Mode { .. } => look("Bus mode button", BUTTONS, 20),
+                Kind::Knob { style: KnobStyle::Tiny, .. } => look("External FX Return knob", ROUNDS, 107),
+                Kind::Knob { .. } => look("Round knob", ROUNDS, 106),
+                Kind::DeviceOut { .. } => look("HARDWARE OUT button", OUTPUTS, 109),
+                Kind::Win(_) => look("Menu and settings buttons", EFFECTS, 113),
+                Kind::Action { .. } => look("Cassette button", CASSETTE, 112),
+                Kind::Insert { .. } | Kind::DeviceIn { .. } => look("Text", COMMON, 1),
             };
         }
-        // The separator lines: the long one in the middle, and those beside the section titles.
-        let titles = x >= 1140.0 && ((298.0..307.0).contains(&y) || (757.0..766.0).contains(&y) || ((79.0..88.0).contains(&y) && x >= 1452.0));
-        if (x - 797.0).abs() <= 5.0 || (x - 1133.0).abs() <= 5.0 || titles {
-            return (look, 0);
+        // The cassette around its buttons.
+        if (1156.0..1392.0).contains(&x) && (111.0..285.0).contains(&y) {
+            return found("Cassette", Some((1156.0, 111.0, 236.0, 174.0)), (LOOK, CASSETTE), None);
         }
-        // The header's logo and names.
-        if y < 48.0 && x < 700.0 {
-            return (look, 5);
+        // The separator lines: the long ones, and those beside the section titles.
+        if let Some(line) = [797.0, 1133.0].into_iter().find(|line| (x - line).abs() <= 5.0) {
+            return found("Separator line", Some((line - 1.0, 2.0, 3.0, H - 4.0)), (LOOK, COMMON), Some(11));
         }
-        (panelwin::BACKGROUND, 0)
+        if x >= 1140.0 && ((298.0..307.0).contains(&y) || (757.0..766.0).contains(&y) || ((79.0..88.0).contains(&y) && x >= 1452.0)) {
+            return found("Separator line", Some((if y < 90.0 { 1452.0 } else { 1140.0 }, y - 4.0, if y < 90.0 { 186.0 } else { 498.0 }, 8.0)), (LOOK, COMMON), Some(11));
+        }
+        if let Some((area, spot)) = aim::in_header(x, y) {
+            return found("Header", Some(area), (LOOK, HEADER), spot);
+        }
+        found("Background", None, (BACKGROUND, 0), None)
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
@@ -1070,6 +1093,8 @@ impl App {
             GetClientRect(self.hwnd, &mut rc)?;
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                // For the small picture in the settings window (aim::shoot).
+                usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
                 dpiX: 96.0,
                 dpiY: 96.0,
                 ..Default::default()
@@ -1135,7 +1160,9 @@ impl App {
         g.texts();
         self.draw_meters(g);
         self.draw_limits(g);
-        self.details.draw(g);
+        self.details.draw(g, &self.theme, || {
+            self.draw_pictures(g);
+        });
         g.texts();
         // The frame of the picture being arranged keeps its own look, as the cassette does.
         if self.theme.layers.on {
@@ -1152,6 +1179,12 @@ impl App {
             let d = 4.0 + 4.0 * k as f32;
             g.line(W - 2.0, H - d, W - d, H - 2.0, 1.3, 0xAEBBC6, 0.8);
         }
+        // For the settings window: a small picture of all this, then the marks of what is pointed at.
+        if aim::shoot(g) {
+            panelwin::redraw();
+        }
+        aim::draw(g);
+        g.texts();
         // A failed EndDraw (device lost) means a new target next time.
         if g.t.EndDraw(None, None).is_err() || !baked {
             self.gfx = None;
@@ -1371,17 +1404,19 @@ impl App {
         g.sep_line(797.0, 105.0, 1.0, 640.0, sep);
         g.sep_line(906.0, 265.0, 1.0, 180.0, 0x4D6377);
         g.sep_line(1019.0, 265.0, 1.0, 180.0, 0x4D6377);
-        g.text_sx("VIRTUAL INPUTS", 862.0, 49.0, 200.0, 18.0, 15.0, BOLD, caption, CENTER, 0.83);
-        // The original adds a second line ("48.0 kHz - 7168 L") under each name; the API has no parameter for it.
+        // With names of the user's the title moves up and makes room: a name stands there as the names of the
+        // stereo inputs do, large and bold, over the input's own name.
+        let names = &self.strip_label[5..8];
+        let up = names.iter().any(|name| !name.is_empty());
+        g.text_sx("VIRTUAL INPUTS", 862.0, if up { 27.0 } else { 49.0 }, 200.0, 18.0, 15.0, BOLD, caption, CENTER, 0.83);
+        // The original adds a line ("48.0 kHz - 7168 L") under each name; the API has no parameter for it.
         for (k, name) in ["Voicemeeter Input", "Voicemeeter AUX Input", "Voicemeeter VAIO3"].iter().enumerate() {
-            let label = &self.strip_label[5 + k];
-            if label.is_empty() {
-                g.text(name, [811.0, 921.0, 1031.0][k], 67.0, [86.0, 89.0, 94.0][k], 14.0, 11.0, CT, 0xC8D2DA, LEFT);
-            } else {
-                // A name of the user's stands in the middle of its column. One without room keeps its beginning.
-                let (x, w) = ([800.0, 909.0, 1021.0][k], [104.0, 108.0, 110.0][k]);
-                g.text(label, x, 67.0, w, 14.0, 11.0, CT, 0xC8D2DA, if g.fits(label, w, 14.0, 11.0, CT) { CENTER } else { LEFT });
-            }
+            // In the middle of its column. A long name is written smaller; one without room keeps its beginning.
+            let (label, x, w) = (&names[k], [801.0, 911.0, 1023.0][k], [106.0, 108.0, 108.0][k]);
+            let small = [11.0, 10.5, 10.0].into_iter().find(|size| g.fits(name, w, 14.0, *size, CT));
+            g.text(name, x, if up { 70.0 } else { 67.0 }, w, 14.0, small.unwrap_or(10.0), CT, 0xC8D2DA, if small.is_some() { CENTER } else { LEFT });
+            let size = [17.0, 15.0, 13.0, 12.0].into_iter().find(|size| g.fits(label, w, 22.0, *size, BOLD | CT));
+            g.text(label, x, 46.0, w, 22.0, size.unwrap_or(12.0), BOLD | CT, TITLE, if size.is_some() { CENTER } else { LEFT });
         }
         for (_, bx) in VIRT_EQ_X.iter().enumerate().filter(|(k, _)| self.apps.place[*k] == apps::Place::Below) {
             g.text_sx("EQUALIZER", bx - 25.0, 108.0, 100.0, 16.0, 14.0, BOLD, caption, CENTER, 0.84);
@@ -1480,6 +1515,7 @@ impl App {
                 continue;
             }
             let v = self.shown(wd);
+            self.kind_look(g, &wd.kind);
             match &wd.kind {
                 Kind::Knob { min, max, def, style } => knob(g, wd, v, *min, *max, *def, *style),
                 Kind::Fader { zero_y, px_db, r, half } => fader(g, wd, v, *zero_y, *px_db, *r, *half, part, |o| self.theme.draw_knob(g, o)),
@@ -1514,6 +1550,23 @@ impl App {
                 Kind::Win(button) => win_button(g, wd, *button),
             }
         }
+        g.tints(self.theme.outlines, self.theme.text);
+        g.lit(self.theme.lit);
+    }
+
+    /// The colours of the kind of control that is drawn next, where the user gave it its own.
+    fn kind_look(&self, g: &Gfx, kind: &Kind) {
+        let (theme, group) = (&self.theme, aim::group_of(kind));
+        let own = |colours: &[Option<u32>; 7]| group.and_then(|n| colours[n]);
+        g.tints(own(&theme.knob.outlines).or(theme.outlines), own(&theme.knob.texts).or(theme.text));
+        let mut lit = theme.lit;
+        lit[0] = match group {
+            Some(3 | 4) => theme.knob.on[0],
+            Some(5) => theme.knob.on[1],
+            _ => None,
+        }
+        .or(lit[0]);
+        g.lit(lit);
     }
 
     fn val_named(&self, name: &str) -> f32 {
@@ -2036,7 +2089,7 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
             let text = cell.try_borrow().map(|app| if k < 8 { app.strip_label[k].clone() } else { app.bus_label[k - 8].clone() }).unwrap_or_default();
             let (x, y) = match k {
                 0..=4 => (STRIP_X[k] + 4.0, 46.0),
-                5..=7 => ([809.0, 919.0, 1029.0][k - 5], 58.0),
+                5..=7 => ([809.0, 919.0, 1029.0][k - 5], 46.0),
                 _ => (BUS_METER_X[k - 8] - 2.0, 570.0),
             };
             let mut at = on_screen(x, y);
@@ -2152,7 +2205,7 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
                 // Both are at the top of the settings' first section.
                 menu::Done::PickOutlines | menu::Done::PickText => {
                     if let Some(rows) = cell.try_borrow().ok().map(|app| panelwin::Row::all(&app.theme)) {
-                        panelwin::open_at(hwnd, &rows, panelwin::LOOK, 0);
+                        panelwin::open_at(hwnd, &rows, (panelwin::LOOK, panelwin::COMMON), None);
                     }
                 }
                 menu::Done::Panels => {
@@ -2518,6 +2571,10 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut owner));
             let mut pt = POINT::default();
             let over = GetCursorPos(&mut pt).is_ok() && GetAncestor(WindowFromPoint(pt), GA_ROOT) == embed::top(hwnd);
+            if !over && aim::left_deck() {
+                let _ = InvalidateRect(hwnd, None, false);
+                panelwin::redraw();
+            }
             if owner == std::process::id() || over {
                 ACTIVE.with(|a| a.set(Some(Instant::now())));
             }
@@ -2583,6 +2640,14 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                     pace::want(hwnd);
                 }
             }
+            // The settings window is open: what is under the mouse is marked, here and there.
+            if panelwin::is_open() {
+                let found = cell.try_borrow().ok().map(|app| (!app.dragging() && !app.theme.layers.on).then(|| aim::Aim { on_deck: true, ..app.settings_for(x, y) }));
+                if found.is_some_and(aim::set) {
+                    let _ = InvalidateRect(hwnd, None, false);
+                    panelwin::redraw();
+                }
+            }
         }
         WM_LBUTTONUP => {
             if let Ok(mut app) = cell.try_borrow_mut() {
@@ -2608,6 +2673,13 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         // The value box of a right-clicked fader was confirmed or cancelled.
+        // The mouse is on the small picture in the settings window: lparam = that point of the deck.
+        panelwin::WM_PANEL_AT => {
+            let (x, y) = ((lparam.0 & 0xFFFF) as f32, (lparam.0 >> 16 & 0xFFFF) as f32);
+            if cell.try_borrow().ok().map(|app| Some(app.settings_for(x, y))).is_some_and(aim::set) {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
         panelwin::WM_PANEL_OPEN => {
             let rows = cell.try_borrow().ok().map(|app| panelwin::Row::all(&app.theme));
             if let Some(rows) = rows {
@@ -2686,7 +2758,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                                 app.theme.surround[part] = !app.theme.surround[part];
                             }
                         }
-                        (panelwin::LOOK, n) if n == knobs::SIZE || (knobs::SHAPE..=knobs::OUT_ARROWS).contains(&n) || (knobs::ARROW_FIRST..=knobs::ARROW_RESET).contains(&n) => app.theme.knob.change(n, value),
+                        (panelwin::LOOK, n) if n == knobs::SIZE || (knobs::SHAPE..=knobs::OUT_ARROWS).contains(&n) || (knobs::ARROW_FIRST..=knobs::DETAIL_BACK).contains(&n) => app.theme.knob.change(n, value),
                         (panelwin::LOOK, panelwin::MARKS) => app.theme.marks = Some(value as u32 & 0xFF_FFFF),
                         (panelwin::LOOK, panelwin::SEP_THICK) => app.theme.sep_thick = value.clamp(10, 400) as u16,
                         (_, panelwin::SLEEP_AFTER) => app.theme.sleep_after = value.clamp(0, 60) as u16,
@@ -2759,7 +2831,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                         app.theme.save();
                     }
                     // Not while a slider is dragged: it already shows the value.
-                    if !matches!(action, 0 | panelwin::BG_BRIGHT | panelwin::LINES | panelwin::METER_OPACITY | panelwin::METER_BRIGHT | panelwin::HANDLE_SIZE | panelwin::SEP_THICK | panelwin::SEP_OPACITY | panelwin::METER_FALL | panelwin::SLEEP_AFTER | knobs::SIZE) {
+                    if !matches!(action, 0 | panelwin::BG_BRIGHT | panelwin::LINES | panelwin::METER_OPACITY | panelwin::METER_BRIGHT | panelwin::HANDLE_SIZE | panelwin::SEP_THICK | panelwin::SEP_OPACITY | panelwin::METER_FALL | panelwin::SLEEP_AFTER | knobs::SIZE | knobs::DETAIL_BACK) {
                         let row = if panel == panelwin::BACKGROUND { panelwin::Row::background(&app.theme) } else { panelwin::Row::look(&app.theme) };
                         panelwin::set_row(panel, row);
                     }
@@ -2827,8 +2899,8 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
         WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
             let (x, y) = mouse();
             let found = cell.try_borrow().ok().map(|app| (app.settings_for(x, y), panelwin::Row::all(&app.theme)));
-            if let Some(((place, tab), rows)) = found {
-                panelwin::open_at(hwnd, &rows, place, tab);
+            if let Some((found, rows)) = found {
+                panelwin::open_at(hwnd, &rows, found.page, found.spot);
             }
         }
         // The second of two quick right clicks arrives as a double click: it counts like the first.

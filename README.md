@@ -50,7 +50,8 @@ Voicemeeter's own files are not changed: opened from its own shortcut, Voicemeet
 - **SEL** on a master bus turns the input faders to that bus's own mix; Ctrl+click selects several.
 - The **Menu** button opens Voicemeeter's own menu, with PotatoDeck's entries added.
 - **Menu - PotatoDeck settings...** opens the settings window. A middle click on any part of the
-  interface opens the settings page for that part.
+  interface opens the page with all settings of that part; so does a click in the small live picture of the
+  mixer in that window.
 - Drag the three lines in the bottom right corner to resize the window.
 - **Menu - Close PotatoDeck** removes the interface and shows the original one until the next start.
 - Your settings are kept in `Documents\PotatoDeck` (beside the DLL when it is started with `PotatoDeck.bat`).
@@ -58,16 +59,18 @@ Voicemeeter's own files are not changed: opened from its own shortcut, Voicemeet
   original's.
 - **Free pictures** (Background and themes page): up to ten pictures over the background and under every
   control. "Move pictures" lets you drag and resize them on the deck; Esc or Done ends it.
-- **Knobs and arrows**: the Faders page has seven knob shapes and a picture inside the knob. The Lit buttons
+- **Knobs and arrows**: the Faders page has seven knob shapes and a picture inside the knob. The A1-B3 buttons
   page has the colour of the small arrows, and shows or hides them. "Knob size" on the Faders page makes
-  the knobs smaller and larger. The dots inside the round knobs have
-  their colour on the Text and outlines page, as have the lines of the application list.
+  the knobs smaller and larger. The Round knobs page has the colour
+  of their dots, the App list page that of the lines under the programs.
 - **Colours**: "Change..." opens a colour window beside the row, the eyedropper takes a colour from anywhere
-  on the screen, "Reset" puts one colour back. "Inside colours" fills knobs and buttons; the Header and
-  Cassette pages have the colours of the logo and of the cassette.
+  on the screen, "Reset" puts one colour back. Every part has its own colours on its page;
+  "All text, outlines, separators" is for what has none of its own.
+- **Comp., Gate, Denoiser panels** (opened with a right click): their page has their colours, how solid their
+  background is (down to none) and a picture for them.
 - Pictures may take 64 MB each and 256 MB together inside Voicemeeter. A picture that does not fit is marked
   in the settings window; a long GIF then loses its last frames.
-- **Themes**: the General page of the settings window keeps up to five complete looks (Save 1-5, Load 1-5)
+- **Themes**: the Background and themes page of the settings window keeps up to five complete looks (Save 1-5, Load 1-5)
   and has **New theme** to go back to the original look. They are stored as `potatodeck_theme1.cfg` ...
   `potatodeck_theme5.cfg` beside the settings file.
 - **Sleep after** (General page): how many seconds after you turn to another program the interface stops

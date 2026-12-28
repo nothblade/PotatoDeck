@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use crate::draw::*;
 use crate::layout::STRIP_X;
 use crate::pace::Outbox;
+use crate::theme::{Theme, POPUPS};
 use crate::vm::Vm;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -193,6 +194,11 @@ impl Details {
         (0..5).find(|&i| self.open[i].is_some() && x >= STRIP_X[i] + X && x < STRIP_X[i] + X + W && (TOP..BOTTOM).contains(&y))
     }
 
+    /// Where the panel of a strip is.
+    pub fn area(strip: usize) -> (f32, f32, f32, f32) {
+        (STRIP_X[strip] + X, TOP, W, BOTTOM - TOP)
+    }
+
     fn line_at(&self, strip: usize, y: f32) -> Option<usize> {
         let panel = self.open[strip].as_ref()?;
         let k = ((y - FIRST) / panel.part.pitch()).floor();
@@ -333,21 +339,58 @@ impl Details {
         self.set(strip, line, v.clamp(what.2, what.3), vm);
     }
 
-    pub fn draw(&self, g: &Gfx) {
+    /// `ground`: draws what lies under the deck's controls, for a panel whose background is not solid. The
+    /// controls it covers never show through.
+    pub fn draw(&self, g: &Gfx, theme: &Theme, ground: impl Fn()) {
         if self.open.iter().all(|p| p.is_none()) {
             return;
         }
         // Its own ground also over a background picture: it covers other controls.
         let was = g.see_through(false);
+        let [back, text, outline, line, line_lit, mark, on_colour] = theme.knob.detail;
+        let solid = theme.knob.detail_back as f32 / 100.0;
+        let mut lit = theme.lit;
+        lit[0] = on_colour.or(lit[0]);
         for (strip, panel) in self.open.iter().enumerate() {
             let Some(panel) = panel else { continue };
             let x0 = STRIP_X[strip];
-            g.rr(x0 + X, TOP, W, BOTTOM - TOP, 6.0, 0x22303D, 1.0);
+            let (px, py, pw, ph) = Details::area(strip);
+            if solid < 1.0 {
+                g.texts();
+                let round = g.clip_round(px, py, pw, ph, 6.0);
+                if !round {
+                    g.clip(px, py, pw, ph);
+                }
+                ground();
+                if round {
+                    g.unclip_round();
+                } else {
+                    g.unclip();
+                }
+                g.see_through(false);
+            }
+            if solid > 0.0 {
+                g.own(|| g.rr(px, py, pw, ph, 6.0, back.unwrap_or(0x22303D), solid));
+            }
+            let pictured = theme.draw_panel(g, POPUPS, px, py, pw, ph, 6.0);
+            // Without a colour of its own the text can be read on any background: as the deck's text where the
+            // deck shows, else light, or dark on a light colour.
+            let ink = text.or_else(|| match back {
+                _ if pictured => None,
+                _ if solid < 0.5 => theme.text,
+                Some(c) if (c >> 16 & 0xFF) * 3 + (c >> 8 & 0xFF) * 6 + (c & 0xFF) > 1400 => Some(0x10181F),
+                _ => None,
+            });
+            g.tints(outline.or(theme.outlines), ink);
+            g.lit(lit);
             g.rr_o(x0 + X, TOP, W, BOTTOM - TOP, 6.0, 1.0, DIM, 1.0);
             g.text(panel.part.title(), x0 + TRACK_X, TOP + 4.0, 110.0, 15.0, 12.0, BOLD | CT, TITLE, LEFT);
             let (cx, cy) = (x0 + X + W - 11.0, TOP + 11.0);
-            g.line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, 1.3, 0xC8D2DA, 1.0);
-            g.line(cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, 1.3, 0xC8D2DA, 1.0);
+            g.own(|| {
+                let c = ink.unwrap_or(0xC8D2DA);
+                g.line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, 1.3, c, 1.0);
+                g.line(cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, 1.3, c, 1.0);
+            });
             for (k, (value, what)) in panel.values.iter().zip(panel.part.lines()).enumerate() {
                 let (x, y) = (x0 + TRACK_X, FIRST + panel.part.pitch() * k as f32);
                 // The line under the text.
@@ -357,7 +400,7 @@ impl Details {
                     Scale::Switch => {
                         let on = value.now > 0.5;
                         g.rr_o(x + TRACK_W - 34.0, y, 34.0, 17.0, 6.0, 1.0, if on { crate::layout::GREEN } else { DIM }, 1.0);
-                        g.text(if on { "ON" } else { "OFF" }, x + TRACK_W - 34.0, y, 34.0, 17.0, 11.0, BOLD | CT, if on { crate::layout::GREEN } else { DIM }, CENTER);
+                        g.text(if on { "ON" } else { "OFF" }, x + TRACK_W - 34.0, y, 34.0, 17.0, 11.0, BOLD | CT, if on { crate::layout::GREEN } else { 0x8FA3B5 }, CENTER);
                     }
                     Scale::Presets => {
                         for n in 0..8 {
@@ -371,13 +414,15 @@ impl Details {
                         g.text(text.trim_end(), x + 60.0, y, TRACK_W - 60.0, 14.0, 11.0, CT, 0xE6ECF0, RIGHT);
                         // The line, lit from its start (from the middle for a value around zero), and its mark.
                         let (from, at) = (if what.2 == -what.3 { 0.5 } else { 0.0 }, place(what, value.now));
-                        g.fill(x, ly, TRACK_W, 2.0, 0x0E161D, 1.0);
-                        g.fill(x + TRACK_W * at.min(from), ly, TRACK_W * (at - from).abs(), 2.0, crate::layout::GREEN, 1.0);
-                        g.rr(x + TRACK_W * at - 2.0, ly - 3.0, 4.0, 8.0, 1.5, 0xC8D2DA, 1.0);
+                        g.in_own(line, 0x0E161D, |c| g.fill(x, ly, TRACK_W, 2.0, c, 1.0));
+                        g.in_own(line_lit.or(theme.lit[0]), crate::layout::GREEN, |c| g.fill(x + TRACK_W * at.min(from), ly, TRACK_W * (at - from).abs(), 2.0, c, 1.0));
+                        g.own(|| g.rr(x + TRACK_W * at - 2.0, ly - 3.0, 4.0, 8.0, 1.5, mark.unwrap_or(0xC8D2DA), 1.0));
                     }
                 }
             }
         }
+        g.tints(theme.outlines, theme.text);
+        g.lit(theme.lit);
         g.see_through(was);
     }
 }

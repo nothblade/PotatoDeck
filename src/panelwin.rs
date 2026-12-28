@@ -20,7 +20,7 @@ use windows::core::{s, w, Result, HSTRING};
 use windows::Win32::Foundation::{GENERIC_READ, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED};
@@ -37,7 +37,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, Tr
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::draw::{Gfx, BOLD, CENTER, LEFT, RIGHT};
-use crate::knobs;
+use crate::{aim, knobs};
 use crate::layout::{GREEN, LIT};
 use crate::theme::{FitOf, Theme};
 pub use layerpage::{set_layers, LayerRows};
@@ -45,6 +45,8 @@ pub use layerpage::{set_layers, LayerRows};
 pub const WM_PANEL: u32 = WM_APP + 0x61;
 /// Asks the owner window to open this window (what the menu entry does; also used for testing).
 pub const WM_PANEL_OPEN: u32 = WM_APP + 0x62;
+/// Asks the owner what is at a point of the deck (lparam = x | y << 16): the answer is in `aim::get`.
+pub const WM_PANEL_AT: u32 = WM_APP + 0x63;
 // Actions. 0 = opacity (lparam 0..100).
 /// A picture was chosen to be added (fetch it with `take_picked`).
 pub const CHOSEN: usize = 1;
@@ -149,7 +151,7 @@ pub const SIZE_MIN: isize = 10;
 pub const SIZE_MAX: isize = 400;
 
 /// The picture places, in the order of `Theme::panels`.
-pub const LABELS: [&str; 15] = [
+pub const LABELS: [&str; 16] = [
     "INTELLIPAN panel 1",
     "INTELLIPAN panel 2",
     "INTELLIPAN panel 3",
@@ -165,11 +167,14 @@ pub const LABELS: [&str; 15] = [
     "Stereo Input 5 strip",
     "Panel handles (the small squares)",
     "Fader knobs (inside their shape)",
+    "Comp., Gate, Denoiser panels",
 ];
 /// The handles' place: listed with the INTELLIPAN panels.
 const HANDLES: usize = crate::theme::HANDLES;
 /// The place inside the faders' knobs, listed below it.
 const KNOBS: usize = crate::theme::KNOBS;
+/// The panels a right click on Comp., Gate and Denoiser opens.
+const POPUPS: usize = crate::theme::POPUPS;
 pub const COUNT: usize = LABELS.len();
 /// Two more entries of the list, which are not picture places: the main background picture, and the
 /// colours and line thickness of the whole deck.
@@ -180,15 +185,19 @@ pub const TOTAL: usize = COUNT + 2;
 /// The five panels are one entry of the list, and so are the five strips: which of the five is picked
 /// with the numbers beside the title.
 /// The list on the left, from top to bottom: the place an entry opens, and for "Colours and lines" its section.
-const LIST: [(usize, usize); 16] = [(BACKGROUND, 0), (LOOK, 0), (LOOK, 1), (LOOK, 2), (LOOK, 3), (LOOK, 4), (LOOK, 7), (LOOK, 5), (LOOK, 6), (0, 0), (HANDLES, 0), (KNOBS, 0), (5, 0), (6, 0), (7, 0), (8, 0)];
+const LIST: [(usize, usize); 23] = [
+    (BACKGROUND, 0), (BACKGROUND, 1), (LOOK, COMMON),
+    (0, 0), (5, 0), (6, 0), (7, 0), (8, 0), (HANDLES, 0), (KNOBS, 0), (POPUPS, 0),
+    (LOOK, ROUTING), (LOOK, BUTTONS), (LOOK, OUTPUTS), (LOOK, ROUNDS), (LOOK, DETAILS), (LOOK, FADERS), (LOOK, METERS), (LOOK, PANELS), (LOOK, EFFECTS), (LOOK, CASSETTE), (LOOK, APPS), (LOOK, HEADER),
+];
 
 fn list_rect(n: usize) -> Rc {
-    let y = match n {
-        0 => GROUPS[0].1,
-        1..=8 => GROUPS[1].1 + ENTRY_STEP * (n - 1) as f32,
-        _ => GROUPS[2].1 + ENTRY_STEP * (n - 9) as f32,
+    let (x, y, k) = match n {
+        0..=2 => (GROUPS[0].1, GROUPS[0].2, n),
+        3..=10 => (GROUPS[1].1, GROUPS[1].2, n - 3),
+        _ => (GROUPS[2].1, GROUPS[2].2, n - 11),
     };
-    (LX + 8.0, y, LW - 16.0, 28.0)
+    (x, y + ENTRY_STEP * k as f32, LW / 2.0 - 14.0, ENTRY_STEP - 2.0)
 }
 
 /// On the General page: the themes (0..5 save, 5..10 load, 10 a new theme) and the window size button.
@@ -229,7 +238,7 @@ fn chip_rect(k: usize) -> Rc {
 
 fn title(i: usize) -> &'static str {
     match i {
-        BACKGROUND => "General",
+        BACKGROUND => "Background and themes",
         LOOK => "Colours and lines",
         0..=4 => "INTELLIPAN panel",
         8..=12 => "Stereo Input strip",
@@ -244,6 +253,14 @@ fn short(i: usize) -> &'static str {
         0 => "INTELLIPAN panels (1-5)",
         8 => "Stereo Input strips (1-5)",
         _ => SHORT[i],
+    }
+}
+
+fn list_name(n: usize) -> &'static str {
+    match LIST[n] {
+        (LOOK, tab) => TABS[tab].0,
+        (BACKGROUND, 1) => "Free pictures",
+        (place, _) => short(place),
     }
 }
 
@@ -264,20 +281,24 @@ const SHORT: [&str; COUNT] = [
     "Stereo Input 5",
     "Handles (squares)",
     "Fader knobs",
+    "Comp., Gate, Denoiser",
 ];
-/// The groups of the list: heading, first place, Y of its first entry.
-const GROUPS: [(&str, f32); 3] = [("General", 46.0), ("Colours and lines", 106.0), ("Pictures", 376.0)];
+/// The groups of the list: heading, X and Y of its first entry.
+const GROUPS: [(&str, f32, f32); 3] = [("Whole mixer", LX + 8.0, 334.0), ("Pictures", LX + 8.0, 442.0), ("Parts of the mixer", LX + LW / 2.0 + 6.0, 334.0)];
 
 // The layout, in units of one pixel at 100% DPI.
-const CW: f32 = 820.0;
+const CW: f32 = 1132.0;
 const CH: f32 = 680.0;
 /// The list on the left: X and width.
 const LX: f32 = 12.0;
-const LW: f32 = 250.0;
+const LW: f32 = 562.0;
+/// The small live picture of the deck over the list, and the line under it.
+const VIEW: Rc = (LX + 10.0, 22.0, LW - 20.0, (LW - 20.0) * crate::layout::H / crate::layout::W);
+const VIEW_TEXT: Rc = (LX + 10.0, 278.0, LW - 20.0, 22.0);
 /// The selected place's part on the right: X and width.
-const RX: f32 = 278.0;
+const RX: f32 = 590.0;
 const RW: f32 = 526.0;
-const ENTRY_STEP: f32 = 30.0;
+const ENTRY_STEP: f32 = 25.0;
 const PREVIEW: Rc = (RX, 50.0, RW, 190.0);
 const PREV: Rc = (RX, 248.0, 34.0, 28.0);
 const NEXT_BTN: Rc = (RX + RW - 34.0, 248.0, 34.0, 28.0);
@@ -310,7 +331,7 @@ const LOOK_COLOURS: [(&str, &str); 24] = [
     ("Separator lines", "Voicemeeter's own"),
     ("Cassette outline", "Voicemeeter's own"),
     ("Cassette buttons", "Voicemeeter's own"),
-    ("On: A1-B3, knobs, Reverb, Delay", "green"),
+    ("A1-B3 when on", "green"),
     ("Mute", "red"),
     ("Solo", "yellow"),
     ("Mono, M.C, K, EQ, Post, VBAN", "light blue"),
@@ -332,16 +353,35 @@ enum Item {
     Btn(Hit),
 }
 /// The sections of that page: the tab's name, what it holds from top to bottom, and a note below.
-const TABS: [(&str, &[Item], &str); 8] = [
-    ("Text and outlines", &[Item::Colour(1), Item::Colour(0), Item::Colour(102), Item::Colour(103), Item::Colour(104), Item::Slide(0), Item::Colour(11), Item::Btn(Hit::Toggle(0)), Item::Slide(4), Item::Slide(5)], "Text, the outlines of buttons and knobs, and the separator lines between the strips\nand beside the section titles. Lit buttons keep their own colours."),
-    ("Faders", &[Item::Colour(2), Item::Colour(3), Item::Colour(4), Item::Shapes, Item::Slide(8), Item::Btn(Hit::KnobValue)], "The Fader Gain sliders of every strip and bus."),
-    ("Meters", &[Item::Colour(5), Item::Colour(6), Item::Colour(7), Item::Colour(8), Item::Colour(9), Item::Slide(1), Item::Slide(2), Item::Slide(6), Item::Btn(Hit::Style)], "Meter background 0 % = no background. Fall speed: how fast a meter drops when the sound stops."),
-    ("Handles", &[Item::Colour(10), Item::Colour(23), Item::Slide(3), Item::Btn(Hit::Toggle(3)), Item::Btn(Hit::Surround(0)), Item::Btn(Hit::Surround(1)), Item::Btn(Hit::Surround(2))], "The small squares of the panels. Hidden handles still work when dragged."),
-    ("Lit buttons", &[Item::Colour(14), Item::Colour(15), Item::Colour(16), Item::Colour(17), Item::Colour(18), Item::Colour(19), Item::Colour(20), Item::Colour(21), Item::Colour(22), Item::Colour(100), Item::Colour(101)], "The colours of what is switched on, and the small arrows of the buttons."),
+const TABS: [(&str, &[Item], &str); 13] = [
+    ("A1-B3 buttons", &[Item::Colour(108), Item::Colour(124), Item::Colour(131), Item::Colour(14), Item::Colour(100)], "The A1 to B3 buttons of every strip, and beside the cassette."),
+    ("mono, solo, Mute, EQ, modes", &[Item::Colour(110), Item::Colour(125), Item::Colour(132), Item::Colour(17), Item::Colour(16), Item::Colour(15), Item::Colour(18), Item::Colour(19), Item::Colour(20), Item::Colour(21), Item::Colour(22)], "mono, solo, Mute, EQ, SEL, Post, VBAN and the bus mode buttons."),
+    ("HARDWARE OUT buttons", &[Item::Colour(109), Item::Colour(126), Item::Colour(133), Item::Colour(101)], "The A1 to A5 buttons at the top right."),
+    ("Round knobs", &[Item::Colour(106), Item::Colour(127), Item::Colour(134), Item::Colour(138), Item::Colour(102), Item::Colour(107), Item::Colour(128)], "Comp., Gate, Denoiser, the effects, EQUALIZER, FX RET. and External FX Return."),
+    ("Faders", &[Item::Colour(105), Item::Colour(2), Item::Colour(3), Item::Colour(4), Item::Shapes, Item::Slide(8), Item::Btn(Hit::KnobValue)], ""),
+    ("Level meters", &[Item::Colour(5), Item::Colour(6), Item::Colour(7), Item::Colour(8), Item::Colour(9), Item::Slide(1), Item::Slide(2), Item::Slide(6), Item::Btn(Hit::Style)], "Meter background 0 % = no background. Fall speed: how fast a meter drops when the sound stops."),
+    ("Panels and handles", &[Item::Colour(10), Item::Colour(23), Item::Slide(3), Item::Btn(Hit::Toggle(3)), Item::Btn(Hit::Surround(0)), Item::Btn(Hit::Surround(1)), Item::Btn(Hit::Surround(2))], "The small squares of the panels. Hidden handles still work when dragged."),
+    ("Reverb, Delay, Menu", &[Item::Colour(111), Item::Colour(129), Item::Colour(136), Item::Colour(139), Item::Colour(113), Item::Colour(130), Item::Colour(137)], "Menu, settings and the window buttons at the top right."),
+    ("Cassette", &[Item::Colour(118), Item::Colour(119), Item::Colour(120), Item::Colour(121), Item::Colour(122), Item::Colour(123), Item::Colour(12), Item::Btn(Hit::Toggle(1)), Item::Colour(112), Item::Colour(13), Item::Btn(Hit::Toggle(2))], "Hidden cassette buttons still work when clicked."),
+    ("App list", &[Item::Colour(103), Item::Colour(104)], "The programs under the virtual inputs, with their volume."),
     ("Header", &[Item::Colour(114), Item::Colour(115), Item::Colour(116), Item::Colour(117), Item::Btn(Hit::Brand(0)), Item::Btn(Hit::Brand(1)), Item::Btn(Hit::Brand(2)), Item::Btn(Hit::Brand(3)), Item::Btn(Hit::Brand(4)), Item::Btn(Hit::Brand(5))], "The pieces of the strip at the top of the deck."),
-    ("Cassette", &[Item::Colour(118), Item::Colour(119), Item::Colour(120), Item::Colour(121), Item::Colour(122), Item::Colour(123), Item::Colour(12), Item::Btn(Hit::Toggle(1)), Item::Colour(13), Item::Btn(Hit::Toggle(2))], "Hidden cassette buttons still work when clicked."),
-    ("Inside colours", &[Item::Colour(105), Item::Colour(106), Item::Colour(107), Item::Colour(108), Item::Colour(109), Item::Colour(111), Item::Colour(112), Item::Colour(113), Item::Colour(110)], "Reset takes a fill away. The other buttons: mono, solo, Mute, EQ, SEL, Post, bus modes."),
+    ("All text, outlines, separators", &[Item::Colour(1), Item::Colour(0), Item::Slide(0), Item::Colour(11), Item::Btn(Hit::Toggle(0)), Item::Slide(4), Item::Slide(5)], "For everything that has no colour of its own on its page."),
+    ("Comp., Gate, Denoiser panels", &[Item::Colour(140), Item::Colour(141), Item::Colour(142), Item::Colour(143), Item::Colour(144), Item::Colour(145), Item::Colour(146), Item::Slide(9)], ""),
 ];
+/// Their numbers.
+pub const ROUTING: usize = 0;
+pub const BUTTONS: usize = 1;
+pub const OUTPUTS: usize = 2;
+pub const ROUNDS: usize = 3;
+pub const FADERS: usize = 4;
+pub const METERS: usize = 5;
+pub const PANELS: usize = 6;
+pub const EFFECTS: usize = 7;
+pub const CASSETTE: usize = 8;
+pub const APPS: usize = 9;
+pub const HEADER: usize = 10;
+pub const COMMON: usize = 11;
+pub const DETAILS: usize = 12;
 const ITEMS_Y: f32 = 56.0;
 
 /// The items of a section with the Y of each, and the Y below the last.
@@ -369,14 +409,15 @@ const BOX_PREV: Rc = (RX + 186.0, BOX_Y + 90.0, 34.0, 28.0);
 const BOX_NEXT: Rc = (RX + 226.0, BOX_Y + 90.0, 34.0, 28.0);
 const BOX_MORE: Rc = (RX + 268.0, BOX_Y + 90.0, 258.0, 28.0);
 /// The section that holds it, and the one with the same box for the picture in the knobs.
-const HANDLES_TAB: usize = 3;
-const FADERS_TAB: usize = 1;
+const HANDLES_TAB: usize = PANELS;
+const FADERS_TAB: usize = FADERS;
 
 /// The place whose picture the box of a section is for.
 fn boxed(tab: usize) -> Option<usize> {
     match tab {
         HANDLES_TAB => Some(HANDLES),
         FADERS_TAB => Some(KNOBS),
+        DETAILS => Some(POPUPS),
         _ => None,
     }
 }
@@ -388,6 +429,11 @@ fn shape_rect(k: usize, top: f32) -> Rc {
 
 /// On the picture pages of the handles and the knobs: the button to their section of "Colours and lines".
 const JUMP_BTN: Rc = (RX, 590.0, 360.0, 30.0);
+/// The same on the pages of the INTELLIPAN panels, under their notes.
+const PANEL_JUMP: Rc = (RX, 641.0, 360.0, 28.0);
+fn jump_rect(place: usize) -> Rc {
+    if place < 5 { PANEL_JUMP } else { JUMP_BTN }
+}
 
 fn button_rect(y: f32) -> Rc {
     (RX, y + 2.0, 320.0, 30.0)
@@ -494,7 +540,7 @@ const BACKGROUND_SLIDES: [Slide; 3] = [
     Slide { name: "Brightness", action: BG_BRIGHT, low: 10, high: 150, default: 100, wheel: 5, style: 0 },
     Slide { name: "Sleep after", action: SLEEP_AFTER, low: 0, high: 60, default: 10, wheel: 1, style: 3 },
 ];
-const LOOK_SLIDES: [Slide; 9] = [
+const LOOK_SLIDES: [Slide; 10] = [
     Slide { name: "Line thickness", action: LINES, low: 25, high: 200, default: 100, wheel: 5, style: 0 },
     Slide { name: "Meter background", action: METER_OPACITY, low: 0, high: 100, default: 100, wheel: 5, style: 0 },
     Slide { name: "Meter brightness", action: METER_BRIGHT, low: 10, high: 150, default: 100, wheel: 5, style: 0 },
@@ -504,6 +550,7 @@ const LOOK_SLIDES: [Slide; 9] = [
     Slide { name: "Meter fall speed", action: METER_FALL, low: 10, high: 400, default: 100, wheel: 10, style: 0 },
     Slide { name: "Sleep after", action: SLEEP_AFTER, low: 0, high: 60, default: 10, wheel: 1, style: 3 },
     Slide { name: "Knob size", action: knobs::SIZE, low: knobs::SIZES.0, high: knobs::SIZES.1, default: 100, wheel: 5, style: 0 },
+    Slide { name: "Background", action: knobs::DETAIL_BACK, low: 0, high: 100, default: 100, wheel: 5, style: 2 },
 ];
 /// Where the value of that page's slider k (1..) is in `Row::extra`.
 fn look_slot(k: usize) -> usize {
@@ -513,6 +560,7 @@ fn look_slot(k: usize) -> usize {
         6 => 32,
         7 => 33,
         8 => 34,
+        9 => 35,
         3 => 17,
         _ => 5 + k,
     }
@@ -593,10 +641,11 @@ enum Hit {
     Preset(usize),
     /// An entry of the list on the left.
     List(usize),
+    /// The small picture of the deck, and the row of colour n beside its buttons.
+    View,
+    Row(usize),
     /// The window size button of the General page.
     Size,
-    /// The two parts of the General page: the background and the themes, or the free pictures.
-    Page(bool),
     /// A control of the free pictures.
     Layer(layerpage::Part),
 }
@@ -643,7 +692,7 @@ pub struct Row {
     /// Then the three colours of the mode buttons.
     /// Then the colour of the panels' three marks.
     /// Then the meters' fall speed.
-    pub extra: [i32; 35],
+    pub extra: [i32; 36],
     /// Colours and lines only.
     pub knob: knobs::Look,
 }
@@ -651,19 +700,19 @@ pub struct Row {
 impl Row {
     pub fn of(theme: &Theme, i: usize) -> Row {
         let panel = &theme.panels[i];
-        Row { caption: theme.caption(i), note: theme.note(i), opacity: panel.opacity, path: panel.paths.get(panel.current).cloned(), count: panel.paths.len(), fit: theme.fit(i), shape: panel.shape.get(), extra: [-1; 35], knob: theme.knob }
+        Row { caption: theme.caption(i), note: theme.note(i), opacity: panel.opacity, path: panel.paths.get(panel.current).cloned(), count: panel.paths.len(), fit: theme.fit(i), shape: panel.shape.get(), extra: [-1; 36], knob: theme.knob }
     }
 
     /// The main background picture: `fit[0]` is its brightness.
     pub fn background(theme: &Theme) -> Row {
         let path = theme.image().cloned();
-        Row { caption: theme.image_caption(), note: theme.image_note(), opacity: theme.opacity, count: theme.image_count(), path, fit: [theme.bright as i32, theme.sleep_after as i32, 0, 0, -1], shape: 0.0, extra: [-1; 35], knob: theme.knob }
+        Row { caption: theme.image_caption(), note: theme.image_note(), opacity: theme.opacity, count: theme.image_count(), path, fit: [theme.bright as i32, theme.sleep_after as i32, 0, 0, -1], shape: 0.0, extra: [-1; 36], knob: theme.knob }
     }
 
     /// Colours and lines: `fit` = line thickness, outline colour, text colour, fader colour (-1 = none of the user's).
     pub fn look(theme: &Theme) -> Row {
         let colour = |c: Option<u32>| c.map(|c| c as i32).unwrap_or(-1);
-        Row { caption: String::new(), note: "", opacity: 100, path: None, count: 0, fit: [theme.lines as i32, colour(theme.outlines), colour(theme.text), colour(theme.fader), colour(theme.fader_line)], shape: 0.0, extra: [colour(theme.fader_text), colour(theme.meter), colour(theme.meter_back), colour(theme.meter_frame), theme.meter_bars as i32, colour(theme.meter_mid), theme.meter_opacity as i32, theme.meter_bright as i32, colour(theme.meter_top), theme.brand.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>(), colour(theme.handle), colour(theme.sep), colour(theme.tape_edge), colour(theme.tape_btn), theme.shown[0] as i32, theme.shown[1] as i32, theme.shown[2] as i32, theme.handle_size as i32, theme.shown[3] as i32, colour(theme.lit[0]), colour(theme.lit[1]), colour(theme.lit[2]), colour(theme.lit[3]), colour(theme.lit[4]), colour(theme.lit[5]), theme.sep_thick as i32, theme.sep_opacity as i32, theme.surround.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>() + ((theme.arrows as i32) << 3), colour(theme.lit[6]), colour(theme.lit[7]), colour(theme.lit[8]), colour(theme.marks), theme.meter_fall as i32, theme.sleep_after as i32, theme.knob.size as i32], knob: theme.knob }
+        Row { caption: String::new(), note: "", opacity: 100, path: None, count: 0, fit: [theme.lines as i32, colour(theme.outlines), colour(theme.text), colour(theme.fader), colour(theme.fader_line)], shape: 0.0, extra: [colour(theme.fader_text), colour(theme.meter), colour(theme.meter_back), colour(theme.meter_frame), theme.meter_bars as i32, colour(theme.meter_mid), theme.meter_opacity as i32, theme.meter_bright as i32, colour(theme.meter_top), theme.brand.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>(), colour(theme.handle), colour(theme.sep), colour(theme.tape_edge), colour(theme.tape_btn), theme.shown[0] as i32, theme.shown[1] as i32, theme.shown[2] as i32, theme.handle_size as i32, theme.shown[3] as i32, colour(theme.lit[0]), colour(theme.lit[1]), colour(theme.lit[2]), colour(theme.lit[3]), colour(theme.lit[4]), colour(theme.lit[5]), theme.sep_thick as i32, theme.sep_opacity as i32, theme.surround.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>() + ((theme.arrows as i32) << 3), colour(theme.lit[6]), colour(theme.lit[7]), colour(theme.lit[8]), colour(theme.marks), theme.meter_fall as i32, theme.sleep_after as i32, theme.knob.size as i32, theme.knob.detail_back as i32], knob: theme.knob }
     }
 
     /// Every entry of the window's list.
@@ -701,6 +750,12 @@ struct State {
     preview: Option<ID2D1Bitmap>,
     /// The General page shows the free pictures.
     free: bool,
+    /// The controls of the deck, for where each setting works.
+    widgets: Vec<crate::layout::Widget>,
+    /// The small picture of the deck, and its number in `aim::shot`.
+    view: Option<(u32, ID2D1Bitmap)>,
+    /// The colour that was pointed at to come here.
+    found: Option<usize>,
     layers: LayerRows,
     /// Their small previews by file (None = it cannot be read).
     thumbs: HashMap<String, Option<ID2D1Bitmap>>,
@@ -738,7 +793,11 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.with(|cell| cell.try_borrow_mut().ok().and_then(|mut state| state.as_mut().map(f)))
 }
 
-unsafe fn redraw() {
+pub fn is_open() -> bool {
+    WINDOW.load(Ordering::Relaxed) != 0
+}
+
+pub unsafe fn redraw() {
     let window = WINDOW.load(Ordering::Relaxed);
     if window != 0 {
         let _ = InvalidateRect(hwnd(window), None, false);
@@ -844,7 +903,8 @@ unsafe fn dark_title(window: HWND) {
 
 /// Opens the window (or brings it forward) with one entry of the list shown, and for "Colours and
 /// lines" one of its sections.
-pub unsafe fn open_at(owner: HWND, rows: &[Row], place: usize, tab: usize) {
+/// `spot`: the colour there that was asked for.
+pub unsafe fn open_at(owner: HWND, rows: &[Row], (place, tab): (usize, usize), spot: Option<usize>) {
     crate::colours::keep();
     open(owner, rows);
     let window = WINDOW.load(Ordering::Relaxed);
@@ -852,11 +912,7 @@ pub unsafe fn open_at(owner: HWND, rows: &[Row], place: usize, tab: usize) {
         return;
     }
     let act = with(|state| {
-        if place == LOOK {
-            state.tab = tab.min(TABS.len() - 1);
-        }
-        state.free = place == BACKGROUND && tab == 1;
-        state.select(place)
+        state.turn_to(place, tab, spot)
     })
     .unwrap_or(Act::Nothing);
     run(hwnd(window), act);
@@ -919,6 +975,9 @@ pub unsafe fn open(owner: HWND, rows: &[Row]) {
             preview_of: None,
             preview: None,
             free: false,
+            widgets: crate::layout::build(&mut crate::layout::Params::new()),
+            view: None,
+            found: None,
             layers: LayerRows::default(),
             thumbs: HashMap::new(),
         })
@@ -1126,6 +1185,9 @@ impl State {
 
     /// What is at the point. Controls that cannot be used now are not found.
     fn hit(&self, x: f32, y: f32) -> Hit {
+        if inside(VIEW, x, y) {
+            return Hit::View;
+        }
         for n in 0..LIST.len() {
             if inside(list_rect(n), x, y) {
                 return Hit::List(n);
@@ -1167,6 +1229,9 @@ impl State {
                         if let Some(hit) = row_switch(n).filter(|_| inside(colour_switch(top), x, y)) {
                             return hit;
                         }
+                        if inside(colour_row(top), x, y) {
+                            return Hit::Row(n);
+                        }
                     }
                     Item::Shapes => {
                         if let Some(k) = (0..knobs::Shape::ALL.len()).find(|k| inside(shape_rect(*k, top), x, y)) {
@@ -1183,15 +1248,10 @@ impl State {
             }
             return Hit::Nothing;
         }
-        if matches!(self.selected, HANDLES | KNOBS) && inside(JUMP_BTN, x, y) {
+        if matches!(self.selected, HANDLES | KNOBS | POPUPS | 0..=4) && inside(jump_rect(self.selected), x, y) {
             return Hit::Jump;
         }
         if self.selected == BACKGROUND {
-            for free in [false, true] {
-                if inside(layerpage::tab_rect(free), x, y) {
-                    return Hit::Page(free);
-                }
-            }
             if self.free {
                 return self.layer_hit(x, y);
             }
@@ -1258,19 +1318,60 @@ impl State {
     /// The entry of the list that is open.
     fn at(&self) -> usize {
         let place = entry_of(self.selected);
-        LIST.iter().position(|(p, t)| *p == place && (place != LOOK || *t == self.tab)).unwrap_or(0)
+        LIST.iter().position(|(p, t)| *p == place && (place != LOOK || *t == self.tab) && (place != BACKGROUND || (*t == 1) == self.free)).unwrap_or(0)
     }
 
     /// Opens entry n of the list. The entry of the five keeps the one of them that is open.
     fn go(&mut self, n: usize) -> Act {
         let (place, tab) = LIST[n.min(LIST.len() - 1)];
-        if place == LOOK {
-            self.tab = tab;
-        }
-        if entry_of(self.selected) == place {
+        if entry_of(self.selected) == place && !matches!(place, LOOK | BACKGROUND) {
             return Act::Nothing;
         }
+        self.turn_to(place, tab, None)
+    }
+
+    /// Shows a page. `spot`: the colour on it that was pointed at.
+    fn turn_to(&mut self, place: usize, tab: usize, spot: Option<usize>) -> Act {
+        if place == LOOK {
+            self.tab = tab.min(TABS.len() - 1);
+        }
+        self.free = place == BACKGROUND && tab == 1;
+        self.found = spot;
         self.select(place)
+    }
+
+    /// The setting under the mouse, and what it changes on the deck.
+    fn aimed(&self) -> Option<aim::Aim> {
+        let w = &self.widgets;
+        let page = (self.selected, if self.selected == LOOK { self.tab } else { self.free as usize });
+        let entry = |name: &str, page: (usize, usize)| Some(aim::Aim { name: name.to_string(), areas: aim::of_page(w, page.0, page.1), page, ..Default::default() });
+        let here = |name: &str, areas: Vec<aim::Area>| Some(aim::Aim { name: name.to_string(), areas, page, ..Default::default() });
+        let whole = || entry(self.heading(), page);
+        match self.hover {
+            Hit::List(n) => {
+                let (place, tab) = LIST[n];
+                // The entry of the five: all of them.
+                match five(place) {
+                    Some(first) => Some(aim::Aim { name: list_name(n).to_string(), areas: (first..first + 5).flat_map(|p| aim::of_page(w, p, 0)).collect(), page: (place, tab), ..Default::default() }),
+                    None => entry(list_name(n), (place, tab)),
+                }
+            }
+            Hit::Entry(i) => entry(LABELS[i.min(COUNT - 1)], (i, 0)),
+            Hit::Row(n) | Hit::Change(n) | Hit::Dropper(n) | Hit::ResetOne(n) => Some(aim::Aim { name: look_name(n).0.to_string(), areas: aim::colour(w, n), page, spot: Some(n), ..Default::default() }),
+            Hit::OutArrows => here("Arrows, HARDWARE OUT", aim::colour(w, 101)),
+            Hit::Surround(3) => here("Arrows on A1-B3", aim::colour(w, 100)),
+            Hit::Toggle(0) => here("Separator lines", aim::colour(w, 11)),
+            Hit::Toggle(1) => here("Cassette outline", aim::colour(w, 12)),
+            Hit::Toggle(2) => here("Cassette buttons", aim::colour(w, 13)),
+            Hit::Brand(n) => here("Header", aim::brand(n)),
+            Hit::Slider(4 | 5) if self.selected == LOOK => here("Separator lines", aim::colour(w, 11)),
+            Hit::Nothing | Hit::View => None,
+            _ => whole(),
+        }
+    }
+
+    fn heading(&self) -> &'static str {
+        if self.selected == LOOK { TABS[self.tab.min(TABS.len() - 1)].0 } else if self.on_layers() { "Free pictures" } else { title(self.selected) }
     }
 
     fn select(&mut self, place: usize) -> Act {
@@ -1288,6 +1389,11 @@ impl State {
         match hit {
             Hit::Entry(i) => self.select(i),
             Hit::List(n) => self.go(n),
+            // On the small picture: the page of what is there.
+            Hit::View => match aim::get() {
+                Some(aim) => self.turn_to(aim.page.0, aim.page.1, aim.spot),
+                None => Act::Nothing,
+            },
             // A double click puts the slider back to its default.
             Hit::Slider(k) if double => self.set_slider(k, self.slides().get(k).map(|s| s.default).unwrap_or(0)),
             Hit::Slider(k) => {
@@ -1353,13 +1459,13 @@ impl State {
             Hit::Corner => Act::Send(place, KEY, -1),
             Hit::Preset(n) => Act::Send(place, PRESET, n as isize),
             Hit::Size => Act::Send(place, RESET_SIZE, 0),
-            Hit::Page(free) => {
-                self.free = free;
-                Act::Nothing
-            }
             Hit::Layer(part) => self.layer_up(part),
             Hit::Jump => {
-                self.tab = if place == KNOBS { FADERS_TAB } else { HANDLES_TAB };
+                self.tab = match place {
+                    KNOBS => FADERS_TAB,
+                    POPUPS => DETAILS,
+                    _ => HANDLES_TAB,
+                };
                 self.select(LOOK)
             }
             _ => Act::Nothing,
@@ -1461,6 +1567,7 @@ impl State {
             self.preview_of = None;
             self.preview = None;
             self.thumbs.clear();
+            self.view = None;
         }
         // The preview follows the picture shown in the selected place.
         // (In the handles' and the faders' section of "Colours and lines": the picture of its box.)
@@ -1475,6 +1582,7 @@ impl State {
             };
             self.preview_of = Some(shown);
         }
+        self.make_view();
         // One small preview for each painting, so that the window opens at once.
         let more = self.make_thumb();
         let Some(g) = self.gfx.as_ref() else { return Ok(false) };
@@ -1500,64 +1608,91 @@ impl State {
     fn draw_list(&self, g: &Gfx) {
         g.rr(LX, 12.0, LW, CH - 24.0, 9.0, CARD, 1.0);
         g.rr_o(LX, 12.0, LW, CH - 24.0, 9.0, 1.0, RING, 1.0);
-        for (heading, y) in GROUPS {
-            g.text(heading, LX + 16.0, y - 24.0, LW - 32.0, 20.0, 12.0, BOLD, TITLE, LEFT);
+        let aimed = aim::get();
+        self.draw_view(g, aimed.as_ref());
+        for (heading, x, y) in GROUPS {
+            g.text(heading, x + 8.0, y - 22.0, LW / 2.0 - 30.0, 20.0, 12.0, BOLD, TITLE, LEFT);
         }
         for (n, (i, tab)) in LIST.into_iter().enumerate() {
             let (x, y, w, h) = list_rect(n);
             let selected = n == self.at();
-            // An entry of five shows what its five have together.
-            let mut row = self.rows[i].clone();
-            if five(i).is_some() {
-                row.count = self.rows[i..i + 5].iter().map(|r| r.count).sum();
-                row.opacity = self.rows[i..i + 5].iter().filter(|r| r.count > 0).map(|r| r.opacity).max().unwrap_or(100);
-            }
+            // What the mouse is on, on the deck or in the small picture, is set on this page.
+            let meant = self.hover != Hit::List(n) && aimed.as_ref().is_some_and(|aim| (entry_of(aim.page.0), aim.page.1) == (i, tab));
             if selected {
                 g.rr(x, y, w, h, 7.0, GREEN, 0.20);
                 g.rr_o(x, y, w, h, 7.0, 1.2, GREEN, 1.0);
             } else if self.hover == Hit::List(n) {
                 g.rr(x, y, w, h, 7.0, 0xFFFFFF, 0.07);
             }
-            // The sections of colours and lines are not picture places: no mark, just the name.
-            if i == LOOK {
-                g.text(TABS[tab].0, x + 30.0, y, w - 36.0, h, 13.0, if selected { BOLD } else { 0 }, if selected { 0xFFFFFF } else { TEXT }, LEFT);
-                continue;
+            if meant && !selected {
+                g.rr_o(x, y, w, h, 7.0, 1.4, aim::MARK, 1.0);
             }
-            let (pictures, hidden) = (row.count > 0, row.count > 0 && row.opacity == 0);
-            let cy = y + h / 2.0;
-            // A filled dot: the place has pictures. A ring: it is empty (or its pictures are invisible).
-            if hidden {
-                g.ellipse_o(x + 15.0, cy, 4.0, 4.0, 1.6, WARN, 1.0);
-            } else if pictures {
-                g.circ(x + 15.0, cy, 4.5, GREEN, 1.0);
-            } else {
-                g.ellipse_o(x + 15.0, cy, 3.5, 3.5, 1.2, FAINT, 1.0);
-            }
-            let name = if selected { 0xFFFFFF } else if pictures { TEXT } else { FAINT };
-            g.text(short(i), x + 30.0, y, w - 36.0, h, 13.0, if selected { BOLD } else { 0 }, name, LEFT);
-            if hidden {
+            let ink = if selected || meant { 0xFFFFFF } else { TEXT };
+            g.text(list_name(n), x + 12.0, y, w - 18.0, h, 13.0, if selected { BOLD } else { 0 }, ink, LEFT);
+            // How many pictures the place has (an entry of five: all its five together).
+            let rows = match (i, tab) {
+                (LOOK, _) => &[][..],
+                (BACKGROUND, 1) => {
+                    if !self.layers.rows.is_empty() {
+                        g.text(&self.layers.rows.len().to_string(), x, y, w - 10.0, h, 12.0, BOLD, GREEN, RIGHT);
+                    }
+                    &[][..]
+                }
+                _ => &self.rows[i..i + if five(i).is_some() { 5 } else { 1 }],
+            };
+            let count: usize = rows.iter().map(|r| r.count).sum();
+            if count > 0 && rows.iter().all(|r| r.count == 0 || r.opacity == 0) {
                 g.text("hidden", x, y, w - 10.0, h, 11.0, 0, WARN, RIGHT);
-            } else if pictures && i < COUNT {
-                g.text(&row.count.to_string(), x, y, w - 10.0, h, 12.0, BOLD, GREEN, RIGHT);
+            } else if count > 0 {
+                g.text(&count.to_string(), x, y, w - 10.0, h, 12.0, BOLD, GREEN, RIGHT);
             }
         }
-        // What the marks mean.
-        let y = CH - 50.0;
-        g.fill(LX + 14.0, y - 6.0, LW - 28.0, 1.0, OFF_LINE, 1.0);
-        g.circ(LX + 23.0, y + 9.0, 4.5, GREEN, 1.0);
-        g.text("has pictures (how many)", LX + 36.0, y, LW - 46.0, 18.0, 11.0, 0, SOFT, LEFT);
-        g.ellipse_o(LX + 23.0, y + 26.0, 3.5, 3.5, 1.2, FAINT, 1.0);
-        g.text("empty", LX + 36.0, y + 17.0, 60.0, 18.0, 11.0, 0, SOFT, LEFT);
-        g.ellipse_o(LX + 113.0, y + 26.0, 4.0, 4.0, 1.6, WARN, 1.0);
-        g.text("hidden (opacity 0 %)", LX + 126.0, y + 17.0, LW - 136.0, 18.0, 11.0, 0, SOFT, LEFT);
+        g.text("Green number: how many pictures are there.", LX + 16.0, 645.0, LW / 2.0 - 20.0, 18.0, 11.0, 0, SOFT, LEFT);
+    }
+
+    /// The small live picture of the deck, with what is pointed at marked on it.
+    fn draw_view(&self, g: &Gfx, aimed: Option<&aim::Aim>) {
+        let (x, y, w, h) = VIEW;
+        g.rr(x, y, w, h, 5.0, WELL, 1.0);
+        if let Some((_, bitmap)) = &self.view {
+            let dest = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+            unsafe { g.t.DrawBitmap(bitmap, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+        }
+        if let Some(aim) = aimed {
+            aim::outline(g, &aim.areas, x, y, w / crate::layout::W);
+        }
+        g.rr_o(x - 1.0, y - 1.0, w + 2.0, h + 2.0, 5.0, 1.0, RING, 1.0);
+        let (tx, ty, tw, th) = VIEW_TEXT;
+        match aimed {
+            Some(aim) if self.hover == Hit::View => g.text(&format!("{}  -  click to change it", aim.name), tx, ty, tw, th, 13.0, BOLD, 0xFFFFFF, CENTER),
+            Some(aim) => g.text(&aim.name, tx, ty, tw, th, 13.0, BOLD, 0xFFFFFF, CENTER),
+            None => g.text("Point at anything here to see what it is, and click to change it", tx, ty, tw, th, 12.0, 0, SOFT, CENTER),
+        }
+    }
+
+    /// Brings the small picture up to date, and says how large it is needed.
+    unsafe fn make_view(&mut self) {
+        aim::want((VIEW.2 * self.scale).round().max(1.0) as u32);
+        let Some(g) = &self.gfx else { return };
+        let have = self.view.as_ref().map(|(number, _)| *number);
+        let made = aim::shot(|shot| {
+            if shot.width == 0 || have == Some(shot.number) {
+                return None;
+            }
+            let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: 96.0, dpiY: 96.0 };
+            let size = D2D_SIZE_U { width: shot.width, height: shot.height };
+            g.t.CreateBitmap(size, Some(shot.pixels.as_ptr() as *const _), shot.width * 4, &props).ok().map(|bitmap| (shot.number, bitmap))
+        });
+        if made.is_some() {
+            self.view = made;
+        }
     }
 
     /// Everything for the selected place, on the right.
     unsafe fn draw_place(&self, g: &Gfx) {
         let row = self.row();
         let picture = row.count > 0;
-        let heading = if self.selected == LOOK { TABS[self.tab.min(TABS.len() - 1)].0 } else { title(self.selected) };
-        g.text(heading, RX, 12.0, RW, 30.0, 20.0, BOLD, TEXT, LEFT);
+        g.text(self.heading(), RX, 12.0, RW, 30.0, 20.0, BOLD, TEXT, LEFT);
         // Which of the five: the numbers beside the title. A dot under a number: it has pictures.
         if let Some(first) = five(self.selected) {
             for k in 0..5 {
@@ -1577,7 +1712,6 @@ impl State {
         }
         let background = self.selected == BACKGROUND;
         if background {
-            self.draw_tabs(g);
             if self.free {
                 self.draw_layers(g);
                 return;
@@ -1662,7 +1796,12 @@ impl State {
             g.text("The picture is always cut to the shape of the knob, at any size and place.", RX, 572.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             self.button(g, JUMP_BTN, "Shape, colours and value of the knobs...", Hit::Jump, true);
         }
+        if self.selected == POPUPS {
+            g.text("Shown in the panel that a right click on Comp., Gate or Denoiser opens.", RX, 572.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+            self.button(g, JUMP_BTN, "Colours and background of these panels...", Hit::Jump, true);
+        }
         if self.selected < 5 {
+            self.button(g, PANEL_JUMP, "Colour, size, show / hide of the handles...", Hit::Jump, true);
             g.text("One picture per view of the panel", RX, 584.0, RW, 18.0, 12.0, BOLD, TITLE, LEFT);
             g.text("Add up to three: 1 = Position (3D Panel), 2 = Voice (Color Panel), 3 = Modulation (Fx Panel).", RX, 604.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             g.text("A right click on the panel changes its view, and the picture with it. A single picture stays on all three.", RX, 620.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
@@ -1676,6 +1815,7 @@ impl State {
     fn draw_look(&self, g: &Gfx) {
         g.fill(RX, 46.0, RW, 1.0, RING, 1.0);
         let extra = self.row().extra;
+        let pointed = aim::get().filter(|aim| aim.page == (LOOK, self.tab) && aim.spot.is_some());
         let (items, end) = tab_layout(self.tab);
         for (item, top) in items {
             match item {
@@ -1684,7 +1824,9 @@ impl State {
                     let colour = look_colour(self.row(), n);
                     let (x, y, w, h) = colour_row(top);
                     g.rr(x, y, w, h, 8.0, CARD, 1.0);
-                    g.rr_o(x, y, w, h, 8.0, 1.0, RING, 1.0);
+                    // The colour that was pointed at.
+                    let meant = pointed.as_ref().map_or(self.found, |aim| aim.spot) == Some(n);
+                    g.rr_o(x, y, w, h, 8.0, if meant { 1.6 } else { 1.0 }, if meant { aim::MARK } else { RING }, 1.0);
                     let (sx, sy, sw, sh) = swatch_rect(top);
                     if colour >= 0 {
                         g.rr(sx, sy, sw, sh, 6.0, colour as u32, 1.0);
@@ -1737,7 +1879,7 @@ impl State {
         if let Some(place) = boxed(self.tab) {
             self.draw_box(g, place);
         }
-        g.text("Tip: a middle click (the wheel button) on the deck opens the settings of what is under the mouse.", RX, 624.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+        g.text("Click a part in the small picture, or middle click it on the mixer: all its settings open here.", RX, 624.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
         g.text("Drag a slider, turn the mouse wheel over it, or double-click it to put it back.", RX, 640.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
     }
 }
@@ -1747,9 +1889,9 @@ impl State {
     /// In the faders' section: the picture inside the knobs, shown as one knob has it.
     fn draw_box(&self, g: &Gfx, place: usize) {
         let row = &self.rows[place];
-        let knobs = place == KNOBS;
+        let (knobs, popups) = (place == KNOBS, place == POPUPS);
         g.fill(RX, BOX_Y - 10.0, RW, 1.0, RING, 1.0);
-        g.text(if knobs { "Picture inside the knob" } else { "Picture in place of the square" }, RX, BOX_Y, RW, 18.0, 12.0, BOLD, TITLE, LEFT);
+        g.text(if knobs { "Picture inside the knob" } else if popups { "Picture in these panels" } else { "Picture in place of the square" }, RX, BOX_Y, RW, 18.0, 12.0, BOLD, TITLE, LEFT);
         let (px, py, pw, ph) = BOX_PREVIEW;
         g.rr(px, py, pw, ph, 9.0, WELL, 1.0);
         match &self.preview {
@@ -1781,16 +1923,34 @@ impl State {
             _ => g.text("No picture", px, py, pw, ph, 15.0, BOLD, DIM, CENTER),
         }
         g.rr_o(px, py, pw, ph, 9.0, 1.0, RING, 1.0);
-        let caption = if row.count > 0 { shortened(&row.caption, 44) } else { (if knobs { "The plain knob is drawn." } else { "The plain square is drawn." }).to_string() };
+        let caption = if row.count > 0 { shortened(&row.caption, 44) } else { (if knobs { "The plain knob is drawn." } else if popups { "No picture: the background colour alone." } else { "The plain square is drawn." }).to_string() };
         g.text(&caption, RX + 186.0, BOX_Y + 24.0, 340.0, 22.0, 12.5, 0, if row.count > 0 { TEXT } else { SOFT }, LEFT);
         self.button(g, BOX_ADD, "Add picture...", Hit::BoxAdd, true);
         self.button(g, BOX_REMOVE, "Remove picture", Hit::BoxRemove, self.usable(Hit::BoxRemove));
         self.arrow(g, BOX_PREV, Hit::BoxPrevious, self.usable(Hit::BoxPrevious), false);
         self.arrow(g, BOX_NEXT, Hit::BoxNext, self.usable(Hit::BoxNext), true);
-        self.button(g, BOX_MORE, if knobs { "Size, place, opacity, background..." } else { "More: opacity, remove background..." }, Hit::Jump, true);
+        self.button(g, BOX_MORE, if knobs || popups { "Size, place, opacity, background..." } else { "More: opacity, remove background..." }, Hit::Jump, true);
         let noted = row.count > 0 && !row.note.is_empty();
-        let hint = if noted { row.note } else if knobs { "Always cut to the shape: nothing of it shows outside." } else { "The picture's size follows \"Panel handle size\" above." };
+        let hint = if noted { row.note } else if knobs { "Always cut to the shape: nothing of it shows outside." } else if popups { "Background \"off\" = none, as the mixer around it." } else { "The picture's size follows \"Panel handle size\" above." };
         g.text(hint, RX + 186.0, BOX_Y + 126.0, 340.0, 16.0, 11.0, 0, if noted { WARN } else { SOFT }, LEFT);
+    }
+}
+
+/// The mouse is at the point of the settings window: marks on the deck what is meant.
+unsafe fn point_at(x: f32, y: f32) {
+    let Some((view, aimed)) = with(|state| (state.hover == Hit::View, if state.drag.is_some() { None } else { state.aimed() })) else { return };
+    if view {
+        let (dx, dy) = ((x - VIEW.0) * crate::layout::W / VIEW.2, (y - VIEW.1) * crate::layout::H / VIEW.3);
+        let owner = hwnd(OWNER.load(Ordering::Relaxed));
+        SendMessageW(owner, WM_PANEL_AT, WPARAM(0), LPARAM(dx.max(0.0) as isize | (dy.max(0.0) as isize) << 16));
+    } else {
+        tell(aimed);
+    }
+}
+
+unsafe fn tell(aimed: Option<aim::Aim>) {
+    if aim::set(aimed) {
+        let _ = InvalidateRect(hwnd(OWNER.load(Ordering::Relaxed)), None, false);
     }
 }
 
@@ -1893,6 +2053,7 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 (Act::Nothing, track)
             })
             .unwrap_or((Act::Nothing, false));
+            point_at(x, y);
             if track {
                 let mut leave = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut leave);
@@ -1904,6 +2065,7 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 state.tracking = false;
                 state.hover = Hit::Nothing;
             });
+            tell(None);
             redraw();
         }
         // Over the grip the cursor becomes the diagonal arrow, as on the deck.
@@ -1936,6 +2098,8 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = mouse();
+            with(|state| state.hover = state.hit(x, y));
+            point_at(x, y);
             let act = with(|state| state.down(x, y, msg == WM_LBUTTONDBLCLK)).unwrap_or(Act::Nothing);
             SetCapture(window);
             run(window, act);
@@ -2015,6 +2179,8 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::picker::cancel();
             }
             WINDOW.store(0, Ordering::Relaxed);
+            aim::want(0);
+            tell(None);
             // try: the window may be destroyed from inside one of its own messages.
             STATE.with(|cell| {
                 if let Ok(mut state) = cell.try_borrow_mut() {

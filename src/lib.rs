@@ -4,6 +4,7 @@
 //!  * `potatodeck.exe` (src/main.rs): the standalone program, its own borderless window;
 //!  * `potatodeck_embed.dll`: the same interface as a child window inside a host process (see embed.rs).
 
+mod aim;
 mod apps;
 mod colours;
 mod deck;

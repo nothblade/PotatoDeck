@@ -32,6 +32,8 @@ const LIT_KEYS: [&str; 9] = ["lit_on", "lit_mute", "lit_solo", "lit_mono", "lit_
 pub const HANDLES: usize = 13;
 /// The one that holds the picture inside the faders' knobs. The settings file calls it `KNOB_KEY`.
 pub const KNOBS: usize = 14;
+/// The one of the panels that a right click on Comp., Gate and Denoiser opens.
+pub const POPUPS: usize = 15;
 const KNOB_KEY: &str = "knob_picture";
 pub const SECTIONS: [(f32, f32, f32, f32); 8] = [
     (1133.0, 0.0, 512.0, 770.0),
@@ -305,8 +307,8 @@ pub struct PanelImage {
 
 pub struct Theme {
     /// The pictures of the places listed in panelwin::LABELS: 0..5 the INTELLIPAN panels, then the sections of SECTIONS.
-    /// The last two (HANDLES, KNOBS) are the pictures of the panels' handles and of the faders' knobs.
-    pub panels: [PanelImage; 15],
+    /// The last three: the panels' handles (HANDLES), the faders' knobs (KNOBS), the panels of detail.rs (POPUPS).
+    pub panels: [PanelImage; 16],
     /// The faders' knobs and the small arrows.
     pub knob: knobs::Look,
     /// The main background pictures; `image_at` is the one shown.

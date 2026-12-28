@@ -26,13 +26,24 @@ pub struct Look {
     pub logo: [Option<u32>; 4],
     /// The cassette: its label, the writing on it, the body, the lower part, the tape with the clock, the wheels.
     pub tape: [Option<u32>; 6],
+    /// The outline and the text of each kind of control (None = as all outlines, as all text). The kinds in
+    /// the order of `aim::group_of`.
+    pub outlines: [Option<u32>; 7],
+    pub texts: [Option<u32>; 7],
+    /// What is on: the round knobs, Reverb and Delay (None = as the A1 to B3 buttons).
+    pub on: [Option<u32>; 2],
+    /// The panels of Comp., Gate and Denoiser (detail.rs): background, text, outline, the lines, their lit
+    /// part, their marks, a button that is on. None = see `detail::Details::draw`.
+    pub detail: [Option<u32>; 7],
+    /// How solid their background is, in percent (0 = none: the deck's own pictures show).
+    pub detail_back: u8,
     /// The arrows of the HARDWARE OUT buttons are drawn. (Those of the routing buttons: `Theme::arrows`.)
     pub out_arrows: bool,
 }
 
 impl Default for Look {
     fn default() -> Look {
-        Look { shape: Shape::Circle, size: 100, value: true, arrows: [None; 2], dots: None, apps: [None; 2], fills: [None; 9], logo: [None; 4], tape: [None; 6], out_arrows: true }
+        Look { shape: Shape::Circle, size: 100, value: true, arrows: [None; 2], dots: None, apps: [None; 2], fills: [None; 9], logo: [None; 4], tape: [None; 6], outlines: [None; 7], texts: [None; 7], on: [None; 2], detail: [None; 7], detail_back: 100, out_arrows: true }
     }
 }
 
@@ -58,6 +69,14 @@ const FILL_KEYS: [&str; 9] = ["fill_fader_knob", "fill_round_knob", "fill_fx_ret
 const LOGO_KEYS: [&str; 4] = ["logo_box_colour", "logo_voice_colour", "logo_meeter_colour", "potato_colour"];
 const TAPE_KEYS: [&str; 6] = ["tape_label", "tape_writing", "tape_body", "tape_lower", "tape_strip", "tape_wheels"];
 
+const KIND_KEYS: [&str; 16] = [
+    "outline_routing", "outline_button", "outline_hardware_out", "outline_round_knob", "outline_fx_return", "outline_effect", "outline_top",
+    "text_routing", "text_button", "text_hardware_out", "text_round_knob", "text_fx_return", "text_effect", "text_top",
+    "on_round_knob", "on_effect",
+];
+
+const DETAIL_KEYS: [&str; 7] = ["detail_back", "detail_text", "detail_outline", "detail_line", "detail_line_lit", "detail_mark", "detail_on"];
+
 // Actions of the settings window (see panelwin.rs), for the place "Colours and lines".
 /// The knobs' shape: lparam = its place in `Shape::ALL`.
 pub const SHAPE: usize = 120;
@@ -70,17 +89,27 @@ pub const OUT_ARROWS: usize = 122;
 /// The colours: ARROW_FIRST + 0 (arrows of the routing buttons), + 1 (of HARDWARE OUT), + 2 (dots of the
 /// round knobs), + 3 and + 4 (lines and sound levels of the application list), + 5 to + 13 (the fills, in
 /// the order of `Inside`), + 14 to + 17 (the header, see `Look::logo`),
-/// + 18 to + 23 (the cassette, see `Look::tape`), lparam = 0xRRGGBB.
+/// + 18 to + 23 (the cassette, see `Look::tape`), + 24 to + 30 and + 31 to + 37 (outlines and texts of each
+/// kind of control), + 38 and + 39 (what is on, see `Look::on`), + 40 to + 46 (see `Look::detail`), lparam = 0xRRGGBB.
 pub const ARROW_FIRST: usize = 160;
-/// One of these colours back to Voicemeeter's: lparam = 0 to 23.
-pub const ARROW_RESET: usize = 184;
+/// One of these colours back to Voicemeeter's: lparam = 0 to 46.
+pub const ARROW_RESET: usize = 220;
+/// How solid the background of the Comp., Gate and Denoiser panels is: lparam = 0..100.
+pub const DETAIL_BACK: usize = 221;
 
-/// These colours count as numbers 100 to 123 among the colours of the settings window.
+/// These colours count as numbers 100 to 146 among the colours of the settings window.
 pub const COLOUR_FIRST: usize = 100;
 /// Their names there, and what they are without a colour of the user's.
-pub const COLOURS: [(&str, &str); 24] = [("Arrows on A1-B3", "as the button"), ("Arrows, HARDWARE OUT", "Voicemeeter's own"), ("Dots inside the round knobs", "Voicemeeter's own"), ("App list: lines under the names", "Voicemeeter's own"), ("App list: sound level", "green"), ("Inside the fader knobs", "Voicemeeter's own"), ("Inside the round knobs", "Voicemeeter's own"), ("Inside the External FX Return knobs", "Voicemeeter's own"), ("Inside the A1-B3 buttons", "Voicemeeter's own"), ("Inside A1-A5, HARDWARE OUT", "Voicemeeter's own"), ("Inside the other buttons", "Voicemeeter's own"), ("Inside Reverb and Delay", "Voicemeeter's own"), ("Inside the cassette buttons", "Voicemeeter's own"), ("Inside Menu and settings", "Voicemeeter's own"), ("Logo: the box of VOICE", "Voicemeeter's own"), ("Logo: the word VOICE", "Voicemeeter's own"), ("Logo: the word MEETER", "Voicemeeter's own"), ("The word Potato", "Voicemeeter's own"), ("Cassette: the label", "Voicemeeter's own"), ("Cassette: writing on the label", "Voicemeeter's own"), ("Cassette: the body", "Voicemeeter's own"), ("Cassette: the lower part", "Voicemeeter's own"), ("Cassette: tape and clock", "Voicemeeter's own"), ("Cassette: the wheels", "Voicemeeter's own")];
+pub const COLOURS: [(&str, &str); 47] = [("Arrows on A1-B3", "as the button"), ("Arrows, HARDWARE OUT", "Voicemeeter's own"), ("Dots inside the round knobs", "Voicemeeter's own"), ("App list: lines under the names", "Voicemeeter's own"), ("App list: sound level", "green"), ("Inside the fader knobs", "Voicemeeter's own"), ("Inside the round knobs", "Voicemeeter's own"), ("Inside the External FX Return knobs", "Voicemeeter's own"), ("Inside the A1-B3 buttons", "Voicemeeter's own"), ("Inside A1-A5, HARDWARE OUT", "Voicemeeter's own"), ("Inside the other buttons", "Voicemeeter's own"), ("Inside Reverb and Delay", "Voicemeeter's own"), ("Inside the cassette buttons", "Voicemeeter's own"), ("Inside Menu and settings", "Voicemeeter's own"), ("Logo: the box of VOICE", "Voicemeeter's own"), ("Logo: the word VOICE", "Voicemeeter's own"), ("Logo: the word MEETER", "Voicemeeter's own"), ("The word Potato", "Voicemeeter's own"), ("Cassette: the label", "Voicemeeter's own"), ("Cassette: writing on the label", "Voicemeeter's own"), ("Cassette: the body", "Voicemeeter's own"), ("Cassette: the lower part", "Voicemeeter's own"), ("Cassette: tape and clock", "Voicemeeter's own"), ("Cassette: the wheels", "Voicemeeter's own"),
+    ("A1-B3: outline", "as all outlines"), ("These buttons: outline", "as all outlines"), ("HARDWARE OUT: outline", "as all outlines"), ("Round knobs: outline", "as all outlines"), ("External FX Return: outline", "as all outlines"), ("Reverb, Delay: outline", "as all outlines"), ("Menu, settings: outline", "as all outlines"),
+    ("A1-B3: text", "as all text"), ("These buttons: text", "as all text"), ("HARDWARE OUT: text", "as all text"), ("Round knobs: number", "as all text"), ("External FX Return: text", "as all text"), ("Reverb, Delay: text", "as all text"), ("Menu, settings: text", "as all text"),
+    ("Round knobs: when turned up", "as A1-B3 when on"), ("Reverb, Delay: when on", "as A1-B3 when on"),
+    ("Panels: background", "dark blue"), ("Panels: text and numbers", "fits the background"), ("Panels: outlines", "as all outlines"), ("Panels: lines", "dark"), ("Panels: lines, lit part", "as A1-B3 when on"), ("Panels: slider marks", "light grey"), ("Panels: buttons when on", "as A1-B3 when on")];
+const D: u32 = crate::draw::DIM;
+const T: u32 = 0xFFFFFF;
+const ON: u32 = crate::layout::GREEN;
 /// The colour their dialog starts with when none is set.
-pub const COLOUR_START: [u32; 24] = [crate::draw::DIM, 0xB8C4CE, 0xD0D6DC, 0x6F8CA0, 0x24A731, 0x6F7D89, 0x2C3D4D, 0x2C3D4D, 0x2C3D4D, 0x3C5267, 0x2C3D4D, 0x22303C, 0x11222C, 0x2C3D4D, 0xFF4628, 0xF4F0F0, 0xCCCDD1, 0xD9B278, 0xDCDCC8, 0x111111, 0x57616C, 0x57616C, 0x545454, 0xCAE0F6];
+pub const COLOUR_START: [u32; 47] = [crate::draw::DIM, 0xB8C4CE, 0xD0D6DC, 0x6F8CA0, 0x24A731, 0x6F7D89, 0x2C3D4D, 0x2C3D4D, 0x2C3D4D, 0x3C5267, 0x2C3D4D, 0x22303C, 0x11222C, 0x2C3D4D, 0xFF4628, 0xF4F0F0, 0xCCCDD1, 0xD9B278, 0xDCDCC8, 0x111111, 0x57616C, 0x57616C, 0x545454, 0xCAE0F6, D, D, D, D, D, D, D, T, T, T, T, T, T, T, ON, ON, 0x22303D, 0xE6ECF0, D, 0x0E161D, ON, 0xC8D2DA, ON];
 
 impl Look {
     /// One line of the settings file. False when it is not about any of this.
@@ -90,13 +119,14 @@ impl Look {
             "knob_shape" => self.shape = Shape::ALL.into_iter().find(|s| s.key() == value).unwrap_or_default(),
             "knob_size" => self.size = value.parse().unwrap_or(100).clamp(SIZES.0 as u8, SIZES.1 as u8),
             "knob_value" => self.value = value != "hidden",
+            "detail_opacity" => self.detail_back = value.parse().unwrap_or(100).min(100),
             "out_arrows" => self.out_arrows = value != "hidden",
             "route_arrow_colour" => self.arrows[0] = colour(value),
             "out_arrow_colour" => self.arrows[1] = colour(value),
             "knob_dot_colour" => self.dots = colour(value),
             "app_line_colour" => self.apps[0] = colour(value),
             "app_level_colour" => self.apps[1] = colour(value),
-            _ => match FILL_KEYS.iter().chain(&LOGO_KEYS).chain(&TAPE_KEYS).position(|k| *k == key) {
+            _ => match FILL_KEYS.iter().chain(&LOGO_KEYS).chain(&TAPE_KEYS).chain(&KIND_KEYS).chain(&DETAIL_KEYS).position(|k| *k == key) {
                 Some(n) => *self.colour_mut(5 + n) = colour(value),
                 None => return false,
             },
@@ -108,8 +138,8 @@ impl Look {
         let hex = |c: Option<u32>| c.map(|c| format!("{c:06X}")).unwrap_or_default();
         let shown = |on: bool| if on { "shown" } else { "hidden" };
         let mut out = format!("knob_shape={}\nknob_value={}\nout_arrows={}\nroute_arrow_colour={}\nout_arrow_colour={}\nknob_dot_colour={}\napp_line_colour={}\napp_level_colour={}\n", self.shape.key(), shown(self.value), shown(self.out_arrows), hex(self.arrows[0]), hex(self.arrows[1]), hex(self.dots), hex(self.apps[0]), hex(self.apps[1]));
-        out += &format!("knob_size={}\n", self.size);
-        for (key, own) in FILL_KEYS.iter().chain(&LOGO_KEYS).chain(&TAPE_KEYS).zip(self.fills.into_iter().chain(self.logo).chain(self.tape)) {
+        out += &format!("knob_size={}\ndetail_opacity={}\n", self.size, self.detail_back);
+        for (key, own) in FILL_KEYS.iter().chain(&LOGO_KEYS).chain(&TAPE_KEYS).chain(&KIND_KEYS).chain(&DETAIL_KEYS).zip(self.fills.into_iter().chain(self.logo).chain(self.tape).chain(self.outlines).chain(self.texts).chain(self.on).chain(self.detail)) {
             out += &format!("{key}={}\n", hex(own));
         }
         out
@@ -147,7 +177,11 @@ impl Look {
             3 | 4 => &mut self.apps[n - 3],
             5..=13 => &mut self.fills[n - 5],
             14..=17 => &mut self.logo[n - 14],
-            _ => &mut self.tape[(n - 18).min(5)],
+            18..=23 => &mut self.tape[n - 18],
+            24..=30 => &mut self.outlines[n - 24],
+            31..=37 => &mut self.texts[n - 31],
+            38 | 39 => &mut self.on[n - 38],
+            _ => &mut self.detail[(n - 40).min(6)],
         }
     }
 
@@ -157,6 +191,7 @@ impl Look {
         match action {
             SHAPE => self.shape = Shape::ALL.get(n).copied().unwrap_or_default(),
             SIZE => self.size = (value as i32).clamp(SIZES.0, SIZES.1) as u8,
+            DETAIL_BACK => self.detail_back = value.clamp(0, 100) as u8,
             VALUE => self.value = !self.value,
             OUT_ARROWS => self.out_arrows = !self.out_arrows,
             ARROW_RESET => *self.colour_mut(n) = None,
@@ -380,7 +415,7 @@ mod tests {
     #[test]
     fn settings_come_back_as_they_were_written() {
         for shape in Shape::ALL {
-            let look = Look { shape, size: 80, value: false, arrows: [Some(0x12AB00), None], dots: Some(0x00FF7F), apps: [None, Some(0xC0FFEE)], fills: [Some(1), None, Some(0xFFFFFF), None, Some(0), Some(0x102030), None, Some(2), None], logo: [None, Some(3), Some(4), Some(5)], tape: [Some(6), None, Some(7), None, None, Some(8)], out_arrows: false };
+            let look = Look { shape, size: 80, value: false, arrows: [Some(0x12AB00), None], dots: Some(0x00FF7F), apps: [None, Some(0xC0FFEE)], fills: [Some(1), None, Some(0xFFFFFF), None, Some(0), Some(0x102030), None, Some(2), None], logo: [None, Some(3), Some(4), Some(5)], tape: [Some(6), None, Some(7), None, None, Some(8)], outlines: [Some(3), None, None, Some(4), None, None, Some(5)], texts: [None, Some(6), None, None, None, Some(7), None], on: [None, Some(8)], detail: [Some(9), None, None, Some(10), None, None, Some(11)], detail_back: 35, out_arrows: false };
             let mut back = Look::default();
             for line in look.lines().lines() {
                 let (key, value) = line.split_once('=').unwrap();
