@@ -2,6 +2,8 @@
 
 A custom interface for **Voicemeeter Potato** that runs inside Voicemeeter itself.
 
+**Questions or problems?** Message me on Discord: `lxug`
+
 PotatoDeck draws its own copy of the Potato mixer over the original window - same layout, same buttons,
 same sliders - and lets you change how it looks: background pictures or animated GIFs, free pictures
 you lay anywhere under the controls, pictures inside panels, sections and fader knobs, the shape of the
