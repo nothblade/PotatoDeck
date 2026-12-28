@@ -12,6 +12,12 @@ settings window.
 It is an unofficial project and is not affiliated with VB-Audio. Voicemeeter is a product of VB-Audio
 Software; you need your own installed copy.
 
+## Video
+
+[![PotatoDeck with different backgrounds, colours and fader shapes](docs/preview.webp)](docs/potatodeck-en.mp4)
+
+Watch the video (79 seconds): [English](docs/potatodeck-en.mp4) - [العربية](docs/potatodeck-ar.mp4)
+
 ## How it works
 
 - `potatodeck_embed.dll` is the interface.
