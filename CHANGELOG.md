@@ -3,7 +3,7 @@
 What is new and what was fixed in each version, the newest first.
 To update, close Voicemeeter and run `update.bat`.
 
-## Next
+## 2.1 - 2026-12-28
 
 New
 - Every picture has its own opacity, brightness, position, size and "Remove background": the main background,
