@@ -15,7 +15,7 @@ Software; you need your own installed copy.
 ## How it works
 
 - `potatodeck_embed.dll` is the interface.
-- `pd-launch.exe` starts Voicemeeter Potato (64-bit) and loads the DLL into it before it runs.
+- `PotatoDeck.exe`, in Voicemeeter's folder, starts Voicemeeter Potato (64-bit) and loads the DLL into it before it runs.
 - The interface is a child window that covers the mixer window. It talks to the mixer through the
   official Voicemeeter Remote API, so every control drives the real mixer.
 
@@ -29,13 +29,13 @@ No file of Voicemeeter is changed. Start Voicemeeter the normal way and you get 
 ## Install
 
 1. Download this repository (Code - Download ZIP) and unpack it anywhere.
-2. Run `install.bat`. It installs the Rust build tools if they are missing, builds everything and makes
-   a **PotatoDeck** shortcut on the Desktop.
-3. Close Voicemeeter if it is running (Menu - Shut Down Voicemeeter).
-4. Start PotatoDeck from the Desktop shortcut (or `PotatoDeck.bat`).
+2. Run `install.bat`. It adds `PotatoDeck.exe` and its DLL to Voicemeeter's folder, with a Desktop and a Start menu shortcut.
+   Windows asks for permission once, because that folder belongs to the administrator.
+3. Open **PotatoDeck**. It opens Voicemeeter with the interface in it. If Voicemeeter is already open with
+   its original interface, it asks whether to close it first.
 
-Voicemeeter allows only one running copy, so it has to be closed before PotatoDeck starts it. If
-Voicemeeter starts with Windows, it starts with its original interface; close it and use the shortcut.
+Voicemeeter's own files are not changed: opened from its own shortcut, Voicemeeter looks as it always did.
+`uninstall.bat` takes PotatoDeck out again. `PotatoDeck.bat` starts it from this folder without installing.
 
 ## Using it
 
@@ -53,7 +53,7 @@ Voicemeeter starts with Windows, it starts with its original interface; close it
   interface opens the settings page for that part.
 - Drag the three lines in the bottom right corner to resize the window.
 - **Menu - Close PotatoDeck** removes the interface and shows the original one until the next start.
-- Your settings are kept in `potatodeck_embed.cfg` beside the DLL.
+- Your settings are kept in `Documents\PotatoDeck` (beside the DLL when it is started with `PotatoDeck.bat`).
 - **Header lamps**: the R and A boxes at the top left light up while a program is connected there, like the
   original's.
 - **Free pictures** (Background and themes page): up to ten pictures over the background and under every
@@ -74,18 +74,18 @@ Voicemeeter starts with Windows, it starts with its original interface; close it
   drawing. A change in the mixer is still shown while it sleeps.
 
 If the interface ever fails, it removes itself and Voicemeeter keeps running with its own interface.
-The reason is written to `potatodeck_embed.log` beside the DLL.
+The reason is written to `potatodeck_embed.log` beside the settings.
 
 ## Standalone program
 
-`install.bat` also builds `PotatoDeck-standalone.exe`: the same interface as a separate window beside a
+`install.bat /build` also makes `PotatoDeck-standalone.exe`: the same interface as a separate window beside a
 normally started Voicemeeter. It keeps its settings in `potatodeck.cfg` beside the exe. Do not run it
 together with the embedded interface.
 
 ## Update
 
 Close Voicemeeter and run `update.bat` in the PotatoDeck folder. It downloads the newest version, puts it
-over yours and builds it. Your settings and themes are kept.
+over yours and installs it. Your settings and themes are kept.
 
 If your version came without `update.bat`, download that one file from this page into your PotatoDeck
 folder and run it. With a git copy, use `git pull` and then `install.bat`.
@@ -93,6 +93,9 @@ folder and run it. With a git copy, use `git pull` and then `install.bat`.
 What changed in each version is in [CHANGELOG.md](CHANGELOG.md) and under Releases.
 
 ## Building by hand
+
+The `app` folder holds the ready-made files. `install.bat /build` builds from the source instead and installs
+that; it gets the Rust build tools if they are missing. Or:
 
 ```
 cargo +stable-x86_64-pc-windows-gnu build --release

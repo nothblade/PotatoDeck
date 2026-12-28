@@ -24,4 +24,8 @@ jobs:
             awk -v v="$v" '/^## /{on=($2==v); next} on' CHANGELOG.md > notes.md
             latest=false; if [ "$v" = "$newest" ]; then latest=true; fi
             gh release create "v$v" --target "$GITHUB_SHA" --title "PotatoDeck $v" --notes-file notes.md --latest=$latest
+            if [ "$latest" = true ]; then
+              zip -qr "PotatoDeck-$v.zip" app install.bat install-app.ps1 uninstall.bat PotatoDeck.bat README.md
+              gh release upload "v$v" "PotatoDeck-$v.zip"
+            fi
           done

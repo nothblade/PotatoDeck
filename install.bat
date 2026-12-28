@@ -1,8 +1,9 @@
 @echo off
 rem PotatoDeck - one click install.
-rem Installs the Rust build tools if they are missing, builds PotatoDeck, puts the built files in this
-rem folder and makes a Desktop shortcut that starts Voicemeeter Potato with PotatoDeck inside it.
-rem   install.bat /buildonly    builds only: no shortcut.
+rem Takes the ready-made files of the "app" folder, or builds them from the source, puts them in this
+rem folder and in Voicemeeter's folder, and makes shortcuts to PotatoDeck.exe there.
+rem   install.bat /build        builds from the source; installs the Rust build tools if they are missing.
+rem   install.bat /buildonly    builds only: nothing outside this folder.
 setlocal
 cd /d "%~dp0"
 title PotatoDeck install
@@ -22,10 +23,21 @@ echo      The install goes on, but PotatoDeck cannot start until Voicemeeter Pot
 echo.
 :have_vm
 
+rem The ready-made files, unless a build was asked for.
+if /i "%~1"=="/build" goto source
+if /i "%~1"=="/buildonly" goto source
+if not exist "app\PotatoDeck.exe" goto source
+if not exist "app\potatodeck_embed.dll" goto source
+if not exist "app\pd-launch.exe" goto source
+echo  Taking the ready-made files...
+for %%F in (PotatoDeck.exe potatodeck_embed.dll pd-launch.exe) do copy /y "app\%%F" "%%F" >nul || goto fail_copy
+goto install
+:source
+
 rem 2. The Rust build tools.
 where cargo >nul 2>nul
 if not errorlevel 1 goto have_cargo
-echo  [1/4] Installing the Rust build tools. This takes a few minutes...
+echo  [1/3] Installing the Rust build tools. This takes a few minutes...
 curl.exe -sSfL -o "%TEMP%\rustup-init.exe" https://win.rustup.rs/x86_64
 if errorlevel 1 goto fail_download
 "%TEMP%\rustup-init.exe" -y --profile minimal --default-host x86_64-pc-windows-gnu --default-toolchain stable
@@ -33,10 +45,10 @@ if errorlevel 1 goto fail_rust
 del "%TEMP%\rustup-init.exe" >nul 2>nul
 goto toolchain
 :have_cargo
-echo  [1/4] The Rust build tools are already here.
+echo  [1/3] The Rust build tools are already here.
 
 :toolchain
-echo  [2/4] Checking the toolchain...
+echo  [2/3] Checking the toolchain...
 rustup toolchain list | findstr /b /c:"%TOOLCHAIN%" >nul
 if not errorlevel 1 goto build
 rustup toolchain install %TOOLCHAIN% --profile minimal
@@ -45,7 +57,7 @@ if errorlevel 1 goto fail_rust
 :build
 
 rem 3. Build the interface (a DLL and a standalone program) and the launcher.
-echo  [3/4] Building PotatoDeck. The first time takes a few minutes...
+echo  [3/3] Building PotatoDeck. The first time takes a few minutes...
 rem The files of a downloaded ZIP carry the date of the upload, which can be older than the last build here.
 rem The build tools would then take the old build for up to date and keep it: PotatoDeck's own part is
 rem always built anew (the libraries it uses are not).
@@ -61,19 +73,22 @@ copy /y "target\release\potatodeck_embed.dll" "potatodeck_embed.dll" >nul
 if errorlevel 1 goto fail_copy
 copy /y "launcher\target\release\pd-launch.exe" "pd-launch.exe" >nul
 if errorlevel 1 goto fail_copy
+copy /y "launcher\target\release\potatodeck-app.exe" "PotatoDeck.exe" >nul
+if errorlevel 1 goto fail_copy
 copy /y "target\release\potatodeck.exe" "PotatoDeck-standalone.exe" >nul
 if errorlevel 1 goto fail_copy
 
 if /i "%~1"=="/buildonly" goto built
 
-rem 4. Desktop shortcut.
-echo  [4/4] Making the Desktop shortcut...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$s = (New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop') + '\PotatoDeck.lnk'); $s.TargetPath = '%~dp0PotatoDeck.bat'; $s.WorkingDirectory = '%~dp0'; $s.WindowStyle = 7; $s.Save()"
-if errorlevel 1 echo  [!] The shortcut could not be made. Start PotatoDeck.bat from this folder.
+:install
+rem 4. Into Voicemeeter's folder, with a Desktop and a Start menu shortcut.
+echo  Adding PotatoDeck to Voicemeeter's folder...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-app.ps1"
+if errorlevel 1 goto failed
 
 echo.
 echo  Done.
-echo  Close Voicemeeter (Menu - Shut Down Voicemeeter), then start PotatoDeck from the Desktop shortcut.
+echo  Open PotatoDeck from the Desktop or the Start menu. That is all: it opens Voicemeeter with the interface.
 echo.
 pause
 exit /b 0

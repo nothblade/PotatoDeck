@@ -126,8 +126,33 @@ pub unsafe fn module() -> HMODULE {
     }
 }
 
-/// A file beside the DLL. `None` in the standalone program.
+/// Where a file of ours is kept: beside the DLL, or in "PotatoDeck" in the user's documents when the DLL lies
+/// in the host's own folder (a program folder, which cannot be written to). `None` in the standalone program.
 pub fn beside_dll(name: &str) -> Option<PathBuf> {
+    static DOCUMENTS: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let dll = dll_path()?;
+    let documents = DOCUMENTS.get_or_init(|| {
+        let host = std::env::current_exe().ok()?;
+        let same = host.parent()?.as_os_str().eq_ignore_ascii_case(dll.parent()?);
+        if same { documents_folder() } else { None }
+    });
+    Some(match documents {
+        Some(folder) => folder.join(name),
+        None => dll.with_file_name(name),
+    })
+}
+
+fn documents_folder() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None).ok()?;
+        let folder = path.to_string().ok().map(|p| PathBuf::from(p).join("PotatoDeck"));
+        windows::Win32::System::Com::CoTaskMemFree(Some(path.0 as *const c_void));
+        folder.filter(|f| std::fs::create_dir_all(f).is_ok())
+    }
+}
+
+fn dll_path() -> Option<PathBuf> {
     let own = MODULE.load(Ordering::Relaxed);
     if own == 0 {
         return None;
@@ -137,7 +162,7 @@ pub fn beside_dll(name: &str) -> Option<PathBuf> {
     if len == 0 || len >= buf.len() {
         return None;
     }
-    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])).with_file_name(name))
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
 }
 
 /// Appends a line to the log beside the DLL. Never fails loudly.

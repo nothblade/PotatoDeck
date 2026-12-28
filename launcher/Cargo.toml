@@ -1,12 +1,17 @@
 [package]
 name = "pd-launch"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2021"
 description = "Starts Voicemeeter Potato with the PotatoDeck interface loaded inside it."
 
 [[bin]]
 name = "pd-launch"
 path = "src/main.rs"
+
+# Goes into Voicemeeter's folder as PotatoDeck.exe.
+[[bin]]
+name = "potatodeck-app"
+path = "src/app.rs"
 
 [dependencies.windows]
 version = "0.58"
@@ -19,7 +24,12 @@ features = [
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ]
 
 [profile.release]
 panic = "abort"
+strip = true

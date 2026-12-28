@@ -3,6 +3,16 @@
 What is new and what was fixed in each version, the newest first.
 To update, close Voicemeeter and run `update.bat`.
 
+## 1.8 - 2026-12-28
+
+New
+- PotatoDeck.exe lies in Voicemeeter's own folder and is opened like any other program, from the Desktop or
+  the Start menu. When Voicemeeter is open with its original interface, it asks whether to close it first.
+- The files come ready-made: `install.bat` no longer needs the Rust build tools. `install.bat /build` still
+  builds from the source.
+- `uninstall.bat` takes PotatoDeck out of Voicemeeter's folder.
+- Settings and themes are kept in `Documents\PotatoDeck`. Those of an older version are taken over.
+
 ## 1.7 - 2026-12-28
 
 New
