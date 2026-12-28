@@ -10,6 +10,8 @@ New
   the free pictures and the pictures of every place.
 - The main background picture can be moved and resized, and the colour under it can be changed.
 - The edge around the bars of the level meters has its own colour, opacity and brightness, and can be hidden.
+- Pictures inside the round knobs: one for each stereo input, for the virtual inputs, for FX RET. and for External
+  FX Return.
 - The small EQ button over an INTELLIPAN panel has its own colours for its letters and outline.
 
 Fixed

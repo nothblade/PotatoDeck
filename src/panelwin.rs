@@ -13,7 +13,7 @@ mod layerpage;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{s, w, Result, HSTRING};
@@ -163,7 +163,7 @@ pub const SIZE_MIN: isize = 10;
 pub const SIZE_MAX: isize = 400;
 
 /// The picture places, in the order of `Theme::panels`.
-pub const LABELS: [&str; 16] = [
+pub const LABELS: [&str; crate::theme::PLACES] = [
     "INTELLIPAN panel 1",
     "INTELLIPAN panel 2",
     "INTELLIPAN panel 3",
@@ -180,7 +180,20 @@ pub const LABELS: [&str; 16] = [
     "Panel handles (the small squares)",
     "Fader knobs (inside their shape)",
     "Comp., Gate, Denoiser panels",
+    "Round knobs of Stereo Input 1",
+    "Round knobs of Stereo Input 2",
+    "Round knobs of Stereo Input 3",
+    "Round knobs of Stereo Input 4",
+    "Round knobs of Stereo Input 5",
+    "Round knobs of the Virtual Inputs",
+    "FX RET. knobs",
+    "External FX Return knobs",
 ];
+/// The first and the last place inside the round knobs.
+const ROUND: usize = crate::theme::ROUND;
+const ROUND_LAST: usize = COUNT - 1;
+/// Which of these the "Round knobs" section shows: the one last pointed at.
+static ROUND_AT: AtomicUsize = AtomicUsize::new(0);
 /// The handles' place: listed with the INTELLIPAN panels.
 const HANDLES: usize = crate::theme::HANDLES;
 /// The place inside the faders' knobs, listed below it.
@@ -197,19 +210,19 @@ pub const TOTAL: usize = COUNT + 2;
 /// The five panels are one entry of the list, and so are the five strips: which of the five is picked
 /// with the numbers beside the title.
 /// The list on the left, from top to bottom: the place an entry opens, and for "Colours and lines" its section.
-const LIST: [(usize, usize); 24] = [
+const LIST: [(usize, usize); 25] = [
     (BACKGROUND, 0), (BACKGROUND, 1), (LOOK, COMMON),
-    (0, 0), (5, 0), (6, 0), (7, 0), (8, 0), (HANDLES, 0), (KNOBS, 0), (POPUPS, 0),
+    (0, 0), (5, 0), (6, 0), (7, 0), (8, 0), (HANDLES, 0), (KNOBS, 0), (ROUND, 0), (POPUPS, 0),
     (LOOK, ROUTING), (LOOK, BUTTONS), (LOOK, OUTPUTS), (LOOK, ROUNDS), (LOOK, DETAILS), (LOOK, FADERS), (LOOK, METERS), (LOOK, PANELS), (LOOK, SURROUND_TAB), (LOOK, EFFECTS), (LOOK, CASSETTE), (LOOK, APPS), (LOOK, HEADER),
 ];
 
 fn list_rect(n: usize) -> Rc {
-    let (x, y, k) = match n {
-        0..=2 => (GROUPS[0].1, GROUPS[0].2, n),
-        3..=10 => (GROUPS[1].1, GROUPS[1].2, n - 3),
-        _ => (GROUPS[2].1, GROUPS[2].2, n - 11),
+    let (x, y, k, step) = match n {
+        0..=2 => (GROUPS[0].1, GROUPS[0].2, n, 23.0),
+        3..=11 => (GROUPS[1].1, GROUPS[1].2, n - 3, 23.0),
+        _ => (GROUPS[2].1, GROUPS[2].2, n - 12, 25.0),
     };
-    (x, y + ENTRY_STEP * k as f32, LW / 2.0 - 14.0, ENTRY_STEP - 2.0)
+    (x, y + step * k as f32, LW / 2.0 - 14.0, step - 2.0)
 }
 
 /// On the General page: the themes (0..5 save, 5..10 load, 10 a new theme) and the window size button.
@@ -234,22 +247,50 @@ fn entry_of(i: usize) -> usize {
     match i {
         0..=4 => 0,
         8..=12 => 8,
+        ROUND..=ROUND_LAST => ROUND,
         _ => i,
     }
 }
 
-/// The five places of an entry that stands for five, else none.
-fn five(i: usize) -> Option<usize> {
+/// The first place of an entry that stands for several, and how many they are; else none.
+fn several(i: usize) -> Option<(usize, usize)> {
     match i {
-        0..=4 => Some(0),
-        8..=12 => Some(8),
+        0..=4 => Some((0, 5)),
+        8..=12 => Some((8, 5)),
+        ROUND..=ROUND_LAST => Some((ROUND, crate::theme::ROUNDS)),
         _ => None,
     }
 }
 
-/// The numbers 1..5 beside the title.
-fn chip_rect(k: usize) -> Rc {
-    (RX + 196.0 + 32.0 * k as f32, 14.0, 28.0, 26.0)
+/// The buttons beside the title that pick one of several: the numbers 1..5, and the other round knobs by name.
+fn chip_rect(first: usize, k: usize) -> Rc {
+    if first == ROUND { round_chip(k, 14.0, 26.0) } else { (RX + 196.0 + 32.0 * k as f32, 14.0, 28.0, 26.0) }
+}
+
+fn round_chip(k: usize, y: f32, h: f32) -> Rc {
+    match k {
+        0..=4 => (RX + 156.0 + 30.0 * k as f32, y, 26.0, h),
+        _ => (RX + 308.0 + 74.0 * (k - 5) as f32, y, 70.0, h),
+    }
+}
+
+fn chip_name(first: usize, k: usize) -> String {
+    match k {
+        5.. if first == ROUND => ["Virtual", "FX RET.", "Ext. FX"][(k - 5).min(2)].to_string(),
+        _ => (k + 1).to_string(),
+    }
+}
+
+/// The place whose picture the "Round knobs" section shows.
+fn round_place() -> usize {
+    (ROUND + ROUND_AT.load(Ordering::Relaxed)).min(ROUND_LAST)
+}
+
+/// A round knob was pointed at: its picture is the one that section shows.
+pub fn pick_round(k: Option<usize>) {
+    if let Some(k) = k {
+        ROUND_AT.store(k, Ordering::Relaxed);
+    }
 }
 
 fn title(i: usize) -> &'static str {
@@ -258,6 +299,7 @@ fn title(i: usize) -> &'static str {
         LOOK => "Colours and lines",
         0..=4 => "INTELLIPAN panel",
         8..=12 => "Stereo Input strip",
+        ROUND..=ROUND_LAST => "Round knobs",
         _ => LABELS[i],
     }
 }
@@ -268,6 +310,7 @@ fn short(i: usize) -> &'static str {
         LOOK => "Colours and lines",
         0 => "INTELLIPAN panels (1-5)",
         8 => "Stereo Input strips (1-5)",
+        ROUND => "Round knobs",
         _ => SHORT[i],
     }
 }
@@ -298,9 +341,17 @@ const SHORT: [&str; COUNT] = [
     "Handles (squares)",
     "Fader knobs",
     "Comp., Gate, Denoiser",
+    "Round knobs 1",
+    "Round knobs 2",
+    "Round knobs 3",
+    "Round knobs 4",
+    "Round knobs 5",
+    "Round knobs, Virtual",
+    "FX RET.",
+    "External FX",
 ];
 /// The groups of the list: heading, X and Y of its first entry.
-const GROUPS: [(&str, f32, f32); 3] = [("Whole mixer", LX + 8.0, 334.0), ("Pictures", LX + 8.0, 442.0), ("Parts of the mixer", LX + LW / 2.0 + 6.0, 334.0)];
+const GROUPS: [(&str, f32, f32); 3] = [("Whole mixer", LX + 8.0, 334.0), ("Pictures", LX + 8.0, 435.0), ("Parts of the mixer", LX + LW / 2.0 + 6.0, 334.0)];
 
 // The layout, in units of one pixel at 100% DPI.
 const CW: f32 = 1132.0;
@@ -314,7 +365,6 @@ const VIEW_TEXT: Rc = (LX + 10.0, 278.0, LW - 20.0, 22.0);
 /// The selected place's part on the right: X and width.
 const RX: f32 = 590.0;
 const RW: f32 = 526.0;
-const ENTRY_STEP: f32 = 25.0;
 const PREVIEW: Rc = (RX, 50.0, RW, 190.0);
 const PREV: Rc = (RX, 248.0, 34.0, 28.0);
 const NEXT_BTN: Rc = (RX + RW - 34.0, 248.0, 34.0, 28.0);
@@ -374,7 +424,7 @@ const TABS: [(&str, &[Item], &str); 14] = [
     ("A1-B3 buttons", &[Item::Colour(108), Item::Colour(124), Item::Colour(131), Item::Colour(14), Item::Colour(100), Item::Slide(12)], "The A1 to B3 buttons of every strip, and beside the cassette."),
     ("mono, solo, Mute, EQ, modes", &[Item::Colour(110), Item::Colour(125), Item::Colour(132), Item::Colour(151), Item::Colour(152), Item::Colour(17), Item::Colour(16), Item::Colour(15), Item::Colour(18), Item::Colour(19), Item::Colour(20), Item::Colour(21), Item::Colour(22), Item::Slide(13)], ""),
     ("HARDWARE OUT buttons", &[Item::Colour(109), Item::Colour(126), Item::Colour(133), Item::Colour(101), Item::Slide(14)], "The A1 to A5 buttons at the top right."),
-    ("Round knobs", &[Item::Colour(106), Item::Colour(127), Item::Colour(134), Item::Colour(138), Item::Colour(102), Item::Colour(107), Item::Colour(128), Item::Slide(15), Item::Slide(16)], "Comp., Gate, Denoiser, the effects, EQUALIZER, FX RET. and External FX Return."),
+    ("Round knobs", &[Item::Colour(106), Item::Colour(127), Item::Colour(134), Item::Colour(138), Item::Colour(102), Item::Colour(107), Item::Colour(128), Item::Slide(15), Item::Slide(16)], ""),
     ("Faders", &[Item::Colour(105), Item::Colour(2), Item::Colour(3), Item::Colour(4), Item::Shapes, Item::Tracks, Item::Slide(19), Item::Slide(8), Item::Btn(Hit::KnobValue)], ""),
     ("Level meters", &[Item::Colour(5), Item::Colour(6), Item::Colour(7), Item::Colour(8), Item::Colour(150), Item::Slide(26), Item::Slide(27), Item::Colour(9), Item::Slide(1), Item::Slide(2), Item::Slide(6), Item::Btn(Hit::Style), Item::Colour(147), Item::Colour(148), Item::Slide(10)], "Meter background 0 % = no background. Fall speed: how fast a meter drops when the sound stops."),
     ("INTELLIPAN lines, handles", &[Item::Colour(10), Item::Colour(23), Item::Slide(3), Item::Btn(Hit::Toggle(3)), Item::Slide(20), Item::Colour(149), Item::Slide(11), Item::Slide(25)], "Hidden handles still work when dragged."),
@@ -444,6 +494,7 @@ fn boxed(tab: usize) -> Option<usize> {
         HANDLES_TAB => Some(HANDLES),
         FADERS_TAB => Some(KNOBS),
         DETAILS => Some(POPUPS),
+        ROUNDS => Some(round_place()),
         _ => None,
     }
 }
@@ -1302,9 +1353,9 @@ impl State {
                 return Hit::List(n);
             }
         }
-        if let Some(first) = five(self.selected) {
-            for k in 0..5 {
-                if inside(chip_rect(k), x, y) {
+        if let Some((first, n)) = several(self.selected) {
+            for k in 0..n {
+                if inside(chip_rect(first, k), x, y) {
                     return Hit::Entry(first + k);
                 }
             }
@@ -1316,6 +1367,11 @@ impl State {
         }
         // The "Colours and lines" page has its own buttons.
         if self.selected == LOOK {
+            if self.tab == ROUNDS {
+                if let Some(k) = (0..crate::theme::ROUNDS).find(|k| inside(round_chip(*k, BOX_Y - 3.0, 24.0), x, y)) {
+                    return Hit::Entry(ROUND + k);
+                }
+            }
             if boxed(self.tab).is_some() {
                 for (rect, hit) in [(BOX_ADD, Hit::BoxAdd), (BOX_REMOVE, Hit::BoxRemove), (BOX_PREV, Hit::BoxPrevious), (BOX_NEXT, Hit::BoxNext), (BOX_MORE, Hit::Jump)] {
                     if self.usable(hit) && inside(rect, x, y) {
@@ -1362,7 +1418,7 @@ impl State {
             }
             return Hit::Nothing;
         }
-        if matches!(self.selected, HANDLES | KNOBS | POPUPS | 0..=4) && inside(jump_rect(self.selected), x, y) {
+        if matches!(self.selected, HANDLES | KNOBS | POPUPS | 0..=4 | ROUND..=ROUND_LAST) && inside(jump_rect(self.selected), x, y) {
             return Hit::Jump;
         }
         if self.selected == BACKGROUND {
@@ -1478,8 +1534,9 @@ impl State {
             Hit::List(n) => {
                 let (place, tab) = LIST[n];
                 // The entry of the five: all of them.
-                match five(place) {
-                    Some(first) => Some(aim::Aim { name: list_name(n).to_string(), areas: (first..first + 5).flat_map(|p| aim::of_page(w, p, 0)).collect(), page: (place, tab), ..Default::default() }),
+                let name = list_name(n);
+                match several(place) {
+                    Some((first, n)) => Some(aim::Aim { name: name.to_string(), areas: (first..first + n).flat_map(|p| aim::of_page(w, p, 0)).collect(), page: (place, tab), ..Default::default() }),
                     None => entry(list_name(n), (place, tab)),
                 }
             }
@@ -1517,11 +1574,19 @@ impl State {
         let hit = self.hit(x, y);
         self.hover = hit;
         match hit {
+            // In the section "Round knobs": another one's picture is shown.
+            Hit::Entry(i) if self.selected == LOOK => {
+                pick_round(i.checked_sub(ROUND));
+                Act::Nothing
+            }
             Hit::Entry(i) => self.select(i),
             Hit::List(n) => self.go(n),
             // On the small picture: the page of what is there.
             Hit::View => match aim::get() {
-                Some(aim) => self.turn_to(aim.page.0, aim.page.1, aim.spot),
+                Some(aim) => {
+                    pick_round(aim.round);
+                    self.turn_to(aim.page.0, aim.page.1, aim.spot)
+                }
                 None => Act::Nothing,
             },
             // A double click puts the slider back to its default.
@@ -1603,6 +1668,10 @@ impl State {
                 self.tab = match place {
                     KNOBS => FADERS_TAB,
                     POPUPS => DETAILS,
+                    ROUND..=ROUND_LAST => {
+                        pick_round(Some(place - ROUND));
+                        ROUNDS
+                    }
                     _ => HANDLES_TAB,
                 };
                 self.select(LOOK)
@@ -1782,7 +1851,7 @@ impl State {
                     }
                     &[][..]
                 }
-                _ => &self.rows[i..i + if five(i).is_some() { 5 } else { 1 }],
+                _ => &self.rows[i..i + several(i).map_or(1, |(_, n)| n)],
             };
             let count: usize = rows.iter().map(|r| r.count).sum();
             if count > 0 && rows.iter().all(|r| r.count == 0 || r.opacity == 0) {
@@ -1848,22 +1917,25 @@ impl State {
         self.button(g, colour_reset(BASE_Y), "Reset", Hit::BaseReset, base >= 0);
     }
 
+    /// One of the buttons that pick one of several places. A dot under its name: it has pictures.
+    fn chip(&self, g: &Gfx, (x, y, w, h): Rc, name: &str, place: usize, now: usize) {
+        let (on, over) = (now == place, self.hover == Hit::Entry(place));
+        g.rr(x, y, w, h, 7.0, if on { 0x1F3A2E } else if over { HOVER } else { CARD }, 1.0);
+        g.rr_o(x, y, w, h, 7.0, if on { 1.4 } else { 1.0 }, if on { GREEN } else if over { HOVER_LINE } else { RING }, 1.0);
+        g.text(name, x, y - 1.0, w, h, if name.len() > 1 { 12.0 } else { 14.0 }, BOLD, if on { 0xFFFFFF } else { TEXT }, CENTER);
+        if self.rows[place].count > 0 {
+            g.circ(x + w / 2.0, y + h - 4.0, 1.8, if self.rows[place].opacity == 0 { WARN } else { GREEN }, 1.0);
+        }
+    }
+
     /// Everything for the selected place, on the right.
     unsafe fn draw_place(&self, g: &Gfx) {
         let row = self.row();
         let picture = row.count > 0;
         g.text(self.heading(), RX, 12.0, RW, 30.0, 20.0, BOLD, TEXT, LEFT);
-        // Which of the five: the numbers beside the title. A dot under a number: it has pictures.
-        if let Some(first) = five(self.selected) {
-            for k in 0..5 {
-                let (x, y, w, h) = chip_rect(k);
-                let (on, over) = (self.selected == first + k, self.hover == Hit::Entry(first + k));
-                g.rr(x, y, w, h, 7.0, if on { 0x1F3A2E } else if over { HOVER } else { CARD }, 1.0);
-                g.rr_o(x, y, w, h, 7.0, if on { 1.4 } else { 1.0 }, if on { GREEN } else if over { HOVER_LINE } else { RING }, 1.0);
-                g.text(&(k + 1).to_string(), x, y - 1.0, w, h, 14.0, BOLD, if on { 0xFFFFFF } else { TEXT }, CENTER);
-                if self.rows[first + k].count > 0 {
-                    g.circ(x + w / 2.0, y + h - 4.0, 1.8, if self.rows[first + k].opacity == 0 { WARN } else { GREEN }, 1.0);
-                }
+        if let Some((first, n)) = several(self.selected) {
+            for k in 0..n {
+                self.chip(g, chip_rect(first, k), &chip_name(first, k), first + k, self.selected);
             }
         }
         if self.selected == LOOK {
@@ -1877,11 +1949,14 @@ impl State {
                 return;
             }
         }
+        // Beside the title, or under the notes where the title's line is full.
+        let round = self.selected >= ROUND && self.selected <= ROUND_LAST;
+        let state_y = if round { 624.0 } else { 14.0 };
         if picture && row.opacity == 0 {
-            g.text("Hidden: opacity is 0 %", RX, 14.0, RW, 28.0, 12.0, 0, WARN, RIGHT);
+            g.text("Hidden: opacity is 0 %", RX, state_y, RW, 28.0, 12.0, 0, WARN, RIGHT);
         } else if self.outside() {
-            g.text("Not visible: moved out of its place", RX, 14.0, RW, 28.0, 12.0, 0, WARN, RIGHT);
-        } else if picture && !background {
+            g.text("Not visible: moved out of its place", RX, state_y, RW, 28.0, 12.0, 0, WARN, RIGHT);
+        } else if picture && !background && !round {
             g.text(&format!("{} picture{}", row.count, if row.count == 1 { "" } else { "s" }), RX, 14.0, RW, 28.0, 12.0, 0, DIM, RIGHT);
         }
         // The preview.
@@ -1961,6 +2036,10 @@ impl State {
         if self.selected == POPUPS {
             g.text("Shown in the panel that a right click on Comp., Gate or Denoiser opens.", RX, 572.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             self.button(g, JUMP_BTN, "Colours and background of these panels...", Hit::Jump, true);
+        }
+        if round {
+            g.text(&format!("{}: the same picture inside each, always cut to the circle.", LABELS[self.selected]), RX, 572.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+            self.button(g, JUMP_BTN, "Colours and lines of the round knobs...", Hit::Jump, true);
         }
         if self.selected < 5 {
             self.button(g, PANEL_JUMP, "Lines inside the panels, handles...", Hit::Jump, true);
@@ -2067,14 +2146,20 @@ impl State {
     /// In the faders' section: the picture inside the knobs, shown as one knob has it.
     fn draw_box(&self, g: &Gfx, place: usize) {
         let row = &self.rows[place];
-        let (knobs, popups) = (place == KNOBS, place == POPUPS);
+        let (round, popups) = (place >= ROUND, place == POPUPS);
+        let knobs = place == KNOBS || round;
         g.fill(RX, BOX_Y - 10.0, RW, 1.0, RING, 1.0);
-        g.text(if knobs { "Picture inside the knob" } else if popups { "Picture in these panels" } else { "Picture in place of the square" }, RX, BOX_Y, RW, 18.0, 12.0, BOLD, TITLE, LEFT);
+        if round {
+            for k in 0..crate::theme::ROUNDS {
+                self.chip(g, round_chip(k, BOX_Y - 3.0, 24.0), &chip_name(ROUND, k), ROUND + k, place);
+            }
+        }
+        g.text(if round { "Picture inside, of" } else if knobs { "Picture inside the knob" } else if popups { "Picture in these panels" } else { "Picture in place of the square" }, RX, BOX_Y, RW, 18.0, 12.0, BOLD, TITLE, LEFT);
         let (px, py, pw, ph) = BOX_PREVIEW;
         g.rr(px, py, pw, ph, 9.0, WELL, 1.0);
         match &self.preview {
             Some(bitmap) if row.count > 0 && knobs => unsafe {
-                let shape = self.row().knob.shape.outline(0.0, 0.0, knobs::STRIP_R, 1.5);
+                let shape = if round { knobs::Outline { shape: knobs::Shape::Circle, cx: 0.0, cy: 0.0, hw: 20.0, hh: 20.0, round: 0.0 } } else { self.row().knob.shape.outline(0.0, 0.0, knobs::STRIP_R, 1.5) };
                 let o = shape.at(px + pw / 2.0, py + ph / 2.0, ((pw - 24.0) / shape.hw).min((ph - 24.0) / shape.hh) / 2.0);
                 let size = bitmap.GetSize();
                 if size.width >= 1.0 && size.height >= 1.0 {
@@ -2109,7 +2194,7 @@ impl State {
         self.arrow(g, BOX_NEXT, Hit::BoxNext, self.usable(Hit::BoxNext), true);
         self.button(g, BOX_MORE, if knobs || popups { "Size, place, opacity, background..." } else { "More: opacity, remove background..." }, Hit::Jump, true);
         let noted = row.count > 0 && !row.note.is_empty();
-        let hint = if noted { row.note } else if knobs { "Always cut to the shape: nothing of it shows outside." } else if popups { "Background \"off\" = none, as the mixer around it." } else { "The picture's size follows \"Panel handle size\" above." };
+        let hint = if noted { row.note } else if round { LABELS[place] } else if knobs { "Always cut to the shape: nothing of it shows outside." } else if popups { "Background \"off\" = none, as the mixer around it." } else { "The picture's size follows \"Panel handle size\" above." };
         g.text(hint, RX + 186.0, BOX_Y + 126.0, 340.0, 16.0, 11.0, 0, if noted { WARN } else { SOFT }, LEFT);
     }
 }

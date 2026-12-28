@@ -34,6 +34,10 @@ pub const HANDLES: usize = 13;
 pub const KNOBS: usize = 14;
 /// The one of the panels that a right click on Comp., Gate and Denoiser opens.
 pub const POPUPS: usize = 15;
+/// The first of the places inside the round knobs, in the order of `layout::round_of`, and how many they are.
+pub const ROUND: usize = 16;
+pub const ROUNDS: usize = 8;
+pub const PLACES: usize = ROUND + ROUNDS;
 const KNOB_KEY: &str = "knob_picture";
 pub const SECTIONS: [(f32, f32, f32, f32); 8] = [
     (1133.0, 0.0, 512.0, 770.0),
@@ -333,8 +337,9 @@ pub struct PanelImage {
 
 pub struct Theme {
     /// The pictures of the places listed in panelwin::LABELS: 0..5 the INTELLIPAN panels, then the sections of SECTIONS.
-    /// The last three: the panels' handles (HANDLES), the faders' knobs (KNOBS), the panels of detail.rs (POPUPS).
-    pub panels: [PanelImage; 16],
+    /// Then the panels' handles (HANDLES), the faders' knobs (KNOBS), the panels of detail.rs (POPUPS) and the
+    /// round knobs (from ROUND).
+    pub panels: [PanelImage; PLACES],
     /// The faders' knobs and the small arrows.
     pub knob: knobs::Look,
     /// The main background pictures; `image_at` is the one shown.
@@ -459,7 +464,7 @@ impl Theme {
         // How the pictures lie: read when the older settings for all of them together are known.
         let (mut bright, mut opacity) = (100u8, 100u8);
         let mut image_fits = "";
-        let mut places: [(&str, u8); 16] = [("", 100); 16];
+        let mut places: [(&str, u8); PLACES] = [("", 100); PLACES];
         let text = read_config();
         crate::colours::set_used("");
         for line in text.lines() {
@@ -733,7 +738,7 @@ impl Theme {
 
     /// Call when pictures came or went: the others' decoded files are let go of.
     pub fn pictures_changed(&mut self) {
-        let places = self.panels.iter().enumerate().filter(|(i, _)| *i != KNOBS).filter_map(|(_, p)| p.paths.get(p.current));
+        let places = self.panels.iter().enumerate().filter(|(i, _)| !in_knob(*i)).filter_map(|(_, p)| p.paths.get(p.current));
         let used: Vec<&str> = self.image().into_iter().chain(self.layers.list.iter().map(|l| &l.path)).chain(places).map(|s| s.as_str()).collect();
         self.store.keep(&used);
         // There may be room now for what had none.
@@ -836,7 +841,7 @@ impl Theme {
             let before = *fit;
             set_in(fit, which, value);
             // The background cut is part of the bitmap, and in the knobs the brightness: make it anew.
-            if before[3..5] != fit[3..5] || (i == KNOBS && before[5] != fit[5]) {
+            if before[3..5] != fit[3..5] || (in_knob(i) && before[5] != fit[5]) {
                 panel.bitmap.borrow_mut().clear();
                 panel.failed.set(false);
             }
@@ -847,7 +852,7 @@ impl Theme {
     /// What the settings window has to say about the picture shown in place `i`; empty when all is well.
     pub fn note(&self, i: usize) -> &'static str {
         let panel = &self.panels[i];
-        let shared = || panel.paths.get(panel.current).filter(|_| i != KNOBS).and_then(|path| self.store.trouble(path));
+        let shared = || panel.paths.get(panel.current).filter(|_| !in_knob(i)).and_then(|path| self.store.trouble(path));
         panel.trouble.get().or_else(shared).map_or("", Trouble::note)
     }
 
@@ -896,10 +901,23 @@ impl Theme {
         self.draw_place(g, KNOBS, o.cx - o.hw, o.cy - o.hh, o.hw * 2.0, o.hh * 2.0, 0.0, false, Some(o))
     }
 
+    /// The picture of round knobs `k` (see `layout::round_of`) inside one of them.
+    pub fn draw_round(&self, g: &Gfx, k: usize, o: &knobs::Outline) -> bool {
+        self.draw_place(g, ROUND + k, o.cx - o.hw, o.cy - o.hh, o.hw * 2.0, o.hh * 2.0, 0.0, false, Some(o))
+    }
+
     /// The knobs' picture is a moving GIF: the knobs are then drawn on every frame.
     pub fn knob_moves(&self) -> bool {
-        let panel = &self.panels[KNOBS];
-        !panel.failed.get() && self.fit(KNOBS)[6] > 0 && panel.pixels.borrow().as_ref().is_some_and(|p| p.frames.len() > 1)
+        self.moves(KNOBS)
+    }
+
+    pub fn round_moves(&self, k: usize) -> bool {
+        self.moves(ROUND + k)
+    }
+
+    fn moves(&self, i: usize) -> bool {
+        let panel = &self.panels[i];
+        !panel.failed.get() && self.fit(i)[6] > 0 && panel.pixels.borrow().as_ref().is_some_and(|p| p.frames.len() > 1)
     }
 
     pub fn draw_panel(&self, g: &Gfx, i: usize, x: f32, y: f32, w: f32, h: f32, round: f32) -> bool {
@@ -908,10 +926,10 @@ impl Theme {
 
     /// Sees to the frames of the knobs' picture: read, and in the size the knobs need now. Frames of another
     /// size stay in use until the new ones are there.
-    unsafe fn knob_frames(&self, g: &Gfx, path: &str, size: i32) {
-        let panel = &self.panels[KNOBS];
+    unsafe fn knob_frames(&self, g: &Gfx, i: usize, path: &str, size: i32) {
+        let panel = &self.panels[i];
         // As much as the largest shape needs, so that a change of the shape needs no reading.
-        let px = knobs::STRIP_R * 2.0 * g.scale();
+        let px = largest(i) * 2.0 * g.scale();
         let (has, need) = panel.pixels.borrow().as_ref().map_or((0, 0), |f| (f.less, smaller(f.full.0, f.full.1, px, px, size)));
         // The standalone program reads on this very thread: only when the picture would look coarse.
         let fits = has == need || (has < need && !crate::embed::loaded());
@@ -961,7 +979,7 @@ impl Theme {
         unsafe {
             let shared;
             let frames = if cut.is_some() {
-                self.knob_frames(g, path, fit[2]);
+                self.knob_frames(g, i, path, fit[2]);
                 std::cell::Ref::filter_map(panel.pixels.borrow(), |frames| frames.as_ref()).ok()
             } else {
                 shared = self.store.get(path);
@@ -978,8 +996,13 @@ impl Theme {
             if cut.is_some() {
                 // A knob is small: its bitmaps are made close to the size of the largest knob on the screen, so
                 // that a large picture is drawn smoothly and a GIF stays cheap.
-                let most = self.knob.outline(0.0, 0.0, knobs::STRIP_R, 0.0);
-                let less = smaller(frames.w, frames.h, most.hw * 2.0 * g.scale(), most.hh * 2.0 * g.scale(), fit[2]);
+                let (hw, hh) = if i == KNOBS {
+                    let most = self.knob.outline(0.0, 0.0, knobs::STRIP_R, 0.0);
+                    (most.hw, most.hh)
+                } else {
+                    (largest(i), largest(i))
+                };
+                let less = smaller(frames.w, frames.h, hw * 2.0 * g.scale(), hh * 2.0 * g.scale(), fit[2]);
                 if panel.less.replace(less) != less {
                     bitmaps.clear();
                 }
@@ -1099,6 +1122,21 @@ fn brighten(px: &mut [u8], bright: i32) {
             let v = *c as i32;
             *c = (if bright <= 100 { v * bright / 100 } else { v + (a - v).max(0) * (bright - 100) / 100 }).clamp(0, 255) as u8;
         }
+    }
+}
+
+/// Place `i` is inside knobs: its picture is read in a small size, for itself.
+fn in_knob(i: usize) -> bool {
+    i == KNOBS || i >= ROUND
+}
+
+/// The radius of the largest knob of such a place.
+fn largest(i: usize) -> f32 {
+    match i {
+        KNOBS => knobs::STRIP_R,
+        _ if i == ROUND + 5 => 24.0,
+        _ if i == ROUND + 7 => 10.0,
+        _ => 20.0,
     }
 }
 

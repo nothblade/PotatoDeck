@@ -195,6 +195,18 @@ pub enum Kind {
     Win(WinBtn),
 }
 
+/// Which of the round knobs' picture places the control belongs to: 0..5 the stereo inputs, 5 the virtual
+/// inputs, 6 FX RET. of the buses, 7 External FX Return.
+pub fn round_of(wd: &Widget) -> Option<usize> {
+    match wd.kind {
+        Kind::Knob { style: KnobStyle::Tiny, .. } => Some(7),
+        Kind::Knob { style: KnobStyle::Eq(..), .. } => Some(5),
+        Kind::Knob { .. } if wd.x > 1133.0 => Some(6),
+        Kind::Knob { .. } => Some(((wd.x + wd.w / 2.0) / 160.0).clamp(0.0, 4.0) as usize),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub struct Widget {
     pub x: f32,

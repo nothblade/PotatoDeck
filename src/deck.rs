@@ -522,7 +522,7 @@ impl App {
     /// What is at the point, and the page of the settings window that changes it.
     fn settings_for(&self, x: f32, y: f32) -> aim::Aim {
         use panelwin::{APPS, BACKGROUND, BUTTONS, CASSETTE, COMMON, DETAILS, EFFECTS, FADERS, HEADER, LOOK, METERS, OUTPUTS, PANELS, ROUNDS, ROUTING, SURROUND_TAB};
-        let found = |name: &str, area: Option<aim::Area>, page: (usize, usize), spot: Option<usize>| aim::Aim { name: name.to_string(), areas: area.into_iter().collect(), page, spot, on_deck: false };
+        let found = |name: &str, area: Option<aim::Area>, page: (usize, usize), spot: Option<usize>| aim::Aim { name: name.to_string(), areas: area.into_iter().collect(), page, spot, on_deck: false, round: None };
         if self.theme.layers.on {
             return found("Free pictures", None, (BACKGROUND, 1), None);
         }
@@ -566,8 +566,8 @@ impl App {
                     look(&format!("{label} button"), BUTTONS, spot)
                 }
                 Kind::Mode { .. } => look("Bus mode button", BUTTONS, 20),
-                Kind::Knob { style: KnobStyle::Tiny, .. } => look("External FX Return knob", ROUNDS, 107),
-                Kind::Knob { .. } => look("Round knob", ROUNDS, 106),
+                Kind::Knob { style: KnobStyle::Tiny, .. } => aim::Aim { round: round_of(wd), ..look("External FX Return knob", ROUNDS, 107) },
+                Kind::Knob { .. } => aim::Aim { round: round_of(wd), ..look("Round knob", ROUNDS, 106) },
                 Kind::DeviceOut { .. } => look("HARDWARE OUT button", OUTPUTS, 109),
                 Kind::Win(_) => look("Menu and settings buttons", EFFECTS, 113),
                 Kind::Action { .. } => look("Cassette button", CASSETTE, 112),
@@ -1493,14 +1493,20 @@ impl App {
         match self.widgets[n].kind {
             _ if n == self.hot => Part::Nothing,
             Kind::Fader { .. } if self.theme.knob_moves() => Part::Track,
+            Kind::Knob { .. } if self.round_moves(n) => Part::Nothing,
             _ => Part::All,
         }
+    }
+
+    fn round_moves(&self, n: usize) -> bool {
+        round_of(&self.widgets[n]).is_some_and(|k| self.theme.round_moves(k))
     }
 
     fn moving_part(&self, n: usize) -> Part {
         match self.widgets[n].kind {
             _ if n == self.hot => Part::All,
             Kind::Fader { .. } if self.theme.knob_moves() => Part::Knob,
+            Kind::Knob { .. } if self.round_moves(n) => Part::All,
             _ => Part::Nothing,
         }
     }
@@ -1523,7 +1529,10 @@ impl App {
             let v = self.shown(wd);
             self.kind_look(g, &wd.kind);
             match &wd.kind {
-                Kind::Knob { min, max, def, style } => knob(g, wd, v, *min, *max, *def, *style),
+                Kind::Knob { min, max, def, style } => {
+                    let place = round_of(wd);
+                    knob(g, wd, v, *min, *max, *def, *style, |o| place.is_some_and(|k| self.theme.draw_round(g, k, o)))
+                }
                 Kind::Fader { zero_y, px_db, r, half } => fader(g, wd, v, *zero_y, *px_db, *r, *half, self.fader_name(wd.param), part, |o| self.theme.draw_knob(g, o)),
                 Kind::Toggle { style: Tog::Bus, color, .. } if self.route_values && self.layer_of.contains_key(&wd.param) => {
                     route_value(g, wd, v, self.val(self.layer_of[&wd.param]), *color)
@@ -2947,6 +2956,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             let (x, y) = mouse();
             let found = cell.try_borrow().ok().map(|app| (app.settings_for(x, y), panelwin::Row::all(&app.theme)));
             if let Some((found, rows)) = found {
+                panelwin::pick_round(found.round);
                 panelwin::open_at(hwnd, &rows, found.page, found.spot);
             }
         }

@@ -528,6 +528,12 @@ impl Gfx {
         }
     }
 
+    /// The colour a text of the colour `hex` really gets.
+    pub fn shown(&self, hex: u32) -> u32 {
+        let own = LIT.iter().position(|c| *c == hex).and_then(|n| self.lit.get()[n]);
+        own.unwrap_or_else(|| self.ink(hex))
+    }
+
     /// A background picture is shown.
     pub fn pictured(&self) -> bool {
         self.see_through.get()
@@ -1012,7 +1018,9 @@ fn num(v: f32) -> String {
     }
 }
 
-pub fn knob(g: &Gfx, wd: &Widget, v: f32, min: f32, max: f32, def: f32, style: KnobStyle) {
+/// `picture` draws the user's picture into the knob, and is false when there is none.
+#[allow(clippy::too_many_arguments)]
+pub fn knob(g: &Gfx, wd: &Widget, v: f32, min: f32, max: f32, def: f32, style: KnobStyle, picture: impl Fn(&knobs::Outline) -> bool) {
     let r = wd.w / 2.0;
     let (cx, cy) = (wd.x + r, wd.y + r);
     let moved = (v - def).abs() > 0.004 * (max - min);
@@ -1020,16 +1028,26 @@ pub fn knob(g: &Gfx, wd: &Widget, v: f32, min: f32, max: f32, def: f32, style: K
     // The dot runs clockwise from lower left, over the top, to lower right.
     let ang = (135.0 + 270.0 * t).to_radians();
     let dot = g.knob_look().dots;
+    // Up to the middle of the ring.
+    let disc = |r: f32| knobs::Outline { shape: knobs::Shape::Circle, cx, cy, hw: r, hh: r, round: 0.0 };
     match style {
         KnobStyle::Small => {
             // 40 px across, 2.5 px ring, value centred inside.
             g.inside(Inside::RoundKnob, |hex| g.circ(cx, cy, r - 1.25, hex, 1.0));
+            let pictured = picture(&disc(r - 1.25));
             g.ellipse_o(cx, cy, r - 1.25, r - 1.25, 2.5, if moved { GREEN } else { RING }, 1.0);
-            g.text(&num(v), cx - r + 0.5, cy - 8.0, r * 2.0, 16.0, 12.0, CT, if moved { GREEN } else { 0x5B7A96 }, CENTER);
+            let label = num(v);
+            // Over a picture the value is white, or the user's colour, on a veil.
+            let ink = if moved { GREEN } else if pictured { 0xFFFFFF } else { 0x5B7A96 };
+            if pictured {
+                knobs::behind(g, cx, cy, 6.0 + 6.0 * label.len() as f32, 13.0, g.shown(ink));
+            }
+            g.text(&label, cx - r + 0.5, cy - 8.0, r * 2.0, 16.0, 12.0, CT, ink, CENTER);
             g.circ(cx + ang.cos() * (r - 8.0), cy + ang.sin() * (r - 8.0), 2.7, dot.unwrap_or(0xD0D6DC), 1.0);
         }
         KnobStyle::Eq(dx, dy) => {
             g.inside(Inside::RoundKnob, |hex| g.circ(cx, cy, r - 1.5, hex, 1.0));
+            picture(&disc(r - 1.5));
             g.ellipse_o(cx, cy, r - 1.5, r - 1.5, 3.0, if moved { GREEN } else { RING }, 1.0);
             g.circ(cx + ang.cos() * (r - 8.0), cy + ang.sin() * (r - 8.0), 3.0, dot.unwrap_or(0xD8DEE4), 1.0);
             // The original writes a boosted band in red and a cut one in green.
@@ -1038,6 +1056,7 @@ pub fn knob(g: &Gfx, wd: &Widget, v: f32, min: f32, max: f32, def: f32, style: K
         }
         KnobStyle::Tiny => {
             g.inside(Inside::FxReturn, |hex| g.circ(cx, cy, r - 0.6, hex, 1.0));
+            picture(&disc(r - 0.6));
             g.ellipse_o(cx, cy, r - 0.6, r - 0.6, 1.2, if moved { GREEN } else { 0x3F5365 }, 1.0);
             g.circ(cx + ang.cos() * (r - 4.5), cy + ang.sin() * (r - 4.5), 1.4, dot.unwrap_or(0xD0D6DC), 1.0);
         }

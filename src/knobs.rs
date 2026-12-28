@@ -460,6 +460,12 @@ impl Outline {
 }
 
 /// The user's colours are drawn as they are, over a background picture too.
+/// The veil behind a number of the colour `ink` at (cx, cy), over a picture.
+pub fn behind(g: &Gfx, cx: f32, cy: f32, w: f32, h: f32, ink: u32) {
+    let (hex, a) = veil(ink);
+    plate(g, cx - w / 2.0, cy - h / 2.0, w, h, hex, a);
+}
+
 fn plate(g: &Gfx, x: f32, y: f32, w: f32, h: f32, hex: u32, a: f32) {
     g.own(|| g.rr(x, y, w, h, 4.0, hex, a));
 }

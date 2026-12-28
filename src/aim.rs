@@ -30,6 +30,8 @@ pub struct Aim {
     /// The settings page (place, section) and the colour on it that belongs to the point.
     pub page: (usize, usize),
     pub spot: Option<usize>,
+    /// For a round knob: which of the pictures inside them it has (`layout::round_of`).
+    pub round: Option<usize>,
     /// The mouse is on the deck itself.
     pub on_deck: bool,
 }
@@ -298,6 +300,7 @@ pub fn of_page(widgets: &[Widget], place: usize, tab: usize) -> Vec<Area> {
         n if n == crate::theme::HANDLES => pads(widgets),
         n if n == crate::theme::KNOBS => faders(widgets),
         n if n == crate::theme::POPUPS => popups(),
+        n if n >= crate::theme::ROUND => those(widgets, |w| crate::layout::round_of(w).is_some_and(|k| crate::theme::ROUND + k == n)),
         _ => Vec::new(),
     }
 }
