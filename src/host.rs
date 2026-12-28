@@ -131,6 +131,11 @@ pub unsafe fn missed(deck: HWND, target: HWND) -> Option<(Asked, POINT)> {
 
 /// Stands in for `TrackPopupMenu` in the original. Runs on the original's own thread.
 unsafe extern "system" fn track(menu: HMENU, flags: u32, x: i32, y: i32, reserved: i32, owner: HWND, exclude: *const RECT) -> i32 {
+    // A panic must not reach the original: it would end it.
+    std::panic::catch_unwind(|| track_menu(menu, flags, x, y, reserved, owner, exclude)).unwrap_or(0)
+}
+
+unsafe fn track_menu(menu: HMENU, flags: u32, x: i32, y: i32, reserved: i32, owner: HWND, exclude: *const RECT) -> i32 {
     let real: Track = std::mem::transmute(REAL.load(Ordering::SeqCst));
     // The deck holds the lock only for a moment, never while it waits for this thread.
     let wish = WISH.lock().unwrap_or_else(|e| e.into_inner()).take();

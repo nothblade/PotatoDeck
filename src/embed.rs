@@ -382,6 +382,7 @@ unsafe fn host_window() -> Option<(HWND, bool)> {
 
 fn work() {
     std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
+    crate::last::watch();
     unsafe {
         // Each round: wait for a main window of the host, run the deck in it until that window goes.
         // A host that destroys its main window and makes a new one later gets the deck again.
@@ -441,6 +442,10 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
 #[no_mangle]
 #[allow(non_snake_case)]
 pub unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, _reserved: *mut c_void) -> BOOL {
+    // 0 = DLL_PROCESS_DETACH: pinned, so only when the process ends.
+    if reason == 0 {
+        crate::last::ended();
+    }
     if reason == DLL_PROCESS_ATTACH && !STARTED.swap(true, Ordering::SeqCst) {
         MODULE.store(module.0 as isize, Ordering::SeqCst);
         // The DLL stays loaded for the life of the process: the worker, window classes and procedures

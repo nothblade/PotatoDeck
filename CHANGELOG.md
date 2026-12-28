@@ -15,6 +15,7 @@ New
 - The small EQ button over an INTELLIPAN panel has its own colours for its letters and outline.
 
 Fixed
+- When Voicemeeter ends unexpectedly, `potatodeck_embed.log` in Documents\PotatoDeck says how and where.
 - The colours of the level's middle and top part, the meter brightness and the opacity of the meter
   background now work with the meter style "cells" too, not only with the bars.
 
