@@ -600,13 +600,28 @@ impl Theme {
     /// Makes saved theme n the settings in use, or with `None` the look the deck starts with. The
     /// window keeps its size. Nothing changes when the theme's file cannot be read.
     pub fn load_preset(n: Option<usize>, width: i32) -> Option<Theme> {
-        if KEEP_FILE.load(std::sync::atomic::Ordering::Relaxed) {
-            return None;
-        }
         let text = match n {
             Some(n) => std::fs::read_to_string(Theme::preset_path(n)?).ok()?,
             None => String::new(),
         };
+        Theme::take(&text, width)
+    }
+
+    /// The settings file as it is now, for a theme to share.
+    pub fn saved() -> Option<String> {
+        std::fs::read_to_string(config_path()?).ok()
+    }
+
+    /// Where the pictures of shared themes go.
+    pub fn shared_folder() -> Option<std::path::PathBuf> {
+        Some(config_path()?.with_file_name("theme pictures"))
+    }
+
+    /// Makes `text` the settings in use.
+    pub fn take(text: &str, width: i32) -> Option<Theme> {
+        if KEEP_FILE.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         write_config(&config_path()?, &format!("width={width}\n{text}"));
         Some(Theme::load())
     }

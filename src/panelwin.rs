@@ -37,7 +37,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, Tr
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::draw::{Gfx, BOLD, CENTER, LEFT, RIGHT};
-use crate::{aim, knobs};
+use crate::{aim, bundle, knobs};
 use crate::layout::{GREEN, LIT};
 use crate::theme::{FitOf, Theme};
 pub use layerpage::{set_layers, LayerRows};
@@ -158,6 +158,9 @@ pub const BASE_RESET: usize = 154;
 pub const LAYER_BRIGHT: usize = 155;
 pub const LAYER_X: usize = 156;
 pub const LAYER_Y: usize = 157;
+/// Place BACKGROUND: write the settings to their file now, and use the settings of a shared theme (`take_picked`).
+pub const SAVE_NOW: usize = 158;
+pub const OPEN_THEME: usize = 159;
 
 pub const SIZE_MIN: isize = 10;
 pub const SIZE_MAX: isize = 400;
@@ -225,16 +228,18 @@ fn list_rect(n: usize) -> Rc {
     (x, y + step * k as f32, LW / 2.0 - 14.0, step - 2.0)
 }
 
-/// On the General page: the themes (0..5 save, 5..10 load, 10 a new theme) and the window size button.
+/// On the General page: the themes (0..5 save, 5..10 load, 10 a new theme, 11 share, 12 open a shared one).
+const PRESETS: usize = 13;
 fn preset_rect(n: usize) -> Rc {
     let w = (RW - 24.0) / 5.0;
     match n {
         0..=4 => (RX + (w + 6.0) * n as f32, 489.0, w, 27.0),
         5..=9 => (RX + (w + 6.0) * (n - 5) as f32, 519.0, w, 27.0),
-        _ => (RX, 549.0, 259.0, 28.0),
+        _ => (RX + 133.0 * (n - 10) as f32, 549.0, 127.0, 28.0),
     }
 }
-const SIZE_BTN: Rc = (RX + 267.0, 549.0, 259.0, 28.0);
+/// The window size button.
+const SIZE_BTN: Rc = (RX + 399.0, 549.0, 127.0, 28.0);
 /// The top of the "Sleep after" slider on the General page.
 const SLEEP_Y: f32 = 580.0;
 /// There too: the row of the deck's own colour.
@@ -781,6 +786,9 @@ enum Act {
     AddDialog(usize),
     /// The same for a free picture.
     LayerDialog,
+    /// The theme in use to a file with its pictures, and such a file as the theme in use.
+    ShareTheme,
+    OpenTheme,
     /// Place, action, the colour the dialog starts with.
     ColourDialog(usize, usize, u32),
     /// Place and action of the colour the eyedropper is for.
@@ -1296,7 +1304,7 @@ impl State {
             Hit::ResetOne(n) => look && look_colour(self.row(), n) >= 0,
             Hit::Corner | Hit::KeyDropper => !look && picture,
             Hit::Change(_) | Hit::Dropper(_) | Hit::Style | Hit::Brand(_) | Hit::Surround(_) | Hit::Toggle(_) => look,
-            Hit::Preset(n) => n < 5 || n == 10 || Theme::preset_exists(n - 5),
+            Hit::Preset(n) => n < 5 || n >= 10 || Theme::preset_exists(n - 5),
             Hit::BoxRemove => boxed(self.tab).is_some_and(|place| self.rows[place].count > 0),
             Hit::BoxPrevious | Hit::BoxNext => boxed(self.tab).is_some_and(|place| self.rows[place].count > 1),
             _ => true,
@@ -1425,7 +1433,7 @@ impl State {
             if self.free {
                 return self.layer_hit(x, y);
             }
-            for n in 0..=10 {
+            for n in 0..PRESETS {
                 if self.usable(Hit::Preset(n)) && inside(preset_rect(n), x, y) {
                     return Hit::Preset(n);
                 }
@@ -1661,6 +1669,8 @@ impl State {
             Hit::BaseReset => Act::Send(place, BASE_RESET, 0),
             Hit::KeyDropper => Act::Pick(place, KEY),
             Hit::Corner => Act::Send(place, KEY, -1),
+            Hit::Preset(11) => Act::ShareTheme,
+            Hit::Preset(12) => Act::OpenTheme,
             Hit::Preset(n) => Act::Send(place, PRESET, n as isize),
             Hit::Size => Act::Send(place, RESET_SIZE, 0),
             Hit::Layer(part) => self.layer_up(part),
@@ -2016,9 +2026,11 @@ impl State {
                 self.button(g, preset_rect(n), &format!("Save {}", n + 1), Hit::Preset(n), true);
                 self.button(g, preset_rect(n + 5), &if kept { format!("Load {}", n + 1) } else { "empty".to_string() }, Hit::Preset(n + 5), kept);
             }
-            self.button(g, preset_rect(10), "New theme (original look)", Hit::Preset(10), true);
+            self.button(g, preset_rect(10), "New theme", Hit::Preset(10), true);
+            self.button(g, preset_rect(11), "Share theme...", Hit::Preset(11), true);
+            self.button(g, preset_rect(12), "Open shared...", Hit::Preset(12), true);
             self.button(g, SIZE_BTN, "Reset window size", Hit::Size, true);
-            g.text("Loading a theme or New theme replaces what is shown now: save it first if you want to keep it.", RX, 610.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+            g.text("Load, Open and New (the original look) replace what is shown now: save it first.", RX, 610.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             g.text("Sleep after: seconds in another program until the deck stops drawing.", RX, 626.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             g.text("Drag a slider, turn the mouse wheel over it, or double-click it to put it back.", RX, 642.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             return;
@@ -2217,6 +2229,16 @@ unsafe fn tell(aimed: Option<aim::Aim>) {
     }
 }
 
+const THEME_FILTER: &str = "PotatoDeck themes (*.potatotheme)\0*.potatotheme\0All files (*.*)\0*.*\0";
+
+fn documents() -> String {
+    std::env::var("USERPROFILE").map(|home| format!(r"{home}\Documents")).unwrap_or_default()
+}
+
+unsafe fn say(window: HWND, text: &str) {
+    MessageBoxW(window, &windows::core::HSTRING::from(text), w!("PotatoDeck"), MB_OK | MB_ICONINFORMATION);
+}
+
 /// Does what a click led to. The window's state is not held here: the owner calls back into it.
 unsafe fn run(window: HWND, act: Act) {
     let owner = hwnd(OWNER.load(Ordering::Relaxed));
@@ -2235,6 +2257,27 @@ unsafe fn run(window: HWND, act: Act) {
             if let Some(path) = crate::menu::file_dialog(window, &format!("Picture for: {what}"), filter, &pictures, None) {
                 *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
                 SendMessageW(owner, WM_PANEL, WPARAM(place | action << 8), LPARAM(0));
+            }
+        }
+        Act::ShareTheme => {
+            let Some(path) = crate::menu::file_dialog(window, "Share this theme: one file with its pictures", THEME_FILTER, &documents(), Some(bundle::EXTENSION)) else { return };
+            SendMessageW(owner, WM_PANEL, WPARAM(BACKGROUND | SAVE_NOW << 8), LPARAM(0));
+            let done = Theme::saved().ok_or_else(|| std::io::Error::other("The settings could not be read.")).and_then(|text| bundle::write(std::path::Path::new(&path), &text));
+            match done {
+                Ok(0) => {}
+                Ok(n) => say(window, &format!("The theme was saved, but {n} of its pictures could not be found and are not in it.")),
+                Err(error) => say(window, &format!("The theme could not be saved.\n{error}")),
+            }
+        }
+        Act::OpenTheme => {
+            let Some(path) = crate::menu::file_dialog(window, "Open a shared theme", THEME_FILTER, &documents(), None) else { return };
+            let Some(folder) = Theme::shared_folder() else { return };
+            match bundle::read(std::path::Path::new(&path), &folder) {
+                Ok(text) => {
+                    *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+                    SendMessageW(owner, WM_PANEL, WPARAM(BACKGROUND | OPEN_THEME << 8), LPARAM(0));
+                }
+                Err(error) => say(window, &format!("The theme could not be opened.\n{error}")),
             }
         }
         Act::ColourDialog(place, action, start) => {

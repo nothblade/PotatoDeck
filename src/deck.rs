@@ -2873,10 +2873,15 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                         }
                         (_, panelwin::RESET_SIZE) => app.theme.width = W as i32,
                         (_, panelwin::PRESET) if (0..5).contains(&value) => app.theme.save_preset(value as usize),
-                        (_, panelwin::PRESET) => {
+                        (_, panelwin::PRESET | panelwin::OPEN_THEME) => {
                             app.theme.save();
-                            let which = if value == 10 { None } else { Some((value - 5).clamp(0, 4) as usize) };
-                            if let Some(theme) = theme::Theme::load_preset(which, app.theme.width) {
+                            let width = app.theme.width;
+                            let new = match action {
+                                panelwin::OPEN_THEME => panelwin::take_picked().and_then(|text| theme::Theme::take(&text, width)),
+                                _ if value == 10 => theme::Theme::load_preset(None, width),
+                                _ => theme::Theme::load_preset(Some((value - 5).clamp(0, 4) as usize), width),
+                            };
+                            if let Some(theme) = new {
                                 app.theme = theme;
                                 // Every page of the settings window shows the new theme.
                                 for place in 0..panelwin::COUNT {

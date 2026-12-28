@@ -6,6 +6,7 @@
 
 mod aim;
 mod apps;
+mod bundle;
 mod colours;
 mod deck;
 mod detail;

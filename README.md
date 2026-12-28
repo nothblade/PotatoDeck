@@ -81,6 +81,8 @@ Voicemeeter's own files are not changed: opened from its own shortcut, Voicemeet
   background is (down to none) and a picture for them.
 - Pictures may take 64 MB each and 256 MB together inside Voicemeeter. A picture that does not fit is marked
   in the settings window; a long GIF then loses its last frames.
+- **Share a theme**: "Share theme..." on the Background and themes page writes one `.potatotheme` file with all its
+  pictures inside. Whoever gets it presses "Open shared..." there.
 - **Themes**: the Background and themes page of the settings window keeps up to five complete looks (Save 1-5, Load 1-5)
   and has **New theme** to go back to the original look. They are stored as `potatodeck_theme1.cfg` ...
   `potatodeck_theme5.cfg` beside the settings file.

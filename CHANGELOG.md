@@ -12,6 +12,7 @@ New
 - The edge around the bars of the level meters has its own colour, opacity and brightness, and can be hidden.
 - Pictures inside the round knobs: one for each stereo input, for the virtual inputs, for FX RET. and for External
   FX Return.
+- "Share theme..." writes a theme and all its pictures into one file; "Open shared..." uses it on any PC.
 - The small EQ button over an INTELLIPAN panel has its own colours for its letters and outline.
 
 Fixed
