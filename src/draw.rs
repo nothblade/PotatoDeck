@@ -84,6 +84,8 @@ pub struct Gfx {
     tints: Cell<(Option<u32>, Option<u32>)>,
     /// The user's thickness for outlines and lines: 1.0 = as in Voicemeeter.
     thick: Cell<f32>,
+    /// The thickness in pixels of the outlines drawn now, where the user gave their place one of its own.
+    own_line: Cell<Option<f32>>,
     /// The user's colours for the faders: the fill (None = not filled), and the outline with the knob's
     /// ring and the "Fader Gain" caption (None = as the fill, or the deck's outline tone).
     fader_colour: Cell<(Option<u32>, Option<u32>)>,
@@ -189,7 +191,7 @@ impl Gfx {
         let factory = unsafe { t.GetFactory().ok() };
         let classic = unsafe { dw.CreateCustomRenderingParams(1.8, 0.5, 1.0, DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_GDI_CLASSIC).ok() };
         let aliased = unsafe { dw.CreateCustomRenderingParams(1.8, 0.0, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_ALIASED).ok() };
-        let g = Gfx { t, b, dw, fonts: RefCell::new(HashMap::new()), factory, classic, aliased, base: Cell::new(1.0), see_through: Cell::new(false), tints: Cell::new((None, None)), thick: Cell::new(1.0), fader_colour: Cell::new((None, None)), meter_colour: Cell::new((None, None)), fader_text: Cell::new(None), meter_frame: Cell::new(None), meter_bars: Cell::new(false), meter_look: Cell::new((None, 1.0, 100)), meter_top: Cell::new(None), handle: Cell::new(None), handle_pic: Cell::new(false), handle_spots: RefCell::new(Vec::new()), sep: Cell::new((None, true)), tape_btn: Cell::new((None, true)), handle_look: Cell::new((1.0, true)), handle_seen: RefCell::new(Vec::new()), lit: Cell::new([None; 9]), sep_look: Cell::new((1.0, 1.0)), surround_look: Cell::new([true; 3]), arrows: Cell::new(true), knob_look: Cell::new(knobs::Look::default()), marks: Cell::new(None), now: Cell::new(Matrix3x2::identity()), clips: Cell::new(0), layouts: RefCell::new(HashMap::new()), hold: Cell::new(false), lines: RefCell::new(Vec::new()), see_through_target: false, noting: Cell::new(false), noted: Cell::new(0) };
+        let g = Gfx { t, b, dw, fonts: RefCell::new(HashMap::new()), factory, classic, aliased, base: Cell::new(1.0), see_through: Cell::new(false), tints: Cell::new((None, None)), thick: Cell::new(1.0), own_line: Cell::new(None), fader_colour: Cell::new((None, None)), meter_colour: Cell::new((None, None)), fader_text: Cell::new(None), meter_frame: Cell::new(None), meter_bars: Cell::new(false), meter_look: Cell::new((None, 1.0, 100)), meter_top: Cell::new(None), handle: Cell::new(None), handle_pic: Cell::new(false), handle_spots: RefCell::new(Vec::new()), sep: Cell::new((None, true)), tape_btn: Cell::new((None, true)), handle_look: Cell::new((1.0, true)), handle_seen: RefCell::new(Vec::new()), lit: Cell::new([None; 9]), sep_look: Cell::new((1.0, 1.0)), surround_look: Cell::new([true; 3]), arrows: Cell::new(true), knob_look: Cell::new(knobs::Look::default()), marks: Cell::new(None), now: Cell::new(Matrix3x2::identity()), clips: Cell::new(0), layouts: RefCell::new(HashMap::new()), hold: Cell::new(false), lines: RefCell::new(Vec::new()), see_through_target: false, noting: Cell::new(false), noted: Cell::new(0) };
         g.text_mode(2);
         Ok(g)
     }
@@ -286,6 +288,22 @@ impl Gfx {
 
     pub fn thickness(&self, factor: f32) {
         self.thick.set(factor);
+        self.own_line.set(None);
+    }
+
+    /// The outlines drawn next are those of place `n` (see `Look::widths`), or of none with a thickness of its own.
+    pub fn place(&self, n: Option<usize>) {
+        self.own_line.set(n.and_then(|n| self.place_line(n)));
+    }
+
+    /// The user's thickness for the outlines of place `n`, in pixels.
+    pub fn place_line(&self, n: usize) -> Option<f32> {
+        Some(self.knob_look.get().widths[n]).filter(|w| *w > 0).map(|w| w as f32 / 10.0)
+    }
+
+    /// How thick an outline is that Voicemeeter draws `sw` thick.
+    fn wide(&self, sw: f32) -> f32 {
+        self.own_line.get().unwrap_or(sw * self.thick.get())
     }
 
     pub fn meter_bars(&self, on: bool) {
@@ -323,7 +341,7 @@ impl Gfx {
 
     /// The user's thickness for lines, 1.0 = Voicemeeter's.
     pub fn line_factor(&self) -> f32 {
-        self.thick.get()
+        self.wide(1.0)
     }
 
     /// What `body` draws keeps its own colours: none of the user's tints and lit colours takes their place,
@@ -342,6 +360,12 @@ impl Gfx {
             Some(c) => self.own(|| draw(c)),
             None => draw(usual),
         }
+    }
+
+    /// Draws a line of the faders: in the user's colour for them as it is, or else in the outlines' tone.
+    pub fn in_fader(&self, draw: impl FnOnce(u32)) {
+        let (fill, line) = self.fader_colour.get();
+        self.in_own(line.or(fill), DIM, draw);
     }
 
     /// Fills the inside of a control with the user's colour. False when they chose none.
@@ -440,12 +464,13 @@ impl Gfx {
 
     /// An outline in a colour of the user's: not changed by the outline tint or the line thickness.
     fn rr_o_own(&self, x: f32, y: f32, w: f32, h: f32, r: f32, hex: u32) {
-        let (tints, thick) = (self.tints.get(), self.thick.get());
+        let (tints, thick, own) = (self.tints.get(), self.thick.get(), self.own_line.take());
         self.tints.set((None, None));
         self.thick.set(1.0);
         self.rr_o(x, y, w, h, r, 1.0, hex, 1.0);
         self.tints.set(tints);
         self.thick.set(thick);
+        self.own_line.set(own);
     }
 
     pub fn meter_colour(&self, lit: Option<u32>, back: Option<u32>) {
@@ -542,11 +567,11 @@ impl Gfx {
     /// Outline of a rounded rectangle, kept on pixel centres so thin strokes stay sharp.
     pub fn rr_o(&self, x: f32, y: f32, w: f32, h: f32, r: f32, sw: f32, hex: u32, a: f32) {
         self.col(self.stroke(hex), a);
-        if self.noted(4, &[x, y, w, h, r, sw * self.thick.get()]) {
+        if self.noted(4, &[x, y, w, h, r, self.wide(sw)]) {
             return;
         }
         let rc = rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0);
-        unsafe { self.t.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rc, radiusX: r, radiusY: r }, &self.b, sw * self.thick.get(), None) };
+        unsafe { self.t.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rc, radiusX: r, radiusY: r }, &self.b, self.wide(sw), None) };
     }
 
     pub fn circ(&self, cx: f32, cy: f32, r: f32, hex: u32, a: f32) {
@@ -561,18 +586,29 @@ impl Gfx {
 
     pub fn ellipse_o(&self, cx: f32, cy: f32, rx: f32, ry: f32, sw: f32, hex: u32, a: f32) {
         self.col(self.stroke(hex), a);
-        if self.noted(6, &[cx, cy, rx, ry, sw * self.thick.get()]) {
+        if self.noted(6, &[cx, cy, rx, ry, self.wide(sw)]) {
             return;
         }
-        unsafe { self.t.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: rx, radiusY: ry }, &self.b, sw * self.thick.get(), None) };
+        unsafe { self.t.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: rx, radiusY: ry }, &self.b, self.wide(sw), None) };
     }
 
+    /// A line of a sign or mark. It follows only the thickness for all lines.
     pub fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, sw: f32, hex: u32, a: f32) {
+        self.stroked(x1, y1, x2, y2, sw * self.thick.get(), hex, a);
+    }
+
+    /// A line as thick as the outlines of its place.
+    pub fn line_o(&self, x1: f32, y1: f32, x2: f32, y2: f32, sw: f32, hex: u32, a: f32) {
+        self.stroked(x1, y1, x2, y2, self.wide(sw), hex, a);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stroked(&self, x1: f32, y1: f32, x2: f32, y2: f32, sw: f32, hex: u32, a: f32) {
         self.col(self.stroke(hex), a);
-        if self.noted(7, &[x1, y1, x2, y2, sw * self.thick.get()]) {
+        if self.noted(7, &[x1, y1, x2, y2, sw]) {
             return;
         }
-        unsafe { self.t.DrawLine(D2D_POINT_2F { x: x1, y: y1 }, D2D_POINT_2F { x: x2, y: y2 }, &self.b, sw * self.thick.get(), None) };
+        unsafe { self.t.DrawLine(D2D_POINT_2F { x: x1, y: y1 }, D2D_POINT_2F { x: x2, y: y2 }, &self.b, sw, None) };
     }
 
     pub fn clip(&self, x: f32, y: f32, w: f32, h: f32) {
@@ -645,23 +681,26 @@ impl Gfx {
         }
     }
 
+    /// The outline of a shape made of straight lines.
+    pub fn poly_o(&self, corners: &[(f32, f32)], sw: f32, hex: u32, a: f32) {
+        self.col(self.stroke(hex), a);
+        let sw = self.wide(sw);
+        if self.noting.get() {
+            self.noted(20, &[sw]);
+            for p in corners {
+                self.noted(20, &[p.0, p.1]);
+            }
+            return;
+        }
+        if let Some(path) = self.path(corners) {
+            unsafe { self.t.DrawGeometry(&path, &self.b, sw, None) };
+        }
+    }
+
     /// The same as a line around it, `sw` wide, half of it to each side.
     pub fn shape_o(&self, o: &knobs::Outline, sw: f32, hex: u32, a: f32) {
         match (o.shape, o.corners()) {
-            (_, Some(corners)) => {
-                self.col(self.stroke(hex), a);
-                let sw = sw * self.thick.get();
-                if self.noting.get() {
-                    self.noted(20, &[sw]);
-                    for p in &corners {
-                        self.noted(20, &[p.0, p.1]);
-                    }
-                    return;
-                }
-                if let Some(path) = self.path(&corners) {
-                    unsafe { self.t.DrawGeometry(&path, &self.b, sw, None) };
-                }
-            }
+            (_, Some(corners)) => self.poly_o(&corners, sw, hex, a),
             (knobs::Shape::Circle, _) => self.ellipse_o(o.cx, o.cy, o.hw, o.hh, sw, hex, a),
             // `rr_o` draws half a unit inside the place it is given.
             _ => self.rr_o(o.cx - o.hw - 0.5, o.cy - o.hh - 0.5, o.hw * 2.0 + 1.0, o.hh * 2.0 + 1.0, o.round, sw, hex, a),
@@ -967,29 +1006,29 @@ pub enum Part {
     Knob,
 }
 
-/// `half`: distance from the centre line to the middle of the track outline. `picture`: see `knobs::knob`.
+/// How wide the outlines of the faders and their knobs are: as those of the buttons.
+pub const LINE: f32 = 1.0;
+
+/// `half`: distance from the centre line to the middle of the track outline. `name`: the channel's, written
+/// along the fader in place of "Fader Gain". `picture`: see `knobs::knob`.
 #[allow(clippy::too_many_arguments)]
-pub fn fader(g: &Gfx, wd: &Widget, v: f32, zero_y: f32, px_db: f32, r: f32, half: f32, part: Part, picture: impl Fn(&knobs::Outline) -> bool) {
+pub fn fader(g: &Gfx, wd: &Widget, v: f32, zero_y: f32, px_db: f32, r: f32, half: f32, name: &str, part: Part, picture: impl Fn(&knobs::Outline) -> bool) {
     let cx = wd.x + wd.w / 2.0;
     let (top, h) = (wd.y, wd.h);
     let bottom = top + h;
     let big = r > 22.0;
-    // Above 0 dB the original turns the whole fader red; muting does not change it.
-    let hot = v > 0.05;
-    let (fill, line, dark, ring) = if hot { (RED, 0xFF6A55, 0x9C2616, 0xC8473A) } else { (GREEN, 0x79D5A1, 0x286442, 0x62A587) };
     let (own, own_line) = g.fader_colour.get();
     // Without a colour of the user's own the fader has no colour at all: outline, ring and caption in
     // the deck's neutral outline tone (which follows the user's outline colour), also above 0 dB.
-    let _ = (line, ring);
-    let (line, ring) = match (own_line, own) {
-        (Some(c), _) | (None, Some(c)) => (c, c),
-        (None, None) => (DIM, DIM),
-    };
+    let line = own_line.or(own).unwrap_or(DIM);
     let ky = fader_y(zero_y, px_db, v);
     if part == Part::Knob {
-        return knobs::knob(g, cx, ky, r, v, ring, picture);
+        return knobs::knob(g, cx, ky, r, v, picture);
     }
-    let track = || g.rr_o(cx - half - 0.5, top, half * 2.0 + 1.0, h, half + 0.5, 1.5, line, 1.0);
+    let shape = g.knob_look().track;
+    // A single line ends over the caption.
+    let long = if shape == knobs::Track::Line { h - if big { 104.0 } else { 88.0 } } else { h };
+    let track = || g.in_fader(|c| shape.draw(g, cx - half - 0.5, top, half * 2.0 + 1.0, long, Some(LINE), c));
     match g.knob_look().tag(ky, r) {
         // The value stands over the knob: the track leaves a gap for it.
         Some((gap, high)) => {
@@ -1003,29 +1042,38 @@ pub fn fader(g: &Gfx, wd: &Widget, v: f32, zero_y: f32, px_db: f32, r: f32, half
         None => track(),
     }
     // Filled from the knob down, with the caption written along it.
-    let fw = half - 0.5;
+    let fw = half;
     g.clip(cx - half - 2.0, ky, half * 2.0 + 4.0, bottom - ky + 1.0);
     // The user's choice: without a colour of their own the fader is not filled (the original fills it
     // green, or red above 0 dB); the outline, the knob's ring and the caption carry the colour. With a
     // colour of their own it is filled with that, whatever the level.
-    let _ = (fill, dark);
     let caption = match own {
         Some(c) => {
-            g.rr(cx - fw, top, fw * 2.0, h, fw, c, 1.0);
+            g.own(|| shape.draw(g, cx - fw, top, fw * 2.0, long, None, c));
             // The caption in the user's line colour, or else in a darker tone of the fill.
-            own_line.unwrap_or((c >> 16 & 255) * 2 / 5 << 16 | (c >> 8 & 255) * 2 / 5 << 8 | (c & 255) * 2 / 5)
+            own_line.unwrap_or(if shape == knobs::Track::Line { c } else { (c >> 16 & 255) * 2 / 5 << 16 | (c >> 8 & 255) * 2 / 5 << 8 | (c & 255) * 2 / 5 })
         }
         None => line,
     };
-    let caption = g.fader_text.get().unwrap_or(caption);
-    if big {
-        g.vtext("Fader Gain", cx, bottom - 55.5, 110.0, 18.0, 0, caption);
-    } else {
-        g.vtext("Fader Gain", cx, bottom - 45.5, 90.0, 14.0, BOLD, caption);
+    let chosen = g.fader_text.get().or((own.is_some() || own_line.is_some()).then_some(caption));
+    let name = if name.trim().is_empty() { "Fader Gain" } else { name.trim() };
+    let (up, len, sizes, flags) = if big { (55.5, 110.0, [18.0, 16.0, 14.0], 0) } else { (45.5, 90.0, [14.0, 12.5, 11.0], BOLD) };
+    // A long name is written smaller, and what still has no room is cut at its end.
+    let fits = |s: &str, size: f32| g.fits(s, len, size * 2.0, size, flags);
+    match sizes.into_iter().find(|size| fits(name, *size)) {
+        Some(size) => g.in_own(chosen, caption, |c| g.vtext(name, cx, bottom - up, len, size, flags, c)),
+        None => {
+            let mut short: Vec<char> = name.chars().take(40).collect();
+            let cut = |short: &[char]| short.iter().collect::<String>().trim_end().to_string() + "\u{2026}";
+            while short.len() > 1 && !fits(&cut(&short), sizes[2]) {
+                short.pop();
+            }
+            g.in_own(chosen, caption, |c| g.vtext(&cut(&short), cx, bottom - up, len, sizes[2], flags, c));
+        }
     }
     g.unclip();
     if part != Part::Track {
-        knobs::knob(g, cx, ky, r, v, ring, picture);
+        knobs::knob(g, cx, ky, r, v, picture);
     }
 }
 
@@ -1185,21 +1233,38 @@ pub fn pad(g: &Gfx, wd: &Widget, kind: usize, vx: f32, vy: f32, changed: [bool; 
     let grid = 0x38454E;
     let dim = 0x3F5163;
     let vline = cx + 0.5;
+    // Lines and not fills: over a background picture the dark fills are left out, and these would go with them.
+    g.place(Some(knobs::PLACE_PAD_LINES));
+    let look = g.knob_look();
+    let solid = look.pad_solid as f32 / 100.0;
+    let show = look.pad_lines && solid > 0.0;
+    let line = |x1: f32, y1: f32, x2: f32, y2: f32| {
+        if show {
+            g.in_own(look.pad_line, grid, |c| g.line_o(x1, y1, x2, y2, 1.0, c, solid));
+        }
+    };
+    let ring = |cy: f32, rx: f32, ry: f32| {
+        if show {
+            g.in_own(look.pad_line, grid, |c| g.ellipse_o(vline, cy, rx, ry, 1.0, c, solid));
+        }
+    };
+    let across = |at: f32| line(x + 9.0, y + at + 0.5, x + 133.0, y + at + 0.5);
     match kind {
         0 => {
-            g.line(vline, y + 19.0, vline, home - 8.0, 1.0, grid, 1.0);
+            line(vline, y + 19.0, vline, home - 8.0);
             // Two arcs above the listener.
             g.clip(x, y, w, home + 4.0 - y);
-            g.ellipse_o(vline, home + 11.8, 68.0, 64.3, 1.0, grid, 1.0);
-            g.ellipse_o(vline, home + 3.0, 22.0, 19.0, 1.0, grid, 1.0);
+            ring(home + 11.8, 68.0, 64.3);
+            ring(home + 3.0, 22.0, 19.0);
             g.unclip();
             g.text("L", x + 10.0, home - 8.0, 14.0, 16.0, 13.0, BOLD, 0x3D5164, LEFT);
             g.text("R", x + w - 24.0, home - 8.0, 14.0, 16.0, 13.0, BOLD, 0x3D5164, RIGHT);
         }
         1 => {
-            g.line(vline, y + 18.0, vline, home - 8.0, 1.0, grid, 1.0);
-            g.poly(&[(vline - 3.5, y + 21.0), (vline + 3.5, y + 21.0), (vline, y + 16.0)], grid, 1.0);
-            g.fill(x + 9.0, y + 59.0, 124.0, 1.0, grid, 1.0);
+            line(vline, y + 18.0, vline, home - 8.0);
+            line(vline - 3.0, y + 21.5, vline, y + 17.5);
+            line(vline + 3.0, y + 21.5, vline, y + 17.5);
+            across(59.0);
             g.text("fx echo", cx - 40.0, y + 28.0, 80.0, 14.0, 11.0, 0, 0x8A99A8, CENTER);
             g.text("brightness", cx - 40.0, y + 41.0, 80.0, 14.0, 11.0, 0, 0x3C4D61, CENTER);
             g.text("Lo", x + 7.0, home - 9.0, 30.0, 16.0, 12.0, 0, dim, LEFT);
@@ -1207,13 +1272,14 @@ pub fn pad(g: &Gfx, wd: &Widget, kind: usize, vx: f32, vy: f32, changed: [bool; 
         }
         _ => {
             for gx in [37.0, 70.0, 103.0] {
-                g.fill(x + gx, y + 12.0, 1.0, 106.0, grid, 1.0);
+                line(x + gx + 0.5, y + 18.0, x + gx + 0.5, y + 118.0);
             }
             for gy in [27.0, 59.0, 91.0] {
-                g.fill(x + 9.0, y + gy, 124.0, 1.0, grid, 1.0);
+                across(gy);
             }
         }
     }
+    g.place(Some(knobs::PLACE_PADS));
     let hx = cx + vx.clamp(-0.5, 0.5) * PAD_PX_X;
     let hy = home - vy.clamp(0.0, 1.0) * PAD_PX_Y;
     // The handle turns red once it has left its rest position.

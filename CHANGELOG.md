@@ -3,6 +3,23 @@
 What is new and what was fixed in each version, the newest first.
 To update, close Voicemeeter and run `update.bat`.
 
+## 2.0 - 2026-12-28
+
+New
+- A limiter in a level meter shows as a coloured area with its value; colour, number and opacity are on the
+  Level meters page.
+- The lines inside the INTELLIPAN panels have a colour and an opacity, and can be hidden.
+- Line thickness for each place by itself, in pixels, on its page: A1-B3, the other buttons, HARDWARE OUT,
+  round knobs, External FX Return, faders, INTELLIPAN frames and the lines in them, cassette and more.
+- Six shapes for the faders themselves: cylinder, rectangle, rounded, cut corners, dome and a single line.
+- A renamed input or output has its name on its fader in place of "Fader Gain".
+
+Fixed
+- The outlines of the faders and their knobs are as thin as the other outlines.
+- The value stands inside the diamond knob.
+- A grey or white colour chosen for the faders' lines showed as the general outline colour.
+- The lines in the VOICE and MODULATION panels were missing over a background picture.
+
 ## 1.9 - 2026-12-28
 
 New

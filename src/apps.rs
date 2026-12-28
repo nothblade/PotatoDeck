@@ -332,7 +332,7 @@ impl Apps {
                 g.fill(TRACK_X + dx, LINE_Y - 3.0 + dy, level, 3.0, level_colour, 1.0);
             }
             g.fill(TRACK_X + dx, LINE_Y + dy, LINE_W, 1.0, 0x000000, 1.0);
-            g.fill(TRACK_X + dx, LINE_Y + 1.0 + dy, LINE_W, 1.0, line, 1.0);
+            g.fill(TRACK_X + dx, LINE_Y + 1.0 + dy, LINE_W, g.place_line(crate::knobs::PLACE_APPS).unwrap_or(1.0), line, 1.0);
 
             let hx = (TRACK_X + dx + row.vol.clamp(0.0, 1.0) * TRACK_W).round();
             g.fill(hx, HANDLE.0 + dy, HANDLE.1, HANDLE.2, BG, 1.0);

@@ -37,13 +37,26 @@ pub struct Look {
     pub detail: [Option<u32>; 7],
     /// How solid their background is, in percent (0 = none: the deck's own pictures show).
     pub detail_back: u8,
+    /// What a set limiter keeps out in the level meters: the area with its line, and the number in it.
+    pub limit: [Option<u32>; 2],
+    /// How solid the area is, in percent.
+    pub limit_back: u8,
+    /// How thick the outlines of each place are, in tenths of a pixel (0 = as Voicemeeter's, with the
+    /// thickness for all lines): the kinds of `outlines`, then the `PLACE_` ones.
+    pub widths: [u8; PLACES],
+    /// The shape of the faders' track.
+    pub track: Track,
+    /// The lines inside the INTELLIPAN panels: colour, how solid in percent, drawn at all.
+    pub pad_line: Option<u32>,
+    pub pad_solid: u8,
+    pub pad_lines: bool,
     /// The arrows of the HARDWARE OUT buttons are drawn. (Those of the routing buttons: `Theme::arrows`.)
     pub out_arrows: bool,
 }
 
 impl Default for Look {
     fn default() -> Look {
-        Look { shape: Shape::Circle, size: 100, value: true, arrows: [None; 2], dots: None, apps: [None; 2], fills: [None; 9], logo: [None; 4], tape: [None; 6], outlines: [None; 7], texts: [None; 7], on: [None; 2], detail: [None; 7], detail_back: 100, out_arrows: true }
+        Look { shape: Shape::Circle, size: 100, value: true, arrows: [None; 2], dots: None, apps: [None; 2], fills: [None; 9], logo: [None; 4], tape: [None; 6], outlines: [None; 7], texts: [None; 7], on: [None; 2], detail: [None; 7], detail_back: 100, limit: [None; 2], limit_back: LIMIT_USUAL, widths: [0; PLACES], track: Track::Cylinder, pad_line: None, pad_solid: 100, pad_lines: true, out_arrows: true }
     }
 }
 
@@ -76,6 +89,7 @@ const KIND_KEYS: [&str; 16] = [
 ];
 
 const DETAIL_KEYS: [&str; 7] = ["detail_back", "detail_text", "detail_outline", "detail_line", "detail_line_lit", "detail_mark", "detail_on"];
+const LIMIT_KEYS: [&str; 2] = ["limit_colour", "limit_text"];
 
 // Actions of the settings window (see panelwin.rs), for the place "Colours and lines".
 /// The knobs' shape: lparam = its place in `Shape::ALL`.
@@ -90,26 +104,54 @@ pub const OUT_ARROWS: usize = 122;
 /// round knobs), + 3 and + 4 (lines and sound levels of the application list), + 5 to + 13 (the fills, in
 /// the order of `Inside`), + 14 to + 17 (the header, see `Look::logo`),
 /// + 18 to + 23 (the cassette, see `Look::tape`), + 24 to + 30 and + 31 to + 37 (outlines and texts of each
-/// kind of control), + 38 and + 39 (what is on, see `Look::on`), + 40 to + 46 (see `Look::detail`), lparam = 0xRRGGBB.
+/// kind of control), + 38 and + 39 (what is on, see `Look::on`), + 40 to + 46 (see `Look::detail`),
+/// + 47 and + 48 (see `Look::limit`), + 49 (see `Look::pad_line`), lparam = 0xRRGGBB.
 pub const ARROW_FIRST: usize = 160;
-/// One of these colours back to Voicemeeter's: lparam = 0 to 46.
+/// One of these colours back to Voicemeeter's: lparam = 0 to 49.
 pub const ARROW_RESET: usize = 220;
 /// How solid the background of the Comp., Gate and Denoiser panels is: lparam = 0..100.
 pub const DETAIL_BACK: usize = 221;
+/// How solid the limiters' area in the level meters is: lparam = 0..100, and what it is at first.
+pub const LIMIT_BACK: usize = 222;
+pub const LIMIT_USUAL: u8 = 35;
+/// How solid the lines inside the INTELLIPAN panels are: lparam = 0..100, and to show or hide them.
+pub const PAD_SOLID: usize = 223;
+pub const PAD_LINES: usize = 224;
+/// The shape of the faders' track: lparam = its place in `Track::ALL`.
+pub const TRACK: usize = 225;
 
-/// These colours count as numbers 100 to 146 among the colours of the settings window.
+/// How thick the outlines of place n are: LINE_FIRST + n, lparam = tenths of a pixel, 0 = as all lines.
+pub const LINE_FIRST: usize = 230;
+pub const LINE_MOST: i32 = 60;
+pub const PLACE_FADERS: usize = 7;
+pub const PLACE_PADS: usize = 8;
+pub const PLACE_TAPE: usize = 9;
+pub const PLACE_APPS: usize = 10;
+pub const PLACE_DETAILS: usize = 11;
+pub const PLACE_SURROUND: usize = 12;
+pub const PLACE_PAD_LINES: usize = 13;
+pub const PLACES: usize = 14;
+
+/// A thickness as it is kept: thinner than 0.3 there would be nothing to see.
+pub fn width(tenths: i32) -> u8 {
+    if tenths <= 0 { 0 } else { tenths.clamp(3, LINE_MOST) as u8 }
+}
+
+/// These colours count as numbers 100 to 149 among the colours of the settings window.
 pub const COLOUR_FIRST: usize = 100;
 /// Their names there, and what they are without a colour of the user's.
-pub const COLOURS: [(&str, &str); 47] = [("Arrows on A1-B3", "as the button"), ("Arrows, HARDWARE OUT", "Voicemeeter's own"), ("Dots inside the round knobs", "Voicemeeter's own"), ("App list: lines under the names", "Voicemeeter's own"), ("App list: sound level", "green"), ("Inside the fader knobs", "Voicemeeter's own"), ("Inside the round knobs", "Voicemeeter's own"), ("Inside the External FX Return knobs", "Voicemeeter's own"), ("Inside the A1-B3 buttons", "Voicemeeter's own"), ("Inside A1-A5, HARDWARE OUT", "Voicemeeter's own"), ("Inside the other buttons", "Voicemeeter's own"), ("Inside Reverb and Delay", "Voicemeeter's own"), ("Inside the cassette buttons", "Voicemeeter's own"), ("Inside Menu and settings", "Voicemeeter's own"), ("Logo: the box of VOICE", "Voicemeeter's own"), ("Logo: the word VOICE", "Voicemeeter's own"), ("Logo: the word MEETER", "Voicemeeter's own"), ("The word Potato", "Voicemeeter's own"), ("Cassette: the label", "Voicemeeter's own"), ("Cassette: writing on the label", "Voicemeeter's own"), ("Cassette: the body", "Voicemeeter's own"), ("Cassette: the lower part", "Voicemeeter's own"), ("Cassette: tape and clock", "Voicemeeter's own"), ("Cassette: the wheels", "Voicemeeter's own"),
+pub const COLOURS: [(&str, &str); 50] = [("Arrows on A1-B3", "as the button"), ("Arrows, HARDWARE OUT", "Voicemeeter's own"), ("Dots inside the round knobs", "Voicemeeter's own"), ("App list: lines under the names", "Voicemeeter's own"), ("App list: sound level", "green"), ("Inside the fader knobs", "Voicemeeter's own"), ("Inside the round knobs", "Voicemeeter's own"), ("Inside the External FX Return knobs", "Voicemeeter's own"), ("Inside the A1-B3 buttons", "Voicemeeter's own"), ("Inside A1-A5, HARDWARE OUT", "Voicemeeter's own"), ("Inside the other buttons", "Voicemeeter's own"), ("Inside Reverb and Delay", "Voicemeeter's own"), ("Inside the cassette buttons", "Voicemeeter's own"), ("Inside Menu and settings", "Voicemeeter's own"), ("Logo: the box of VOICE", "Voicemeeter's own"), ("Logo: the word VOICE", "Voicemeeter's own"), ("Logo: the word MEETER", "Voicemeeter's own"), ("The word Potato", "Voicemeeter's own"), ("Cassette: the label", "Voicemeeter's own"), ("Cassette: writing on the label", "Voicemeeter's own"), ("Cassette: the body", "Voicemeeter's own"), ("Cassette: the lower part", "Voicemeeter's own"), ("Cassette: tape and clock", "Voicemeeter's own"), ("Cassette: the wheels", "Voicemeeter's own"),
     ("A1-B3: outline", "as all outlines"), ("These buttons: outline", "as all outlines"), ("HARDWARE OUT: outline", "as all outlines"), ("Round knobs: outline", "as all outlines"), ("External FX Return: outline", "as all outlines"), ("Reverb, Delay: outline", "as all outlines"), ("Menu, settings: outline", "as all outlines"),
     ("A1-B3: text", "as all text"), ("These buttons: text", "as all text"), ("HARDWARE OUT: text", "as all text"), ("Round knobs: number", "as all text"), ("External FX Return: text", "as all text"), ("Reverb, Delay: text", "as all text"), ("Menu, settings: text", "as all text"),
     ("Round knobs: when turned up", "as A1-B3 when on"), ("Reverb, Delay: when on", "as A1-B3 when on"),
-    ("Panels: background", "dark blue"), ("Panels: text and numbers", "fits the background"), ("Panels: outlines", "as all outlines"), ("Panels: lines", "dark"), ("Panels: lines, lit part", "as A1-B3 when on"), ("Panels: slider marks", "light grey"), ("Panels: buttons when on", "as A1-B3 when on")];
+    ("Panels: background", "dark blue"), ("Panels: text and numbers", "fits the background"), ("Panels: outlines", "as all outlines"), ("Panels: lines", "dark"), ("Panels: lines, lit part", "as A1-B3 when on"), ("Panels: slider marks", "light grey"), ("Panels: buttons when on", "as A1-B3 when on"),
+    ("Limiter: area and line", "yellow"), ("Limiter: number", "as all text"),
+    ("Lines inside INTELLIPAN", "as all outlines")];
 const D: u32 = crate::draw::DIM;
 const T: u32 = 0xFFFFFF;
 const ON: u32 = crate::layout::GREEN;
 /// The colour their dialog starts with when none is set.
-pub const COLOUR_START: [u32; 47] = [crate::draw::DIM, 0xB8C4CE, 0xD0D6DC, 0x6F8CA0, 0x24A731, 0x6F7D89, 0x2C3D4D, 0x2C3D4D, 0x2C3D4D, 0x3C5267, 0x2C3D4D, 0x22303C, 0x11222C, 0x2C3D4D, 0xFF4628, 0xF4F0F0, 0xCCCDD1, 0xD9B278, 0xDCDCC8, 0x111111, 0x57616C, 0x57616C, 0x545454, 0xCAE0F6, D, D, D, D, D, D, D, T, T, T, T, T, T, T, ON, ON, 0x22303D, 0xE6ECF0, D, 0x0E161D, ON, 0xC8D2DA, ON];
+pub const COLOUR_START: [u32; 50] = [crate::draw::DIM, 0xB8C4CE, 0xD0D6DC, 0x6F8CA0, 0x24A731, 0x6F7D89, 0x2C3D4D, 0x2C3D4D, 0x2C3D4D, 0x3C5267, 0x2C3D4D, 0x22303C, 0x11222C, 0x2C3D4D, 0xFF4628, 0xF4F0F0, 0xCCCDD1, 0xD9B278, 0xDCDCC8, 0x111111, 0x57616C, 0x57616C, 0x545454, 0xCAE0F6, D, D, D, D, D, D, D, T, T, T, T, T, T, T, ON, ON, 0x22303D, 0xE6ECF0, D, 0x0E161D, ON, 0xC8D2DA, ON, crate::layout::YELLOW, 0xF2E28A, 0x38454E];
 
 impl Look {
     /// One line of the settings file. False when it is not about any of this.
@@ -120,13 +162,23 @@ impl Look {
             "knob_size" => self.size = value.parse().unwrap_or(100).clamp(SIZES.0 as u8, SIZES.1 as u8),
             "knob_value" => self.value = value != "hidden",
             "detail_opacity" => self.detail_back = value.parse().unwrap_or(100).min(100),
+            "limit_opacity" => self.limit_back = value.parse().unwrap_or(LIMIT_USUAL).min(100),
+            "pad_line_opacity" => self.pad_solid = value.parse().unwrap_or(100).min(100),
+            "pad_lines" => self.pad_lines = value != "hidden",
+            "pad_line_colour" => self.pad_line = colour(value),
+            "line_widths" => {
+                for (own, text) in self.widths.iter_mut().zip(value.split(',')) {
+                    *own = width(text.trim().parse().unwrap_or(0));
+                }
+            }
+            "fader_track" => self.track = Track::ALL.into_iter().find(|s| s.key() == value).unwrap_or_default(),
             "out_arrows" => self.out_arrows = value != "hidden",
             "route_arrow_colour" => self.arrows[0] = colour(value),
             "out_arrow_colour" => self.arrows[1] = colour(value),
             "knob_dot_colour" => self.dots = colour(value),
             "app_line_colour" => self.apps[0] = colour(value),
             "app_level_colour" => self.apps[1] = colour(value),
-            _ => match FILL_KEYS.iter().chain(&LOGO_KEYS).chain(&TAPE_KEYS).chain(&KIND_KEYS).chain(&DETAIL_KEYS).position(|k| *k == key) {
+            _ => match FILL_KEYS.iter().chain(&LOGO_KEYS).chain(&TAPE_KEYS).chain(&KIND_KEYS).chain(&DETAIL_KEYS).chain(&LIMIT_KEYS).position(|k| *k == key) {
                 Some(n) => *self.colour_mut(5 + n) = colour(value),
                 None => return false,
             },
@@ -138,8 +190,8 @@ impl Look {
         let hex = |c: Option<u32>| c.map(|c| format!("{c:06X}")).unwrap_or_default();
         let shown = |on: bool| if on { "shown" } else { "hidden" };
         let mut out = format!("knob_shape={}\nknob_value={}\nout_arrows={}\nroute_arrow_colour={}\nout_arrow_colour={}\nknob_dot_colour={}\napp_line_colour={}\napp_level_colour={}\n", self.shape.key(), shown(self.value), shown(self.out_arrows), hex(self.arrows[0]), hex(self.arrows[1]), hex(self.dots), hex(self.apps[0]), hex(self.apps[1]));
-        out += &format!("knob_size={}\ndetail_opacity={}\n", self.size, self.detail_back);
-        for (key, own) in FILL_KEYS.iter().chain(&LOGO_KEYS).chain(&TAPE_KEYS).chain(&KIND_KEYS).chain(&DETAIL_KEYS).zip(self.fills.into_iter().chain(self.logo).chain(self.tape).chain(self.outlines).chain(self.texts).chain(self.on).chain(self.detail)) {
+        out += &format!("knob_size={}\ndetail_opacity={}\nlimit_opacity={}\npad_lines={}\npad_line_opacity={}\npad_line_colour={}\nfader_track={}\nline_widths={}\n", self.size, self.detail_back, self.limit_back, shown(self.pad_lines), self.pad_solid, hex(self.pad_line), self.track.key(), self.widths.map(|w| w.to_string()).join(","));
+        for (key, own) in FILL_KEYS.iter().chain(&LOGO_KEYS).chain(&TAPE_KEYS).chain(&KIND_KEYS).chain(&DETAIL_KEYS).chain(&LIMIT_KEYS).zip(self.fills.into_iter().chain(self.logo).chain(self.tape).chain(self.outlines).chain(self.texts).chain(self.on).chain(self.detail).chain(self.limit)) {
             out += &format!("{key}={}\n", hex(own));
         }
         out
@@ -181,7 +233,9 @@ impl Look {
             24..=30 => &mut self.outlines[n - 24],
             31..=37 => &mut self.texts[n - 31],
             38 | 39 => &mut self.on[n - 38],
-            _ => &mut self.detail[(n - 40).min(6)],
+            40..=46 => &mut self.detail[n - 40],
+            47 | 48 => &mut self.limit[n - 47],
+            _ => &mut self.pad_line,
         }
     }
 
@@ -192,6 +246,11 @@ impl Look {
             SHAPE => self.shape = Shape::ALL.get(n).copied().unwrap_or_default(),
             SIZE => self.size = (value as i32).clamp(SIZES.0, SIZES.1) as u8,
             DETAIL_BACK => self.detail_back = value.clamp(0, 100) as u8,
+            LIMIT_BACK => self.limit_back = value.clamp(0, 100) as u8,
+            PAD_SOLID => self.pad_solid = value.clamp(0, 100) as u8,
+            PAD_LINES => self.pad_lines = !self.pad_lines,
+            a if (LINE_FIRST..LINE_FIRST + PLACES).contains(&a) => self.widths[a - LINE_FIRST] = width(value as i32),
+            TRACK => self.track = Track::ALL.get(n).copied().unwrap_or_default(),
             VALUE => self.value = !self.value,
             OUT_ARROWS => self.out_arrows = !self.out_arrows,
             ARROW_RESET => *self.colour_mut(n) = None,
@@ -203,6 +262,67 @@ impl Look {
 
 fn colour(hex: &str) -> Option<u32> {
     u32::from_str_radix(hex, 16).ok().filter(|c| *c <= 0xFF_FFFF)
+}
+
+/// The track of a fader, which its knob runs along.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Track {
+    #[default]
+    Cylinder,
+    Rectangle,
+    /// Slightly rounded corners.
+    Rounded,
+    /// Cut corners.
+    Cut,
+    /// Round at the top, straight at the bottom.
+    Dome,
+    /// One line in the middle, down to the caption.
+    Line,
+}
+
+impl Track {
+    pub const ALL: [Track; 6] = [Track::Cylinder, Track::Rectangle, Track::Rounded, Track::Cut, Track::Dome, Track::Line];
+
+    fn key(self) -> &'static str {
+        ["cylinder", "rectangle", "rounded", "cut", "dome", "line"][self as usize]
+    }
+
+    pub fn name(self) -> &'static str {
+        ["Cylinder", "Rectangle", "Rounded", "Cut", "Dome", "Line"][self as usize]
+    }
+
+    /// Draws it, filled, or as an outline `line` wide.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(self, g: &Gfx, x: f32, y: f32, w: f32, h: f32, line: Option<f32>, hex: u32) {
+        let half = w / 2.0;
+        let round = |r: f32| match line {
+            Some(sw) => g.rr_o(x, y, w, h, r, sw, hex, 1.0),
+            None => g.rr(x, y, w, h, r, hex, 1.0),
+        };
+        match self {
+            Track::Cylinder => round(half),
+            Track::Rectangle => round(0.0),
+            Track::Rounded => round(half * 0.4),
+            Track::Cut => {
+                let c = half * 0.6;
+                let corners = [(x + c, y), (x + w - c, y), (x + w, y + c), (x + w, y + h - c), (x + w - c, y + h), (x + c, y + h), (x, y + h - c), (x, y + c)];
+                match line {
+                    Some(sw) => g.poly_o(&corners, sw, hex, 1.0),
+                    None => g.poly(&corners, hex, 1.0),
+                }
+            }
+            Track::Dome => {
+                g.clip(x - 4.0, y - 4.0, w + 8.0, half + 4.0);
+                round(half);
+                g.unclip();
+                g.clip(x - 4.0, y + half, w + 8.0, h - half + 4.0);
+                round(0.0);
+                g.unclip();
+            }
+            Track::Line if line.is_some() => g.line_o(x + half, y, x + half, y + h, 2.0, hex, 1.0),
+            Track::Line => g.line(x + half, y, x + half, y + h, 4.0, hex, 1.0),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -240,15 +360,10 @@ impl Shape {
             Shape::Rectangle => pick((19.0, 10.0), (17.0, 9.0)),
             Shape::Square => pick((20.0, 20.0), (17.0, 17.0)),
             Shape::Capsule => pick((23.0, 11.0), (20.0, 10.0)),
-            Shape::Diamond => pick((18.0, 18.0), (16.0, 16.0)),
+            Shape::Diamond => pick((21.0, 21.0), (18.0, 18.0)),
             Shape::Hexagon => (r, r * 0.866),
             Shape::Line => pick((22.0, 4.0), (19.0, 3.5)),
         }
-    }
-
-    /// The width of its ring.
-    fn ring(self) -> f32 {
-        if self == Shape::Line { 2.0 } else { 3.0 }
     }
 
     /// The outline `inset` units inside the knob's edge.
@@ -286,7 +401,7 @@ impl Shape {
     /// Gives the gap's top and height for a knob at `ky`.
     fn tag(self, ky: f32, r: f32, s: f32) -> Option<(f32, f32)> {
         let h = if r > 22.0 { 13.0 } else { 12.0 };
-        matches!(self, Shape::Diamond | Shape::Line).then(|| (ky - self.half(r).1 * s - 0.5 - h, h))
+        (self == Shape::Line).then(|| (ky - self.half(r).1 * s - 0.5 - h, h))
     }
 }
 
@@ -345,13 +460,19 @@ fn veil(ink: u32) -> (u32, f32) {
     (if black { 0x000000 } else { 0xFFFFFF }, a)
 }
 
+/// The largest size of the value whose corners stay inside a diamond of half width `hw`.
+fn in_diamond(label: &str, hw: f32) -> f32 {
+    let wide: f32 = label.chars().map(|c| if matches!(c, '.' | '-') { 0.31 } else if c == 'B' { 0.72 } else { 0.58 }).sum();
+    (hw / (wide / 2.0 + 0.36)).max(5.0)
+}
+
 /// A fader's knob at (cx, ky): `r` = radius of the round one, `ring` = the colour of its ring. `picture`
 /// draws the user's picture into an outline, and is false when there is none.
-pub fn knob(g: &Gfx, cx: f32, ky: f32, r: f32, v: f32, ring: u32, picture: impl Fn(&Outline) -> bool) {
+pub fn knob(g: &Gfx, cx: f32, ky: f32, r: f32, v: f32, picture: impl Fn(&Outline) -> bool) {
     let look = g.knob_look();
     let shape = look.shape;
     let big = r > 22.0;
-    let sw = shape.ring();
+    let sw = crate::draw::LINE;
     // The value grows and shrinks with the knob, as far as it can still be read.
     let grown = look.factor(r).clamp(0.75, 1.25);
     // Over a background picture the disc is left out: only the ring and the value remain.
@@ -379,6 +500,7 @@ pub fn knob(g: &Gfx, cx: f32, ky: f32, r: f32, v: f32, ring: u32, picture: impl 
     let label = if v.abs() < 0.05 { "0dB".to_string() } else { format!("{v:.1}") };
     let size = if big { 12.0 } else { 11.0 } * if look.tag(ky, r).is_some() { 1.0 } else { grown };
     let tag = look.tag(ky, r);
+    let size = if shape == Shape::Diamond { size.min(in_diamond(&label, look.outline(cx, ky, r, sw).hw)) } else { size };
     if pictured && look.value && tag.is_none() {
         // A veil behind the number. It ends under the ring.
         let (hex, a) = veil(g.own_text(0xFFFFFF));
@@ -386,7 +508,7 @@ pub fn knob(g: &Gfx, cx: f32, ky: f32, r: f32, v: f32, ring: u32, picture: impl 
         let (w, h) = ((6.0 + size * 0.5 * label.len() as f32).min(inner.hw * 2.0), size.min(inner.hh * 2.0));
         plate(g, cx - w / 2.0, ky - h / 2.0, w, h, hex, a);
     }
-    g.shape_o(&look.outline(cx, ky, r, sw / 2.0), sw, ring, 1.0);
+    g.in_fader(|ring| g.shape_o(&look.outline(cx, ky, r, sw / 2.0), sw, ring, 1.0));
     if pictured && !look.value {
         return;
     }
@@ -415,7 +537,7 @@ mod tests {
     #[test]
     fn settings_come_back_as_they_were_written() {
         for shape in Shape::ALL {
-            let look = Look { shape, size: 80, value: false, arrows: [Some(0x12AB00), None], dots: Some(0x00FF7F), apps: [None, Some(0xC0FFEE)], fills: [Some(1), None, Some(0xFFFFFF), None, Some(0), Some(0x102030), None, Some(2), None], logo: [None, Some(3), Some(4), Some(5)], tape: [Some(6), None, Some(7), None, None, Some(8)], outlines: [Some(3), None, None, Some(4), None, None, Some(5)], texts: [None, Some(6), None, None, None, Some(7), None], on: [None, Some(8)], detail: [Some(9), None, None, Some(10), None, None, Some(11)], detail_back: 35, out_arrows: false };
+            let look = Look { shape, size: 80, value: false, arrows: [Some(0x12AB00), None], dots: Some(0x00FF7F), apps: [None, Some(0xC0FFEE)], fills: [Some(1), None, Some(0xFFFFFF), None, Some(0), Some(0x102030), None, Some(2), None], logo: [None, Some(3), Some(4), Some(5)], tape: [Some(6), None, Some(7), None, None, Some(8)], outlines: [Some(3), None, None, Some(4), None, None, Some(5)], texts: [None, Some(6), None, None, None, Some(7), None], on: [None, Some(8)], detail: [Some(9), None, None, Some(10), None, None, Some(11)], detail_back: 35, limit: [None, Some(12)], limit_back: 70, widths: [0, 3, 0, 0, 25, 0, 0, 60, 0, 0, 0, 0, 0, 9], track: Track::Dome, pad_line: Some(13), pad_solid: 45, pad_lines: false, out_arrows: false };
             let mut back = Look::default();
             for line in look.lines().lines() {
                 let (key, value) = line.split_once('=').unwrap();

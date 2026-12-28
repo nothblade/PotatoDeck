@@ -218,6 +218,17 @@ pub fn group_of(kind: &Kind) -> Option<usize> {
     })
 }
 
+/// The place whose thickness the outlines of this kind of control have (see `Look::widths`).
+pub fn place_of(kind: &Kind) -> Option<usize> {
+    match kind {
+        Kind::Fader { .. } => Some(crate::knobs::PLACE_FADERS),
+        Kind::Pad { .. } => Some(crate::knobs::PLACE_PADS),
+        Kind::Surround { .. } => Some(crate::knobs::PLACE_SURROUND),
+        Kind::Action { .. } => Some(crate::knobs::PLACE_TAPE),
+        _ => group_of(kind),
+    }
+}
+
 /// What colour `n` of the settings window changes on the deck.
 pub fn colour(widgets: &[Widget], n: usize) -> Vec<Area> {
     match n {
@@ -248,6 +259,8 @@ pub fn colour(widgets: &[Widget], n: usize) -> Vec<Area> {
         138 => group(widgets, 3),
         139 => group(widgets, 5),
         140..=146 => popups(),
+        147 | 148 => meters(),
+        149 => those(widgets, |w| matches!(w.kind, Kind::Pad { .. })),
         // All outlines, all text.
         _ => vec![(2.0, 2.0, W - 4.0, H - 4.0)],
     }
@@ -273,6 +286,7 @@ pub fn of_page(widgets: &[Widget], place: usize, tab: usize) -> Vec<Area> {
             page::CASSETTE => vec![CASSETTE],
             page::APPS => APPS.to_vec(),
             page::DETAILS => popups(),
+            page::SURROUND_TAB => those(widgets, |w| matches!(w.kind, Kind::Surround { .. })),
             page::HEADER => vec![(4.0, 2.0, 788.0, 42.0)],
             _ => Vec::new(),
         };
@@ -309,7 +323,7 @@ mod tests {
             let areas = colour(&widgets, n);
             assert!(!areas.is_empty() && inside(&areas), "colour {n}");
         }
-        for tab in (0..page::COMMON).chain([page::DETAILS]) {
+        for tab in (0..page::COMMON).chain([page::DETAILS, page::SURROUND_TAB]) {
             assert!(!of_page(&widgets, page::LOOK, tab).is_empty(), "section {tab}");
         }
         for place in 0..page::COUNT {

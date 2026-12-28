@@ -185,10 +185,10 @@ pub const TOTAL: usize = COUNT + 2;
 /// The five panels are one entry of the list, and so are the five strips: which of the five is picked
 /// with the numbers beside the title.
 /// The list on the left, from top to bottom: the place an entry opens, and for "Colours and lines" its section.
-const LIST: [(usize, usize); 23] = [
+const LIST: [(usize, usize); 24] = [
     (BACKGROUND, 0), (BACKGROUND, 1), (LOOK, COMMON),
     (0, 0), (5, 0), (6, 0), (7, 0), (8, 0), (HANDLES, 0), (KNOBS, 0), (POPUPS, 0),
-    (LOOK, ROUTING), (LOOK, BUTTONS), (LOOK, OUTPUTS), (LOOK, ROUNDS), (LOOK, DETAILS), (LOOK, FADERS), (LOOK, METERS), (LOOK, PANELS), (LOOK, EFFECTS), (LOOK, CASSETTE), (LOOK, APPS), (LOOK, HEADER),
+    (LOOK, ROUTING), (LOOK, BUTTONS), (LOOK, OUTPUTS), (LOOK, ROUNDS), (LOOK, DETAILS), (LOOK, FADERS), (LOOK, METERS), (LOOK, PANELS), (LOOK, SURROUND_TAB), (LOOK, EFFECTS), (LOOK, CASSETTE), (LOOK, APPS), (LOOK, HEADER),
 ];
 
 fn list_rect(n: usize) -> Rc {
@@ -349,24 +349,26 @@ enum Item {
     Colour(usize),
     /// The choice of the knobs' shape.
     Shapes,
+    Tracks,
     Slide(usize),
     Btn(Hit),
 }
 /// The sections of that page: the tab's name, what it holds from top to bottom, and a note below.
-const TABS: [(&str, &[Item], &str); 13] = [
-    ("A1-B3 buttons", &[Item::Colour(108), Item::Colour(124), Item::Colour(131), Item::Colour(14), Item::Colour(100)], "The A1 to B3 buttons of every strip, and beside the cassette."),
-    ("mono, solo, Mute, EQ, modes", &[Item::Colour(110), Item::Colour(125), Item::Colour(132), Item::Colour(17), Item::Colour(16), Item::Colour(15), Item::Colour(18), Item::Colour(19), Item::Colour(20), Item::Colour(21), Item::Colour(22)], "mono, solo, Mute, EQ, SEL, Post, VBAN and the bus mode buttons."),
-    ("HARDWARE OUT buttons", &[Item::Colour(109), Item::Colour(126), Item::Colour(133), Item::Colour(101)], "The A1 to A5 buttons at the top right."),
-    ("Round knobs", &[Item::Colour(106), Item::Colour(127), Item::Colour(134), Item::Colour(138), Item::Colour(102), Item::Colour(107), Item::Colour(128)], "Comp., Gate, Denoiser, the effects, EQUALIZER, FX RET. and External FX Return."),
-    ("Faders", &[Item::Colour(105), Item::Colour(2), Item::Colour(3), Item::Colour(4), Item::Shapes, Item::Slide(8), Item::Btn(Hit::KnobValue)], ""),
-    ("Level meters", &[Item::Colour(5), Item::Colour(6), Item::Colour(7), Item::Colour(8), Item::Colour(9), Item::Slide(1), Item::Slide(2), Item::Slide(6), Item::Btn(Hit::Style)], "Meter background 0 % = no background. Fall speed: how fast a meter drops when the sound stops."),
-    ("Panels and handles", &[Item::Colour(10), Item::Colour(23), Item::Slide(3), Item::Btn(Hit::Toggle(3)), Item::Btn(Hit::Surround(0)), Item::Btn(Hit::Surround(1)), Item::Btn(Hit::Surround(2))], "The small squares of the panels. Hidden handles still work when dragged."),
-    ("Reverb, Delay, Menu", &[Item::Colour(111), Item::Colour(129), Item::Colour(136), Item::Colour(139), Item::Colour(113), Item::Colour(130), Item::Colour(137)], "Menu, settings and the window buttons at the top right."),
-    ("Cassette", &[Item::Colour(118), Item::Colour(119), Item::Colour(120), Item::Colour(121), Item::Colour(122), Item::Colour(123), Item::Colour(12), Item::Btn(Hit::Toggle(1)), Item::Colour(112), Item::Colour(13), Item::Btn(Hit::Toggle(2))], "Hidden cassette buttons still work when clicked."),
-    ("App list", &[Item::Colour(103), Item::Colour(104)], "The programs under the virtual inputs, with their volume."),
+const TABS: [(&str, &[Item], &str); 14] = [
+    ("A1-B3 buttons", &[Item::Colour(108), Item::Colour(124), Item::Colour(131), Item::Colour(14), Item::Colour(100), Item::Slide(12)], "The A1 to B3 buttons of every strip, and beside the cassette."),
+    ("mono, solo, Mute, EQ, modes", &[Item::Colour(110), Item::Colour(125), Item::Colour(132), Item::Colour(17), Item::Colour(16), Item::Colour(15), Item::Colour(18), Item::Colour(19), Item::Colour(20), Item::Colour(21), Item::Colour(22), Item::Slide(13)], "mono, solo, Mute, EQ, SEL, Post, VBAN and the bus mode buttons."),
+    ("HARDWARE OUT buttons", &[Item::Colour(109), Item::Colour(126), Item::Colour(133), Item::Colour(101), Item::Slide(14)], "The A1 to A5 buttons at the top right."),
+    ("Round knobs", &[Item::Colour(106), Item::Colour(127), Item::Colour(134), Item::Colour(138), Item::Colour(102), Item::Colour(107), Item::Colour(128), Item::Slide(15), Item::Slide(16)], "Comp., Gate, Denoiser, the effects, EQUALIZER, FX RET. and External FX Return."),
+    ("Faders", &[Item::Colour(105), Item::Colour(2), Item::Colour(3), Item::Colour(4), Item::Shapes, Item::Tracks, Item::Slide(19), Item::Slide(8), Item::Btn(Hit::KnobValue)], ""),
+    ("Level meters", &[Item::Colour(5), Item::Colour(6), Item::Colour(7), Item::Colour(8), Item::Colour(9), Item::Slide(1), Item::Slide(2), Item::Slide(6), Item::Btn(Hit::Style), Item::Colour(147), Item::Colour(148), Item::Slide(10)], "Meter background 0 % = no background. Fall speed: how fast a meter drops when the sound stops."),
+    ("INTELLIPAN lines, handles", &[Item::Colour(10), Item::Colour(23), Item::Slide(3), Item::Btn(Hit::Toggle(3)), Item::Slide(20), Item::Colour(149), Item::Slide(11), Item::Slide(25)], "Hidden handles still work when dragged."),
+    ("Reverb, Delay, Menu", &[Item::Colour(111), Item::Colour(129), Item::Colour(136), Item::Colour(139), Item::Colour(113), Item::Colour(130), Item::Colour(137), Item::Slide(17), Item::Slide(18)], "Menu, settings and the window buttons at the top right."),
+    ("Cassette", &[Item::Colour(118), Item::Colour(119), Item::Colour(120), Item::Colour(121), Item::Colour(122), Item::Colour(123), Item::Colour(12), Item::Btn(Hit::Toggle(1)), Item::Colour(112), Item::Colour(13), Item::Btn(Hit::Toggle(2)), Item::Slide(21)], "Hidden cassette buttons still work when clicked."),
+    ("App list", &[Item::Colour(103), Item::Colour(104), Item::Slide(22)], "The programs under the virtual inputs, with their volume."),
     ("Header", &[Item::Colour(114), Item::Colour(115), Item::Colour(116), Item::Colour(117), Item::Btn(Hit::Brand(0)), Item::Btn(Hit::Brand(1)), Item::Btn(Hit::Brand(2)), Item::Btn(Hit::Brand(3)), Item::Btn(Hit::Brand(4)), Item::Btn(Hit::Brand(5))], "The pieces of the strip at the top of the deck."),
-    ("All text, outlines, separators", &[Item::Colour(1), Item::Colour(0), Item::Slide(0), Item::Colour(11), Item::Btn(Hit::Toggle(0)), Item::Slide(4), Item::Slide(5)], "For everything that has no colour of its own on its page."),
-    ("Comp., Gate, Denoiser panels", &[Item::Colour(140), Item::Colour(141), Item::Colour(142), Item::Colour(143), Item::Colour(144), Item::Colour(145), Item::Colour(146), Item::Slide(9)], ""),
+    ("All text, outlines, separators", &[Item::Colour(1), Item::Colour(0), Item::Slide(0), Item::Colour(11), Item::Btn(Hit::Toggle(0)), Item::Slide(4), Item::Slide(5)], "For everything that has no colour or line thickness of its own on its page."),
+    ("Comp., Gate, Denoiser panels", &[Item::Colour(140), Item::Colour(141), Item::Colour(142), Item::Colour(143), Item::Colour(144), Item::Colour(145), Item::Colour(146), Item::Slide(23), Item::Slide(9)], ""),
+    ("Front / Rear panels", &[Item::Btn(Hit::Surround(0)), Item::Btn(Hit::Surround(1)), Item::Btn(Hit::Surround(2)), Item::Slide(24)], "The panels of AUX and VAIO3. Colour and size of their handles: \"INTELLIPAN lines, handles\"."),
 ];
 /// Their numbers.
 pub const ROUTING: usize = 0;
@@ -382,6 +384,7 @@ pub const APPS: usize = 9;
 pub const HEADER: usize = 10;
 pub const COMMON: usize = 11;
 pub const DETAILS: usize = 12;
+pub const SURROUND_TAB: usize = 13;
 const ITEMS_Y: f32 = 56.0;
 
 /// The items of a section with the Y of each, and the Y below the last.
@@ -391,17 +394,24 @@ fn tab_layout(tab: usize) -> (Vec<(Item, f32)>, f32) {
     for item in TABS[tab.min(TABS.len() - 1)].1 {
         out.push((*item, y));
         y += match item {
+            // This page has a picture under its items: they stand closer.
+            Item::Colour(_) if tab == FADERS => 40.0,
+            Item::Slide(_) if tab == FADERS => 32.0,
+            Item::Shapes if tab == FADERS => 92.0,
+            Item::Tracks if tab == FADERS => 42.0,
+            Item::Btn(_) if tab == FADERS => 34.0,
             Item::Colour(_) => 44.0,
             Item::Slide(_) => 38.0,
             Item::Btn(_) => 40.0,
-            Item::Shapes => 100.0,
+            Item::Shapes => 94.0,
+            Item::Tracks => 46.0,
         };
     }
     (out, y)
 }
 
 /// The picture box of the handles' section of "Colours and lines": preview and buttons.
-const BOX_Y: f32 = 432.0;
+const BOX_Y: f32 = 464.0;
 const BOX_PREVIEW: Rc = (RX, BOX_Y + 24.0, 170.0, 128.0);
 const BOX_ADD: Rc = (RX + 186.0, BOX_Y + 52.0, 166.0, 30.0);
 const BOX_REMOVE: Rc = (RX + 360.0, BOX_Y + 52.0, 166.0, 30.0);
@@ -422,7 +432,11 @@ fn boxed(tab: usize) -> Option<usize> {
     }
 }
 
-/// The knobs' shapes, side by side; `top`: of their item.
+/// The shapes of the faders' track and of their knobs, side by side; `top`: of their item.
+fn track_rect(k: usize, top: f32) -> Rc {
+    (RX + 88.7 * k as f32, top, 82.7, 36.0)
+}
+
 fn shape_rect(k: usize, top: f32) -> Rc {
     (RX + 76.0 * k as f32, top + 26.0, 70.0, 62.0)
 }
@@ -485,6 +499,7 @@ fn row_switch(n: usize) -> Option<Hit> {
     match n.checked_sub(knobs::COLOUR_FIRST)? {
         0 => Some(Hit::Surround(3)),
         1 => Some(Hit::OutArrows),
+        49 => Some(Hit::PadLines),
         _ => None,
     }
 }
@@ -540,7 +555,12 @@ const BACKGROUND_SLIDES: [Slide; 3] = [
     Slide { name: "Brightness", action: BG_BRIGHT, low: 10, high: 150, default: 100, wheel: 5, style: 0 },
     Slide { name: "Sleep after", action: SLEEP_AFTER, low: 0, high: 60, default: 10, wheel: 1, style: 3 },
 ];
-const LOOK_SLIDES: [Slide; 10] = [
+/// The first of that page's sliders for the thickness of one place's lines.
+const LINE_SLIDES: usize = 12;
+const fn line_slide(name: &'static str, place: usize) -> Slide {
+    Slide { name, action: knobs::LINE_FIRST + place, low: 0, high: knobs::LINE_MOST, default: 0, wheel: 1, style: 4 }
+}
+const LOOK_SLIDES: [Slide; LINE_SLIDES + knobs::PLACES] = [
     Slide { name: "Line thickness", action: LINES, low: 25, high: 200, default: 100, wheel: 5, style: 0 },
     Slide { name: "Meter background", action: METER_OPACITY, low: 0, high: 100, default: 100, wheel: 5, style: 0 },
     Slide { name: "Meter brightness", action: METER_BRIGHT, low: 10, high: 150, default: 100, wheel: 5, style: 0 },
@@ -551,6 +571,22 @@ const LOOK_SLIDES: [Slide; 10] = [
     Slide { name: "Sleep after", action: SLEEP_AFTER, low: 0, high: 60, default: 10, wheel: 1, style: 3 },
     Slide { name: "Knob size", action: knobs::SIZE, low: knobs::SIZES.0, high: knobs::SIZES.1, default: 100, wheel: 5, style: 0 },
     Slide { name: "Background", action: knobs::DETAIL_BACK, low: 0, high: 100, default: 100, wheel: 5, style: 2 },
+    Slide { name: "Limiter area", action: knobs::LIMIT_BACK, low: 0, high: 100, default: knobs::LIMIT_USUAL as i32, wheel: 5, style: 2 },
+    Slide { name: "Opacity of the lines", action: knobs::PAD_SOLID, low: 0, high: 100, default: 100, wheel: 5, style: 2 },
+    line_slide("Line thickness", 0),
+    line_slide("Line thickness", 1),
+    line_slide("Line thickness", 2),
+    line_slide("Thickness: knobs", 3),
+    line_slide("Thickness: FX Return", 4),
+    line_slide("Thickness: Reverb, Delay", 5),
+    line_slide("Thickness: Menu", 6),
+    line_slide("Line thickness", knobs::PLACE_FADERS),
+    line_slide("Thickness: panel frame", knobs::PLACE_PADS),
+    line_slide("Line thickness", knobs::PLACE_TAPE),
+    line_slide("Line thickness", knobs::PLACE_APPS),
+    line_slide("Line thickness", knobs::PLACE_DETAILS),
+    line_slide("Line thickness", knobs::PLACE_SURROUND),
+    line_slide("Thickness of the lines", knobs::PLACE_PAD_LINES),
 ];
 /// Where the value of that page's slider k (1..) is in `Row::extra`.
 fn look_slot(k: usize) -> usize {
@@ -561,6 +597,8 @@ fn look_slot(k: usize) -> usize {
         7 => 33,
         8 => 34,
         9 => 35,
+        10 => 36,
+        11 => 37,
         3 => 17,
         _ => 5 + k,
     }
@@ -622,6 +660,8 @@ enum Hit {
     Shape(usize),
     KnobValue,
     OutArrows,
+    PadLines,
+    Track(usize),
     /// From the handles' (or the faders') section to its picture page, and back.
     Jump,
     /// The picture box of the handles' section: add, remove, previous, next.
@@ -692,7 +732,7 @@ pub struct Row {
     /// Then the three colours of the mode buttons.
     /// Then the colour of the panels' three marks.
     /// Then the meters' fall speed.
-    pub extra: [i32; 36],
+    pub extra: [i32; 38],
     /// Colours and lines only.
     pub knob: knobs::Look,
 }
@@ -700,19 +740,19 @@ pub struct Row {
 impl Row {
     pub fn of(theme: &Theme, i: usize) -> Row {
         let panel = &theme.panels[i];
-        Row { caption: theme.caption(i), note: theme.note(i), opacity: panel.opacity, path: panel.paths.get(panel.current).cloned(), count: panel.paths.len(), fit: theme.fit(i), shape: panel.shape.get(), extra: [-1; 36], knob: theme.knob }
+        Row { caption: theme.caption(i), note: theme.note(i), opacity: panel.opacity, path: panel.paths.get(panel.current).cloned(), count: panel.paths.len(), fit: theme.fit(i), shape: panel.shape.get(), extra: [-1; 38], knob: theme.knob }
     }
 
     /// The main background picture: `fit[0]` is its brightness.
     pub fn background(theme: &Theme) -> Row {
         let path = theme.image().cloned();
-        Row { caption: theme.image_caption(), note: theme.image_note(), opacity: theme.opacity, count: theme.image_count(), path, fit: [theme.bright as i32, theme.sleep_after as i32, 0, 0, -1], shape: 0.0, extra: [-1; 36], knob: theme.knob }
+        Row { caption: theme.image_caption(), note: theme.image_note(), opacity: theme.opacity, count: theme.image_count(), path, fit: [theme.bright as i32, theme.sleep_after as i32, 0, 0, -1], shape: 0.0, extra: [-1; 38], knob: theme.knob }
     }
 
     /// Colours and lines: `fit` = line thickness, outline colour, text colour, fader colour (-1 = none of the user's).
     pub fn look(theme: &Theme) -> Row {
         let colour = |c: Option<u32>| c.map(|c| c as i32).unwrap_or(-1);
-        Row { caption: String::new(), note: "", opacity: 100, path: None, count: 0, fit: [theme.lines as i32, colour(theme.outlines), colour(theme.text), colour(theme.fader), colour(theme.fader_line)], shape: 0.0, extra: [colour(theme.fader_text), colour(theme.meter), colour(theme.meter_back), colour(theme.meter_frame), theme.meter_bars as i32, colour(theme.meter_mid), theme.meter_opacity as i32, theme.meter_bright as i32, colour(theme.meter_top), theme.brand.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>(), colour(theme.handle), colour(theme.sep), colour(theme.tape_edge), colour(theme.tape_btn), theme.shown[0] as i32, theme.shown[1] as i32, theme.shown[2] as i32, theme.handle_size as i32, theme.shown[3] as i32, colour(theme.lit[0]), colour(theme.lit[1]), colour(theme.lit[2]), colour(theme.lit[3]), colour(theme.lit[4]), colour(theme.lit[5]), theme.sep_thick as i32, theme.sep_opacity as i32, theme.surround.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>() + ((theme.arrows as i32) << 3), colour(theme.lit[6]), colour(theme.lit[7]), colour(theme.lit[8]), colour(theme.marks), theme.meter_fall as i32, theme.sleep_after as i32, theme.knob.size as i32, theme.knob.detail_back as i32], knob: theme.knob }
+        Row { caption: String::new(), note: "", opacity: 100, path: None, count: 0, fit: [theme.lines as i32, colour(theme.outlines), colour(theme.text), colour(theme.fader), colour(theme.fader_line)], shape: 0.0, extra: [colour(theme.fader_text), colour(theme.meter), colour(theme.meter_back), colour(theme.meter_frame), theme.meter_bars as i32, colour(theme.meter_mid), theme.meter_opacity as i32, theme.meter_bright as i32, colour(theme.meter_top), theme.brand.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>(), colour(theme.handle), colour(theme.sep), colour(theme.tape_edge), colour(theme.tape_btn), theme.shown[0] as i32, theme.shown[1] as i32, theme.shown[2] as i32, theme.handle_size as i32, theme.shown[3] as i32, colour(theme.lit[0]), colour(theme.lit[1]), colour(theme.lit[2]), colour(theme.lit[3]), colour(theme.lit[4]), colour(theme.lit[5]), theme.sep_thick as i32, theme.sep_opacity as i32, theme.surround.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>() + ((theme.arrows as i32) << 3), colour(theme.lit[6]), colour(theme.lit[7]), colour(theme.lit[8]), colour(theme.marks), theme.meter_fall as i32, theme.sleep_after as i32, theme.knob.size as i32, theme.knob.detail_back as i32, theme.knob.limit_back as i32, theme.knob.pad_solid as i32], knob: theme.knob }
     }
 
     /// Every entry of the window's list.
@@ -1034,6 +1074,8 @@ pub unsafe fn close() {
 fn slider_text(style: u8, value: i32) -> String {
     match style {
         0 => format!("{value} %"),
+        4 if value == 0 => "as all".to_string(),
+        4 => format!("{:.1} px", value as f32 / 10.0),
         3 if value == 0 => "at once".to_string(),
         3 => format!("{value} s"),
         1 if value == 0 => "0".to_string(),
@@ -1102,6 +1144,9 @@ impl State {
         let row = self.row();
         if self.on_layers() {
             return self.layers.rows.get(self.layers.at).map_or(0, |row| [row.opacity as i32, row.size, row.cut.0][k.min(2)]);
+        }
+        if self.selected == LOOK && k >= LINE_SLIDES {
+            return row.knob.widths[k - LINE_SLIDES] as i32;
         }
         if self.selected == LOOK && k > 0 {
             return row.extra[look_slot(k)];
@@ -1233,6 +1278,11 @@ impl State {
                             return Hit::Row(n);
                         }
                     }
+                    Item::Tracks => {
+                        if let Some(k) = (0..knobs::Track::ALL.len()).find(|k| inside(track_rect(*k, top), x, y)) {
+                            return Hit::Track(k);
+                        }
+                    }
                     Item::Shapes => {
                         if let Some(k) = (0..knobs::Shape::ALL.len()).find(|k| inside(shape_rect(*k, top), x, y)) {
                             return Hit::Shape(k);
@@ -1296,6 +1346,10 @@ impl State {
         let selected = self.selected;
         let slot = self.slot(k);
         let row = &mut self.rows[selected];
+        if selected == LOOK && k >= LINE_SLIDES {
+            row.knob.widths[k - LINE_SLIDES] = knobs::width(value);
+            return Act::Send(selected, slide.action, value as isize);
+        }
         if selected == LOOK && k > 0 {
             row.extra[look_slot(k)] = value;
             return Act::Send(selected, slide.action, value as isize);
@@ -1358,6 +1412,7 @@ impl State {
             }
             Hit::Entry(i) => entry(LABELS[i.min(COUNT - 1)], (i, 0)),
             Hit::Row(n) | Hit::Change(n) | Hit::Dropper(n) | Hit::ResetOne(n) => Some(aim::Aim { name: look_name(n).0.to_string(), areas: aim::colour(w, n), page, spot: Some(n), ..Default::default() }),
+            Hit::PadLines => here("Lines inside INTELLIPAN", aim::colour(w, 149)),
             Hit::OutArrows => here("Arrows, HARDWARE OUT", aim::colour(w, 101)),
             Hit::Surround(3) => here("Arrows on A1-B3", aim::colour(w, 100)),
             Hit::Toggle(0) => here("Separator lines", aim::colour(w, 11)),
@@ -1425,9 +1480,11 @@ impl State {
                     let (now, (action, start)) = (look_colour(self.row(), n), look_set(n));
                     Act::ColourDialog(place, action, if now >= 0 { now as u32 } else { start })
                 }
+                Hit::Track(k) => Act::Send(place, knobs::TRACK, k as isize),
                 Hit::Shape(k) => Act::Send(place, knobs::SHAPE, k as isize),
                 Hit::KnobValue => Act::Send(place, knobs::VALUE, 0),
                 Hit::OutArrows => Act::Send(place, knobs::OUT_ARROWS, 0),
+                Hit::PadLines => Act::Send(place, knobs::PAD_LINES, 0),
                 Hit::Dropper(n) => Act::Pick(place, look_set(n).0),
                 Hit::ResetOne(n) => {
                     let (action, value) = look_reset(n);
@@ -1801,7 +1858,7 @@ impl State {
             self.button(g, JUMP_BTN, "Colours and background of these panels...", Hit::Jump, true);
         }
         if self.selected < 5 {
-            self.button(g, PANEL_JUMP, "Colour, size, show / hide of the handles...", Hit::Jump, true);
+            self.button(g, PANEL_JUMP, "Lines inside the panels, handles...", Hit::Jump, true);
             g.text("One picture per view of the panel", RX, 584.0, RW, 18.0, 12.0, BOLD, TITLE, LEFT);
             g.text("Add up to three: 1 = Position (3D Panel), 2 = Voice (Color Panel), 3 = Modulation (Fx Panel).", RX, 604.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             g.text("A right click on the panel changes its view, and the picture with it. A single picture stays on all three.", RX, 620.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
@@ -1842,12 +1899,27 @@ impl State {
                     self.button(g, colour_change(top), "Change...", Hit::Change(n), true);
                     self.button(g, colour_reset(top), "Reset", Hit::ResetOne(n), colour >= 0);
                     if let Some(hit) = row_switch(n) {
-                        let on = if hit == Hit::OutArrows { self.row().knob.out_arrows } else { extra[27] >> 3 & 1 == 1 };
+                        let on = match hit {
+                            Hit::OutArrows => self.row().knob.out_arrows,
+                            Hit::PadLines => self.row().knob.pad_lines,
+                            _ => extra[27] >> 3 & 1 == 1,
+                        };
                         self.button(g, colour_switch(top), if on { "Shown" } else { "Hidden" }, hit, true);
                     }
                 }
+                Item::Tracks => {
+                    for (k, track) in knobs::Track::ALL.into_iter().enumerate() {
+                        let (x, y, w, h) = track_rect(k, top);
+                        let (on, over) = (self.row().knob.track == track, self.hover == Hit::Track(k));
+                        g.rr(x, y, w, h, 7.0, if on { 0x1F3A2E } else if over { HOVER } else { CARD }, 1.0);
+                        g.rr_o(x, y, w, h, 7.0, if on { 1.4 } else { 1.0 }, if on { GREEN } else if over { HOVER_LINE } else { RING }, 1.0);
+                        let ink = if on || over { 0xFFFFFF } else { TEXT };
+                        track.draw(g, x + 8.0, y + 5.0, 11.0, h - 10.0, Some(1.3), ink);
+                        g.text(track.name(), x + 23.0, y, w - 24.0, h, 11.0, 0, ink, LEFT);
+                    }
+                }
                 Item::Shapes => {
-                    g.text("Shape of the knob", RX, top + 2.0, RW, 20.0, 12.0, BOLD, TITLE, LEFT);
+                    g.text("Shape of the knob, and of the fader under it", RX, top + 2.0, RW, 20.0, 12.0, BOLD, TITLE, LEFT);
                     for (k, shape) in knobs::Shape::ALL.into_iter().enumerate() {
                         let (x, y, w, h) = shape_rect(k, top);
                         let (on, over) = (self.row().knob.shape == shape, self.hover == Hit::Shape(k));

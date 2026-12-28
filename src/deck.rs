@@ -521,7 +521,7 @@ impl App {
 
     /// What is at the point, and the page of the settings window that changes it.
     fn settings_for(&self, x: f32, y: f32) -> aim::Aim {
-        use panelwin::{APPS, BACKGROUND, BUTTONS, CASSETTE, COMMON, DETAILS, EFFECTS, FADERS, HEADER, LOOK, METERS, OUTPUTS, PANELS, ROUNDS, ROUTING};
+        use panelwin::{APPS, BACKGROUND, BUTTONS, CASSETTE, COMMON, DETAILS, EFFECTS, FADERS, HEADER, LOOK, METERS, OUTPUTS, PANELS, ROUNDS, ROUTING, SURROUND_TAB};
         let found = |name: &str, area: Option<aim::Area>, page: (usize, usize), spot: Option<usize>| aim::Aim { name: name.to_string(), areas: area.into_iter().collect(), page, spot, on_deck: false };
         if self.theme.layers.on {
             return found("Free pictures", None, (BACKGROUND, 1), None);
@@ -549,7 +549,7 @@ impl App {
             let look = |name: &str, tab: usize, spot: usize| found(name, area, (LOOK, tab), Some(spot));
             return match &wd.kind {
                 Kind::Pad { strip, .. } => found("INTELLIPAN panel", area, (*strip, 0), None),
-                Kind::Surround { .. } => look("Front / Rear panel", PANELS, 10),
+                Kind::Surround { .. } => found("Front / Rear panel", area, (LOOK, SURROUND_TAB), None),
                 Kind::Fader { .. } => look("Fader", FADERS, 2),
                 Kind::Limit { .. } => found("Level meter", area, (LOOK, METERS), None),
                 Kind::Toggle { label, style: Tog::Bus, .. } => look(&format!("{label} button"), ROUTING, 108),
@@ -1156,13 +1156,17 @@ impl App {
         }
         // Before the apps: their texts and the lamps' letters go out in one group.
         self.draw_lamps(g);
+        g.place(Some(knobs::PLACE_APPS));
         self.apps.draw(g);
+        g.place(None);
         g.texts();
         self.draw_meters(g);
         self.draw_limits(g);
+        g.place(Some(knobs::PLACE_DETAILS));
         self.details.draw(g, &self.theme, || {
             self.draw_pictures(g);
         });
+        g.place(None);
         g.texts();
         // The frame of the picture being arranged keeps its own look, as the cassette does.
         if self.theme.layers.on {
@@ -1452,6 +1456,7 @@ impl App {
         let was = g.see_through(false);
         g.tints(None, None);
         g.thickness(1.0);
+        g.place(Some(knobs::PLACE_TAPE));
         self.recorder.draw(g, self.val_named("Recorder.play") > 0.5, self.val_named("Recorder.record") > 0.5, !was, self.theme.shown[1].then(|| self.theme.tape_edge.unwrap_or(0x8A96A2)));
         g.see_through(was);
         g.tints(self.theme.outlines, self.theme.text);
@@ -1466,10 +1471,6 @@ impl App {
             g.text("R", c + 17.0, 425.0, 13.0, 15.0, 11.0, CT, 0x5B7A96, CENTER);
             g.text("D", c + 17.0, 470.0, 13.0, 15.0, 11.0, CT, 0x5B7A96, CENTER);
             g.text_sx(BUS_NAMES[bus], BUS_METER_X[bus] + 2.0, 588.0, 24.0, 16.0, 14.0, 0, DIM, LEFT, 0.82);
-            // The name the user gave the bus.
-            if !self.bus_label[bus].is_empty() {
-                g.text(&self.bus_label[bus], c - 29.0, 576.0, 59.0, 12.0, 9.5, CT, 0xC8D2DA, CENTER);
-            }
             if bus > 0 {
                 let x = (BUS_X[bus - 1] + c) / 2.0 + if bus == 5 { 2.0 } else { 1.0 };
                 g.sep_line(x, 310.0, 1.0, 23.0, 0x4D6377);
@@ -1505,6 +1506,12 @@ impl App {
         }
     }
 
+    /// The user's name of the channel whose fader has this parameter ("" = none).
+    fn fader_name(&self, param: usize) -> &str {
+        let strip = self.strip_of(param).and_then(|k| self.strip_label.get(k));
+        strip.or_else(|| self.bus_of(param).and_then(|k| self.bus_label.get(k))).map_or("", |name| name.as_str())
+    }
+
     /// The controls, of each the part `which` picks by its place in `widgets`.
     fn draw_widgets(&self, g: &Gfx, pictured: &Pictured, which: impl Fn(usize) -> Part) {
         let playing = self.val_named("Recorder.play") > 0.5;
@@ -1518,7 +1525,7 @@ impl App {
             self.kind_look(g, &wd.kind);
             match &wd.kind {
                 Kind::Knob { min, max, def, style } => knob(g, wd, v, *min, *max, *def, *style),
-                Kind::Fader { zero_y, px_db, r, half } => fader(g, wd, v, *zero_y, *px_db, *r, *half, part, |o| self.theme.draw_knob(g, o)),
+                Kind::Fader { zero_y, px_db, r, half } => fader(g, wd, v, *zero_y, *px_db, *r, *half, self.fader_name(wd.param), part, |o| self.theme.draw_knob(g, o)),
                 Kind::Toggle { style: Tog::Bus, color, .. } if self.route_values && self.layer_of.contains_key(&wd.param) => {
                     route_value(g, wd, v, self.val(self.layer_of[&wd.param]), *color)
                 }
@@ -1551,6 +1558,7 @@ impl App {
             }
         }
         g.tints(self.theme.outlines, self.theme.text);
+        g.place(None);
         g.lit(self.theme.lit);
     }
 
@@ -1559,6 +1567,7 @@ impl App {
         let (theme, group) = (&self.theme, aim::group_of(kind));
         let own = |colours: &[Option<u32>; 7]| group.and_then(|n| colours[n]);
         g.tints(own(&theme.knob.outlines).or(theme.outlines), own(&theme.knob.texts).or(theme.text));
+        g.place(aim::place_of(kind));
         let mut lit = theme.lit;
         lit[0] = match group {
             Some(3 | 4) => theme.knob.on[0],
@@ -1573,7 +1582,7 @@ impl App {
         self.params.names.iter().position(|n| n.to_bytes() == name.as_bytes()).map_or(0.0, |i| self.params.vals[i])
     }
 
-    /// The limit line of every meter whose limiter is set.
+    /// Every meter whose limiter is set: a line at the limit, the coloured area above it, and the value there.
     fn draw_limits(&self, g: &Gfx) {
         for wd in &self.widgets {
             let Kind::Limit { strip, top, h } = wd.kind else { continue };
@@ -1584,8 +1593,40 @@ impl App {
                 continue;
             }
             let second = self.strip_of(wd.param).or(bus.filter(|b| *b < 5).map(|b| 8 + b)).is_some_and(|i| self.limit_type[i]);
-            let y = meter_y(strip, top, h, v).clamp(wd.y + 1.0, wd.y + wd.h - 3.0);
-            g.fill(wd.x + 1.0, y, wd.w - 2.0, 2.0, if second { GREEN } else { YELLOW }, 1.0);
+            // Only inside the meter's two columns: how far in and how wide they are (see `strip_meter` and `thin_meter`).
+            let narrow = wd.w < 25.0;
+            let (columns, column, inset) = match (narrow, self.theme.meter_bars) {
+                (false, _) => ([7.0, 21.0], 11.0, 8.0),
+                (true, true) => ([3.0, 9.0], 5.0, 4.0),
+                (true, false) => ([1.0, 9.0], 7.0, 3.0),
+            };
+            let from = wd.y + inset;
+            let y = meter_y(strip, top, h, v).clamp(from, wd.y + wd.h - 3.0);
+            let ([area, ink], solid) = (self.theme.knob.limit, self.theme.knob.limit_back as f32 / 100.0);
+            let (x, w) = (wd.x + 1.0, wd.w - 2.0);
+            g.in_own(area, if second { GREEN } else { YELLOW }, |c| {
+                for at in columns {
+                    if solid > 0.0 {
+                        g.fill(wd.x + at, from, column, y - from, c, solid);
+                    }
+                    g.fill(wd.x + at, y, column, 2.0, c, 1.0);
+                }
+            });
+            // "Lim" and the value in the area; the value alone, or that below the line, where it is low.
+            let room = y - from;
+            let (size, step) = if narrow { (8.5, 9.0) } else { (12.0, 13.0) };
+            let whole = narrow || (v - v.round()).abs() < 0.05;
+            let value = if whole { format!("{:.0}", v.round() + 0.0) } else { format!("{v:.1}") };
+            let line = |s: &str, y: f32| g.in_own(ink.or(self.theme.text), 0xF2E28A, |c| g.text(s, x - 4.0, y, w + 8.0, step + 2.0, size, CT, c, CENTER));
+            if room >= step * 2.0 + 3.0 {
+                let top = from + (room - step * 2.0) / 2.0 - 1.0;
+                line("Lim", top);
+                line(&value, top + step);
+            } else if room >= step + 1.0 {
+                line(&value, from + (room - step) / 2.0 - 1.0);
+            } else {
+                line(&value, y + 2.0);
+            }
         }
     }
 
@@ -2758,7 +2799,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                                 app.theme.surround[part] = !app.theme.surround[part];
                             }
                         }
-                        (panelwin::LOOK, n) if n == knobs::SIZE || (knobs::SHAPE..=knobs::OUT_ARROWS).contains(&n) || (knobs::ARROW_FIRST..=knobs::DETAIL_BACK).contains(&n) => app.theme.knob.change(n, value),
+                        (panelwin::LOOK, n) if n == knobs::SIZE || (knobs::SHAPE..=knobs::OUT_ARROWS).contains(&n) || (knobs::ARROW_FIRST..=knobs::TRACK).contains(&n) || (knobs::LINE_FIRST..knobs::LINE_FIRST + knobs::PLACES).contains(&n) => app.theme.knob.change(n, value),
                         (panelwin::LOOK, panelwin::MARKS) => app.theme.marks = Some(value as u32 & 0xFF_FFFF),
                         (panelwin::LOOK, panelwin::SEP_THICK) => app.theme.sep_thick = value.clamp(10, 400) as u16,
                         (_, panelwin::SLEEP_AFTER) => app.theme.sleep_after = value.clamp(0, 60) as u16,
@@ -2831,7 +2872,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                         app.theme.save();
                     }
                     // Not while a slider is dragged: it already shows the value.
-                    if !matches!(action, 0 | panelwin::BG_BRIGHT | panelwin::LINES | panelwin::METER_OPACITY | panelwin::METER_BRIGHT | panelwin::HANDLE_SIZE | panelwin::SEP_THICK | panelwin::SEP_OPACITY | panelwin::METER_FALL | panelwin::SLEEP_AFTER | knobs::SIZE | knobs::DETAIL_BACK) {
+                    if !(knobs::LINE_FIRST..knobs::LINE_FIRST + knobs::PLACES).contains(&action) && !matches!(action, 0 | panelwin::BG_BRIGHT | panelwin::LINES | panelwin::METER_OPACITY | panelwin::METER_BRIGHT | panelwin::HANDLE_SIZE | panelwin::SEP_THICK | panelwin::SEP_OPACITY | panelwin::METER_FALL | panelwin::SLEEP_AFTER | knobs::SIZE | knobs::DETAIL_BACK | knobs::LIMIT_BACK | knobs::PAD_SOLID) {
                         let row = if panel == panelwin::BACKGROUND { panelwin::Row::background(&app.theme) } else { panelwin::Row::look(&app.theme) };
                         panelwin::set_row(panel, row);
                     }
