@@ -14,9 +14,9 @@ Software; you need your own installed copy.
 
 ## Video
 
-[![PotatoDeck with different backgrounds, colours and fader shapes](docs/preview.webp)](docs/potatodeck-en.mp4)
+[![PotatoDeck with different backgrounds, colours and fader shapes](docs/preview.webp)](https://github.com/nothblade/PotatoDeck/raw/main/docs/potatodeck-en.mp4)
 
-Watch the video (79 seconds): [English](docs/potatodeck-en.mp4) - [العربية](docs/potatodeck-ar.mp4)
+Download the video (79 seconds, 9.5 MB): [English](https://github.com/nothblade/PotatoDeck/raw/main/docs/potatodeck-en.mp4) - [العربية](https://github.com/nothblade/PotatoDeck/raw/main/docs/potatodeck-ar.mp4)
 
 ## How it works
 
