@@ -260,6 +260,7 @@ pub fn colour(widgets: &[Widget], n: usize) -> Vec<Area> {
         139 => group(widgets, 5),
         140..=146 => popups(),
         147 | 148 | 150 => meters(),
+        151 | 152 => those(widgets, |w| w.h < 20.0 && matches!(w.kind, Kind::Toggle { label: "EQ", .. })),
         149 => those(widgets, |w| matches!(w.kind, Kind::Pad { .. })),
         // All outlines, all text.
         _ => vec![(2.0, 2.0, W - 4.0, H - 4.0)],

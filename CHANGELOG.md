@@ -10,6 +10,7 @@ New
   the free pictures and the pictures of every place.
 - The main background picture can be moved and resized, and the colour under it can be changed.
 - The edge around the bars of the level meters has its own colour, opacity and brightness, and can be hidden.
+- The small EQ button over an INTELLIPAN panel has its own colours for its letters and outline.
 
 Fixed
 - The colours of the level's middle and top part, the meter brightness and the opacity of the meter

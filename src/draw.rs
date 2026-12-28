@@ -1170,10 +1170,12 @@ pub fn toggle(g: &Gfx, wd: &Widget, v: f32, label: &str, style: Tog, color: u32)
             let c = if on { color } else { DIM };
             let round = if tiny { 4.0 } else { 7.0 };
             g.inside(Inside::Button, |hex| g.rr(x + 0.5, y + 0.5, w - 1.0, h - 1.0, round, hex, 1.0));
+            // The small EQ button has two colours of its own while it is on.
+            let [letters, line] = if on && tiny && label == "EQ" { g.knob_look().eq } else { [None; 2] };
             if on && tiny {
-                g.rr(x, y, w, h, 4.0, color, 0.14);
+                g.in_own(line, color, |c| g.rr(x, y, w, h, 4.0, c, 0.14));
             }
-            g.rr_o(x, y, w, h, if tiny { 4.0 } else { 7.0 }, if on { 1.5 } else { 1.0 }, c, 1.0);
+            g.in_own(line, c, |c| g.rr_o(x, y, w, h, if tiny { 4.0 } else { 7.0 }, if on { 1.5 } else { 1.0 }, c, 1.0));
             if label == "mono" && state == 2 {
                 crossover(g, x, y, w, h, c);
                 return;
@@ -1193,7 +1195,7 @@ pub fn toggle(g: &Gfx, wd: &Widget, v: f32, label: &str, style: Tog, color: u32)
                 _ => 13.0,
             };
             let bold = label == "K" || tiny;
-            g.text(text, x, y, w, h, size, if bold { BOLD } else { 0 }, c, CENTER);
+            g.in_own(letters, c, |c| g.text(text, x, y, w, h, size, if bold { BOLD } else { 0 }, c, CENTER));
         }
         Tog::Post => {
             let c = if on { color } else { DIM };

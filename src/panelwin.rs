@@ -372,7 +372,7 @@ enum Item {
 /// The sections of that page: the tab's name, what it holds from top to bottom, and a note below.
 const TABS: [(&str, &[Item], &str); 14] = [
     ("A1-B3 buttons", &[Item::Colour(108), Item::Colour(124), Item::Colour(131), Item::Colour(14), Item::Colour(100), Item::Slide(12)], "The A1 to B3 buttons of every strip, and beside the cassette."),
-    ("mono, solo, Mute, EQ, modes", &[Item::Colour(110), Item::Colour(125), Item::Colour(132), Item::Colour(17), Item::Colour(16), Item::Colour(15), Item::Colour(18), Item::Colour(19), Item::Colour(20), Item::Colour(21), Item::Colour(22), Item::Slide(13)], "mono, solo, Mute, EQ, SEL, Post, VBAN and the bus mode buttons."),
+    ("mono, solo, Mute, EQ, modes", &[Item::Colour(110), Item::Colour(125), Item::Colour(132), Item::Colour(151), Item::Colour(152), Item::Colour(17), Item::Colour(16), Item::Colour(15), Item::Colour(18), Item::Colour(19), Item::Colour(20), Item::Colour(21), Item::Colour(22), Item::Slide(13)], ""),
     ("HARDWARE OUT buttons", &[Item::Colour(109), Item::Colour(126), Item::Colour(133), Item::Colour(101), Item::Slide(14)], "The A1 to A5 buttons at the top right."),
     ("Round knobs", &[Item::Colour(106), Item::Colour(127), Item::Colour(134), Item::Colour(138), Item::Colour(102), Item::Colour(107), Item::Colour(128), Item::Slide(15), Item::Slide(16)], "Comp., Gate, Denoiser, the effects, EQUALIZER, FX RET. and External FX Return."),
     ("Faders", &[Item::Colour(105), Item::Colour(2), Item::Colour(3), Item::Colour(4), Item::Shapes, Item::Tracks, Item::Slide(19), Item::Slide(8), Item::Btn(Hit::KnobValue)], ""),
@@ -411,8 +411,8 @@ fn tab_layout(tab: usize) -> (Vec<(Item, f32)>, f32) {
         out.push((*item, y));
         y += match item {
             // These pages hold much: their items stand closer.
-            Item::Colour(_) if tab == FADERS || tab == METERS => 40.0,
-            Item::Slide(_) if tab == FADERS || tab == METERS => 32.0,
+            Item::Colour(_) if tab == FADERS || tab == METERS || tab == BUTTONS => 40.0,
+            Item::Slide(_) if tab == FADERS || tab == METERS || tab == BUTTONS => 32.0,
             Item::Shapes if tab == FADERS => 92.0,
             Item::Tracks if tab == FADERS => 42.0,
             Item::Btn(_) if tab == FADERS || tab == METERS => 34.0,

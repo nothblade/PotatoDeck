@@ -55,13 +55,15 @@ pub struct Look {
     pub meter_edged: bool,
     /// How solid it is (0 to 100 percent) and its brightness (10 to 150).
     pub edge_look: [u8; 2],
+    /// The small EQ button over an INTELLIPAN panel while it is on: its letters, its outline (None = as mono).
+    pub eq: [Option<u32>; 2],
     /// The arrows of the HARDWARE OUT buttons are drawn. (Those of the routing buttons: `Theme::arrows`.)
     pub out_arrows: bool,
 }
 
 impl Default for Look {
     fn default() -> Look {
-        Look { shape: Shape::Circle, size: 100, value: true, arrows: [None; 2], dots: None, apps: [None; 2], fills: [None; 9], logo: [None; 4], tape: [None; 6], outlines: [None; 7], texts: [None; 7], on: [None; 2], detail: [None; 7], detail_back: 100, limit: [None; 2], limit_back: LIMIT_USUAL, widths: [0; PLACES], track: Track::Cylinder, pad_line: None, pad_solid: 100, pad_lines: true, meter_edge: None, meter_edged: true, edge_look: [100; 2], out_arrows: true }
+        Look { shape: Shape::Circle, size: 100, value: true, arrows: [None; 2], dots: None, apps: [None; 2], fills: [None; 9], logo: [None; 4], tape: [None; 6], outlines: [None; 7], texts: [None; 7], on: [None; 2], detail: [None; 7], detail_back: 100, limit: [None; 2], limit_back: LIMIT_USUAL, widths: [0; PLACES], track: Track::Cylinder, pad_line: None, pad_solid: 100, pad_lines: true, meter_edge: None, meter_edged: true, edge_look: [100; 2], eq: [None; 2], out_arrows: true }
     }
 }
 
@@ -110,9 +112,10 @@ pub const OUT_ARROWS: usize = 122;
 /// the order of `Inside`), + 14 to + 17 (the header, see `Look::logo`),
 /// + 18 to + 23 (the cassette, see `Look::tape`), + 24 to + 30 and + 31 to + 37 (outlines and texts of each
 /// kind of control), + 38 and + 39 (what is on, see `Look::on`), + 40 to + 46 (see `Look::detail`),
-/// + 47 and + 48 (see `Look::limit`), + 49 (see `Look::pad_line`), + 50 (see `Look::meter_edge`), lparam = 0xRRGGBB.
+/// + 47 and + 48 (see `Look::limit`), + 49 (see `Look::pad_line`), + 50 (see `Look::meter_edge`),
+/// + 51 and + 52 (see `Look::eq`), lparam = 0xRRGGBB.
 pub const ARROW_FIRST: usize = 160;
-/// One of these colours back to Voicemeeter's: lparam = 0 to 50.
+/// One of these colours back to Voicemeeter's: lparam = 0 to 52.
 pub const ARROW_RESET: usize = 220;
 /// How solid the background of the Comp., Gate and Denoiser panels is: lparam = 0..100.
 pub const DETAIL_BACK: usize = 221;
@@ -147,21 +150,22 @@ pub fn width(tenths: i32) -> u8 {
     if tenths <= 0 { 0 } else { tenths.clamp(3, LINE_MOST) as u8 }
 }
 
-/// These colours count as numbers 100 to 150 among the colours of the settings window.
+/// These colours count as numbers 100 to 152 among the colours of the settings window.
 pub const COLOUR_FIRST: usize = 100;
 /// Their names there, and what they are without a colour of the user's.
-pub const COLOURS: [(&str, &str); 51] = [("Arrows on A1-B3", "as the button"), ("Arrows, HARDWARE OUT", "Voicemeeter's own"), ("Dots inside the round knobs", "Voicemeeter's own"), ("App list: lines under the names", "Voicemeeter's own"), ("App list: sound level", "green"), ("Inside the fader knobs", "Voicemeeter's own"), ("Inside the round knobs", "Voicemeeter's own"), ("Inside the External FX Return knobs", "Voicemeeter's own"), ("Inside the A1-B3 buttons", "Voicemeeter's own"), ("Inside A1-A5, HARDWARE OUT", "Voicemeeter's own"), ("Inside the other buttons", "Voicemeeter's own"), ("Inside Reverb and Delay", "Voicemeeter's own"), ("Inside the cassette buttons", "Voicemeeter's own"), ("Inside Menu and settings", "Voicemeeter's own"), ("Logo: the box of VOICE", "Voicemeeter's own"), ("Logo: the word VOICE", "Voicemeeter's own"), ("Logo: the word MEETER", "Voicemeeter's own"), ("The word Potato", "Voicemeeter's own"), ("Cassette: the label", "Voicemeeter's own"), ("Cassette: writing on the label", "Voicemeeter's own"), ("Cassette: the body", "Voicemeeter's own"), ("Cassette: the lower part", "Voicemeeter's own"), ("Cassette: tape and clock", "Voicemeeter's own"), ("Cassette: the wheels", "Voicemeeter's own"),
+pub const COLOURS: [(&str, &str); 53] = [("Arrows on A1-B3", "as the button"), ("Arrows, HARDWARE OUT", "Voicemeeter's own"), ("Dots inside the round knobs", "Voicemeeter's own"), ("App list: lines under the names", "Voicemeeter's own"), ("App list: sound level", "green"), ("Inside the fader knobs", "Voicemeeter's own"), ("Inside the round knobs", "Voicemeeter's own"), ("Inside the External FX Return knobs", "Voicemeeter's own"), ("Inside the A1-B3 buttons", "Voicemeeter's own"), ("Inside A1-A5, HARDWARE OUT", "Voicemeeter's own"), ("Inside the other buttons", "Voicemeeter's own"), ("Inside Reverb and Delay", "Voicemeeter's own"), ("Inside the cassette buttons", "Voicemeeter's own"), ("Inside Menu and settings", "Voicemeeter's own"), ("Logo: the box of VOICE", "Voicemeeter's own"), ("Logo: the word VOICE", "Voicemeeter's own"), ("Logo: the word MEETER", "Voicemeeter's own"), ("The word Potato", "Voicemeeter's own"), ("Cassette: the label", "Voicemeeter's own"), ("Cassette: writing on the label", "Voicemeeter's own"), ("Cassette: the body", "Voicemeeter's own"), ("Cassette: the lower part", "Voicemeeter's own"), ("Cassette: tape and clock", "Voicemeeter's own"), ("Cassette: the wheels", "Voicemeeter's own"),
     ("A1-B3: outline", "as all outlines"), ("These buttons: outline", "as all outlines"), ("HARDWARE OUT: outline", "as all outlines"), ("Round knobs: outline", "as all outlines"), ("External FX Return: outline", "as all outlines"), ("Reverb, Delay: outline", "as all outlines"), ("Menu, settings: outline", "as all outlines"),
     ("A1-B3: text", "as all text"), ("These buttons: text", "as all text"), ("HARDWARE OUT: text", "as all text"), ("Round knobs: number", "as all text"), ("External FX Return: text", "as all text"), ("Reverb, Delay: text", "as all text"), ("Menu, settings: text", "as all text"),
     ("Round knobs: when turned up", "as A1-B3 when on"), ("Reverb, Delay: when on", "as A1-B3 when on"),
     ("Panels: background", "dark blue"), ("Panels: text and numbers", "fits the background"), ("Panels: outlines", "as all outlines"), ("Panels: lines", "dark"), ("Panels: lines, lit part", "as A1-B3 when on"), ("Panels: slider marks", "light grey"), ("Panels: buttons when on", "as A1-B3 when on"),
     ("Limiter: area and line", "yellow"), ("Limiter: number", "as all text"),
-    ("Lines inside INTELLIPAN", "as all outlines"), ("Edge around the bars", "as the meters' background")];
+    ("Lines inside INTELLIPAN", "as all outlines"), ("Edge around the bars", "as the meters' background"),
+    ("Small EQ: letters when on", "as mono, Post, VBAN"), ("Small EQ: outline when on", "as mono, Post, VBAN")];
 const D: u32 = crate::draw::DIM;
 const T: u32 = 0xFFFFFF;
 const ON: u32 = crate::layout::GREEN;
 /// The colour their dialog starts with when none is set.
-pub const COLOUR_START: [u32; 51] = [crate::draw::DIM, 0xB8C4CE, 0xD0D6DC, 0x6F8CA0, 0x24A731, 0x6F7D89, 0x2C3D4D, 0x2C3D4D, 0x2C3D4D, 0x3C5267, 0x2C3D4D, 0x22303C, 0x11222C, 0x2C3D4D, 0xFF4628, 0xF4F0F0, 0xCCCDD1, 0xD9B278, 0xDCDCC8, 0x111111, 0x57616C, 0x57616C, 0x545454, 0xCAE0F6, D, D, D, D, D, D, D, T, T, T, T, T, T, T, ON, ON, 0x22303D, 0xE6ECF0, D, 0x0E161D, ON, 0xC8D2DA, ON, crate::layout::YELLOW, 0xF2E28A, 0x38454E, 0x101010];
+pub const COLOUR_START: [u32; 53] = [crate::draw::DIM, 0xB8C4CE, 0xD0D6DC, 0x6F8CA0, 0x24A731, 0x6F7D89, 0x2C3D4D, 0x2C3D4D, 0x2C3D4D, 0x3C5267, 0x2C3D4D, 0x22303C, 0x11222C, 0x2C3D4D, 0xFF4628, 0xF4F0F0, 0xCCCDD1, 0xD9B278, 0xDCDCC8, 0x111111, 0x57616C, 0x57616C, 0x545454, 0xCAE0F6, D, D, D, D, D, D, D, T, T, T, T, T, T, T, ON, ON, 0x22303D, 0xE6ECF0, D, 0x0E161D, ON, 0xC8D2DA, ON, crate::layout::YELLOW, 0xF2E28A, 0x38454E, 0x101010, 0x68E6F8, 0x68E6F8];
 
 impl Look {
     /// One line of the settings file. False when it is not about any of this.
@@ -179,6 +183,8 @@ impl Look {
             "meter_edge" => self.meter_edged = value != "hidden",
             "meter_edge_opacity" => self.edge_look[0] = value.parse().unwrap_or(100).min(100),
             "meter_edge_bright" => self.edge_look[1] = value.parse().unwrap_or(100).clamp(10, 150),
+            "small_eq_text" => self.eq[0] = colour(value),
+            "small_eq_outline" => self.eq[1] = colour(value),
             "meter_edge_colour" => self.meter_edge = colour(value),
             "line_widths" => {
                 for (own, text) in self.widths.iter_mut().zip(value.split(',')) {
@@ -205,7 +211,7 @@ impl Look {
         let shown = |on: bool| if on { "shown" } else { "hidden" };
         let mut out = format!("knob_shape={}\nknob_value={}\nout_arrows={}\nroute_arrow_colour={}\nout_arrow_colour={}\nknob_dot_colour={}\napp_line_colour={}\napp_level_colour={}\n", self.shape.key(), shown(self.value), shown(self.out_arrows), hex(self.arrows[0]), hex(self.arrows[1]), hex(self.dots), hex(self.apps[0]), hex(self.apps[1]));
         out += &format!("knob_size={}\ndetail_opacity={}\nlimit_opacity={}\npad_lines={}\npad_line_opacity={}\npad_line_colour={}\nfader_track={}\nline_widths={}\n", self.size, self.detail_back, self.limit_back, shown(self.pad_lines), self.pad_solid, hex(self.pad_line), self.track.key(), self.widths.map(|w| w.to_string()).join(","));
-        out += &format!("meter_edge={}\nmeter_edge_colour={}\nmeter_edge_opacity={}\nmeter_edge_bright={}\n", shown(self.meter_edged), hex(self.meter_edge), self.edge_look[0], self.edge_look[1]);
+        out += &format!("meter_edge={}\nmeter_edge_colour={}\nmeter_edge_opacity={}\nmeter_edge_bright={}\nsmall_eq_text={}\nsmall_eq_outline={}\n", shown(self.meter_edged), hex(self.meter_edge), self.edge_look[0], self.edge_look[1], hex(self.eq[0]), hex(self.eq[1]));
         for (key, own) in FILL_KEYS.iter().chain(&LOGO_KEYS).chain(&TAPE_KEYS).chain(&KIND_KEYS).chain(&DETAIL_KEYS).chain(&LIMIT_KEYS).zip(self.fills.into_iter().chain(self.logo).chain(self.tape).chain(self.outlines).chain(self.texts).chain(self.on).chain(self.detail).chain(self.limit)) {
             out += &format!("{key}={}\n", hex(own));
         }
@@ -251,7 +257,8 @@ impl Look {
             40..=46 => &mut self.detail[n - 40],
             47 | 48 => &mut self.limit[n - 47],
             49 => &mut self.pad_line,
-            _ => &mut self.meter_edge,
+            50 => &mut self.meter_edge,
+            _ => &mut self.eq[n.min(52) - 51],
         }
     }
 
@@ -556,7 +563,7 @@ mod tests {
     #[test]
     fn settings_come_back_as_they_were_written() {
         for shape in Shape::ALL {
-            let look = Look { shape, size: 80, value: false, arrows: [Some(0x12AB00), None], dots: Some(0x00FF7F), apps: [None, Some(0xC0FFEE)], fills: [Some(1), None, Some(0xFFFFFF), None, Some(0), Some(0x102030), None, Some(2), None], logo: [None, Some(3), Some(4), Some(5)], tape: [Some(6), None, Some(7), None, None, Some(8)], outlines: [Some(3), None, None, Some(4), None, None, Some(5)], texts: [None, Some(6), None, None, None, Some(7), None], on: [None, Some(8)], detail: [Some(9), None, None, Some(10), None, None, Some(11)], detail_back: 35, limit: [None, Some(12)], limit_back: 70, widths: [0, 3, 0, 0, 25, 0, 0, 60, 0, 0, 0, 0, 0, 9], track: Track::Dome, meter_edge: Some(14), meter_edged: false, edge_look: [30, 140], pad_line: Some(13), pad_solid: 45, pad_lines: false, out_arrows: false };
+            let look = Look { shape, size: 80, value: false, arrows: [Some(0x12AB00), None], dots: Some(0x00FF7F), apps: [None, Some(0xC0FFEE)], fills: [Some(1), None, Some(0xFFFFFF), None, Some(0), Some(0x102030), None, Some(2), None], logo: [None, Some(3), Some(4), Some(5)], tape: [Some(6), None, Some(7), None, None, Some(8)], outlines: [Some(3), None, None, Some(4), None, None, Some(5)], texts: [None, Some(6), None, None, None, Some(7), None], on: [None, Some(8)], detail: [Some(9), None, None, Some(10), None, None, Some(11)], detail_back: 35, limit: [None, Some(12)], limit_back: 70, widths: [0, 3, 0, 0, 25, 0, 0, 60, 0, 0, 0, 0, 0, 9], track: Track::Dome, meter_edge: Some(14), meter_edged: false, edge_look: [30, 140], eq: [Some(15), None], pad_line: Some(13), pad_solid: 45, pad_lines: false, out_arrows: false };
             let mut back = Look::default();
             for line in look.lines().lines() {
                 let (key, value) = line.split_once('=').unwrap();

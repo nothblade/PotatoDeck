@@ -556,6 +556,7 @@ impl App {
                 Kind::Toggle { label, style: Tog::Box, .. } => look(label, EFFECTS, 111),
                 Kind::Toggle { label, color, .. } => {
                     let spot = match *color {
+                        _ if *label == "EQ" && wd.h < 20.0 => 151,
                         RED => 15,
                         YELLOW => 16,
                         BLUE => 18,
