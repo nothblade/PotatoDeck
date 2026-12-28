@@ -50,8 +50,36 @@ pub const MAX_WIDTH: i32 = 3290;
 
 /// Of a picture in its place: x, y, size, how much background is cut away (0 = none .. 100), and the
 /// background's colour (0xRRGGBB, or -1 = the colour of the picture's top left corner).
-pub type FitOf = [i32; 5];
-const DEFAULT_FIT: FitOf = [0, 0, 100, 0, -1];
+/// Then its brightness (10 to 150 percent) and its opacity (0 = invisible, 100 = solid).
+pub type FitOf = [i32; 7];
+const DEFAULT_FIT: FitOf = [0, 0, 100, 0, -1, 100, 100];
+
+/// What follows a picture's path in the settings file: numbers separated by *. Older files end after the
+/// colour: those pictures get `bright` and `opacity`.
+fn read_fit<'a>(parts: impl Iterator<Item = &'a str>, bright: i32, opacity: i32) -> FitOf {
+    let mut fit = DEFAULT_FIT;
+    (fit[5], fit[6]) = (bright, opacity);
+    for (slot, part) in fit.iter_mut().zip(parts) {
+        *slot = part.trim().parse().unwrap_or(*slot);
+    }
+    (0..fit.len()).for_each(|k| fit[k] = within(k, fit[k]));
+    fit
+}
+
+/// Value `k` of a picture's fit, kept in its limits.
+fn within(k: usize, value: i32) -> i32 {
+    match k {
+        0 | 1 => value.clamp(-100, 100),
+        2 => value.clamp(10, 400),
+        3 | 6 => value.clamp(0, 100),
+        5 => value.clamp(10, 150),
+        _ => value.clamp(-1, 0xFF_FFFF),
+    }
+}
+
+fn fit_text(fit: &FitOf) -> String {
+    fit.map(|n| n.to_string()).join("*")
+}
 
 /// A decoded picture: its size and its frames as premultiplied BGRA pixels (one frame, or all the
 /// frames of a moving GIF, each a whole picture), with how long each frame stays, in milliseconds.
@@ -287,8 +315,6 @@ pub struct PanelImage {
     /// in percent (100 = it just fills the place).
     pub fits: Vec<FitOf>,
     pub current: usize,
-    /// 0 = invisible, 100 = solid.
-    pub opacity: u8,
     /// One bitmap per frame of the shown picture, each made when it is first drawn.
     bitmap: RefCell<Vec<Option<ID2D1Bitmap>>>,
     /// The knobs' picture only, which has frames of its own, no larger than a knob needs: the shown picture, while a
@@ -313,7 +339,11 @@ pub struct Theme {
     pub knob: knobs::Look,
     /// The main background pictures; `image_at` is the one shown.
     images: Vec<String>,
+    /// Where each lies, as in a place that is the whole window.
+    image_fits: Vec<FitOf>,
     image_at: usize,
+    /// The user's colour for the deck itself, under every picture. None = Voicemeeter's two.
+    pub base: Option<u32>,
     /// The free pictures, over the background and under the controls.
     pub layers: Layers,
     /// The decoded pictures of these two and of every place but the knobs.
@@ -373,10 +403,6 @@ pub struct Theme {
     pub meter_bright: u8,
     /// Thickness of outlines and lines, in percent of Voicemeeter's.
     pub lines: u8,
-    /// Brightness of the background picture in percent: under 100 darker, over 100 lighter.
-    pub bright: u8,
-    /// How solid the background picture is over the deck's own colour: 0 = invisible, 100 = solid.
-    pub opacity: u8,
     /// Window width in pixels; the height follows from the 1645:770 shape.
     pub width: i32,
     /// A width was read from the settings file (otherwise `width` is only the default).
@@ -428,8 +454,12 @@ fn read_config() -> String {
 
 impl Theme {
     pub fn load() -> Theme {
-        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, opacity: 100, bitmap: RefCell::new(Vec::new()), pixels: RefCell::new(None), pending: RefCell::new(None), refused: Cell::new(0), failed: Cell::new(false), trouble: Cell::new(None), less: Cell::new(1), shape: Cell::new(0.0) }), knob: knobs::Look::default(), lines: 100, bright: 100, opacity: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, images: Vec::new(), image_at: 0, layers: Layers::default(), store: Store::default(), width: W as i32, width_saved: false };
+        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, bitmap: RefCell::new(Vec::new()), pixels: RefCell::new(None), pending: RefCell::new(None), refused: Cell::new(0), failed: Cell::new(false), trouble: Cell::new(None), less: Cell::new(1), shape: Cell::new(0.0) }), knob: knobs::Look::default(), lines: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, images: Vec::new(), image_fits: Vec::new(), base: None, image_at: 0, layers: Layers::default(), store: Store::default(), width: W as i32, width_saved: false };
         let mut image = "";
+        // How the pictures lie: read when the older settings for all of them together are known.
+        let (mut bright, mut opacity) = (100u8, 100u8);
+        let mut image_fits = "";
+        let mut places: [(&str, u8); 16] = [("", 100); 16];
         let text = read_config();
         crate::colours::set_used("");
         for line in text.lines() {
@@ -488,8 +518,10 @@ impl Theme {
                 Some(("fader", c)) => theme.fader = u32::from_str_radix(c.trim(), 16).ok(),
                 Some(("text", c)) => theme.text = u32::from_str_radix(c.trim(), 16).ok(),
                 Some(("lines", n)) => theme.lines = n.trim().parse().unwrap_or(100u8).clamp(10, 250),
-                Some(("image_opacity", n)) => theme.opacity = n.trim().parse().unwrap_or(100u8).min(100),
-                Some(("bright", n)) => theme.bright = n.trim().parse().unwrap_or(100u8).clamp(10, 150),
+                Some(("image_opacity", n)) => opacity = n.trim().parse().unwrap_or(100u8).min(100),
+                Some(("bright", n)) => bright = n.trim().parse().unwrap_or(100u8).clamp(10, 150),
+                Some(("image_fits", list)) => image_fits = list,
+                Some(("back_colour", c)) => theme.base = u32::from_str_radix(c.trim(), 16).ok(),
                 Some(("width", w)) => {
                     theme.width_saved = w.trim().parse::<i32>().is_ok();
                     theme.width = w.trim().parse().unwrap_or(W as i32).clamp(MIN_WIDTH, MAX_WIDTH);
@@ -507,38 +539,33 @@ impl Theme {
                     } else {
                         (rest, 0)
                     };
-                    if let Some(panel) = number.parse::<usize>().ok().filter(|n| (1..=theme.panels.len()).contains(n)).map(|n| &mut theme.panels[n - 1]) {
+                    if let Some(n) = number.parse::<usize>().ok().filter(|n| (1..=theme.panels.len()).contains(n)) {
                         match what {
-                            1 => panel.opacity = value.trim().parse().unwrap_or(100u8).min(100),
-                            2 => panel.current = value.trim().parse().unwrap_or(0),
+                            1 => places[n - 1].1 = value.trim().parse().unwrap_or(100u8).min(100),
+                            2 => theme.panels[n - 1].current = value.trim().parse().unwrap_or(0),
                             // Several pictures are separated by | (which no Windows path contains).
                             // After a picture's path may follow *x*y*size*cut*colour.
-                            _ => {
-                                panel.paths.clear();
-                                panel.fits.clear();
-                                for entry in value.split('|').map(str::trim).filter(|s| !s.is_empty()) {
-                                    let mut parts = entry.split('*');
-                                    panel.paths.push(parts.next().unwrap_or("").trim().to_string());
-                                    let mut fit = DEFAULT_FIT;
-                                    for (slot, part) in fit.iter_mut().zip(parts) {
-                                        *slot = part.trim().parse().unwrap_or(*slot);
-                                    }
-                                    fit[0] = fit[0].clamp(-100, 100);
-                                    fit[1] = fit[1].clamp(-100, 100);
-                                    fit[2] = fit[2].clamp(10, 400);
-                                    fit[3] = fit[3].clamp(0, 100);
-                                    fit[4] = fit[4].clamp(-1, 0xFF_FFFF);
-                                    panel.fits.push(fit);
-                                }
-                            }
+                            _ => places[n - 1].0 = value,
                         }
                     }
                 }
                 _ => {}
             }
         }
+        // Older files had one opacity for the meters' background and the edge around it.
+        if !text.lines().any(|line| line.starts_with("meter_edge_opacity=")) {
+            theme.knob.edge_look[0] = theme.meter_opacity;
+        }
         theme.image_at = place_in(&mut theme.images, image);
-        for panel in &mut theme.panels {
+        theme.image_fits = image_fits.split('|').filter(|s| !s.trim().is_empty()).map(|s| read_fit(s.split('*'), bright as i32, opacity as i32)).collect();
+        theme.image_fits.resize(theme.images.len(), read_fit(std::iter::empty(), bright as i32, opacity as i32));
+        for (panel, (list, opacity)) in theme.panels.iter_mut().zip(places) {
+            // Several pictures are separated by | (which no Windows path contains).
+            for entry in list.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+                let mut parts = entry.split('*');
+                panel.paths.push(parts.next().unwrap_or("").trim().to_string());
+                panel.fits.push(read_fit(parts, 100, opacity as i32));
+            }
             if panel.current >= panel.paths.len() {
                 panel.current = 0;
             }
@@ -589,7 +616,7 @@ impl Theme {
         }
         if let Some(path) = config_path() {
             let hex = |c: Option<u32>| c.map(|c| format!("{c:06X}")).unwrap_or_default();
-            let mut text = format!("width={}\nimage={}\noutlines={}\ntext={}\nlines={}\nbright={}\nimage_opacity={}\nfader={}\nfader_line={}\nmeter={}\nmeter_back={}\nfader_text={}\nmeter_frame={}\nmeter_style={}\nmeter_mid={}\nmeter_opacity={}\nmeter_bright={}\nmeter_top={}\nheader_names={}\nhandle={}\nlines_colour={}\ntape_edge={}\ntape_buttons={}\nshow_lines={}\nshow_tape_edge={}\nshow_tape_buttons={}\nshow_handles={}\nhandle_size={}\n", self.width, self.image().map_or("", |s| s.as_str()), hex(self.outlines), hex(self.text), self.lines, self.bright, self.opacity, hex(self.fader), hex(self.fader_line), hex(self.meter), hex(self.meter_back), hex(self.fader_text), hex(self.meter_frame), if self.meter_bars { "bars" } else { "cells" }, hex(self.meter_mid), self.meter_opacity, self.meter_bright, hex(self.meter_top), if self.brand.iter().any(|b| *b) { "shown" } else { "hidden" }, hex(self.handle), hex(self.sep), hex(self.tape_edge), hex(self.tape_btn), if self.shown[0] { "yes" } else { "no" }, if self.shown[1] { "yes" } else { "no" }, if self.shown[2] { "yes" } else { "no" }, if self.shown[3] { "yes" } else { "no" }, self.handle_size);
+            let mut text = format!("width={}\nimage={}\noutlines={}\ntext={}\nlines={}\nbright={}\nimage_opacity={}\nfader={}\nfader_line={}\nmeter={}\nmeter_back={}\nfader_text={}\nmeter_frame={}\nmeter_style={}\nmeter_mid={}\nmeter_opacity={}\nmeter_bright={}\nmeter_top={}\nheader_names={}\nhandle={}\nlines_colour={}\ntape_edge={}\ntape_buttons={}\nshow_lines={}\nshow_tape_edge={}\nshow_tape_buttons={}\nshow_handles={}\nhandle_size={}\n", self.width, self.image().map_or("", |s| s.as_str()), hex(self.outlines), hex(self.text), self.lines, self.image_fit()[5], self.image_fit()[6], hex(self.fader), hex(self.fader_line), hex(self.meter), hex(self.meter_back), hex(self.fader_text), hex(self.meter_frame), if self.meter_bars { "bars" } else { "cells" }, hex(self.meter_mid), self.meter_opacity, self.meter_bright, hex(self.meter_top), if self.brand.iter().any(|b| *b) { "shown" } else { "hidden" }, hex(self.handle), hex(self.sep), hex(self.tape_edge), hex(self.tape_btn), if self.shown[0] { "yes" } else { "no" }, if self.shown[1] { "yes" } else { "no" }, if self.shown[2] { "yes" } else { "no" }, if self.shown[3] { "yes" } else { "no" }, self.handle_size);
             text += &format!("header_parts={}\n", self.brand.iter().map(|b| if *b { '1' } else { '0' }).collect::<String>());
             text += &format!("surround_parts={}\n", self.surround.iter().map(|b| if *b { '1' } else { '0' }).collect::<String>());
             text += &format!("panel_marks={}\nsettings_size={}\n", hex(self.marks), crate::panelwin::percent());
@@ -603,11 +630,12 @@ impl Theme {
             }
             text += &self.knob.lines();
             // The one shown is `image`, which older editions know too.
-            text += &format!("images={}\nlayers={}\n", self.images.join("|"), self.layers.text());
+            let fits: Vec<String> = self.image_fits.iter().map(fit_text).collect();
+            text += &format!("images={}\nimage_fits={}\nlayers={}\nback_colour={}\n", self.images.join("|"), fits.join("|"), self.layers.text(), hex(self.base));
             for (i, panel) in self.panels.iter().enumerate() {
                 let key = if i == KNOBS { KNOB_KEY.to_string() } else { format!("panel{}", i + 1) };
-                let pictures: Vec<String> = panel.paths.iter().zip(&panel.fits).map(|(p, f)| format!("{p}*{}*{}*{}*{}*{}", f[0], f[1], f[2], f[3], f[4])).collect();
-                text += &format!("{key}={}\n{key}_opacity={}\n{key}_current={}\n", pictures.join("|"), panel.opacity, panel.current);
+                let pictures: Vec<String> = panel.paths.iter().zip(&panel.fits).map(|(p, f)| format!("{p}*{}", fit_text(f))).collect();
+                text += &format!("{key}={}\n{key}_opacity={}\n{key}_current={}\n", pictures.join("|"), self.fit(i)[6], panel.current);
             }
             write_config(&path, &text);
         }
@@ -643,6 +671,7 @@ impl Theme {
     /// Adds a background picture and shows it.
     pub fn add_image(&mut self, path: String) {
         self.image_at = place_in(&mut self.images, &path);
+        self.image_fits.resize(self.images.len(), DEFAULT_FIT);
         self.pictures_changed();
     }
 
@@ -650,6 +679,7 @@ impl Theme {
     pub fn remove_image(&mut self) {
         if self.image_at < self.images.len() {
             self.images.remove(self.image_at);
+            self.image_fits.remove(self.image_at);
             self.image_at = self.image_at.saturating_sub(1);
         }
         self.pictures_changed();
@@ -662,6 +692,24 @@ impl Theme {
             self.image_at = (self.image_at + if forward { 1 } else { n - 1 }) % n;
             self.pictures_changed();
         }
+    }
+
+    /// How the background picture shown lies.
+    pub fn image_fit(&self) -> FitOf {
+        self.image_fits.get(self.image_at).copied().unwrap_or(DEFAULT_FIT)
+    }
+
+    /// The same as `set_fit` for the background picture shown.
+    pub fn set_image_fit(&mut self, which: Option<usize>, value: i32) {
+        let Some(fit) = self.image_fits.get_mut(self.image_at) else { return };
+        let before = *fit;
+        set_in(fit, which, value);
+        if before[3..5] != fit[3..5] {
+            if let Some(path) = self.images.get(self.image_at) {
+                self.store.forget(path);
+            }
+        }
+        self.save();
     }
 
     /// How much of the chosen free picture's background is removed, or its colour.
@@ -779,22 +827,16 @@ impl Theme {
         panel.fits.get(panel.current).copied().unwrap_or(DEFAULT_FIT)
     }
 
-    /// Sets x (0), y (1), size (2), background cut (3) or background colour (4) of the picture shown in
-    /// place `i`; `None` puts position and size back.
+    /// Sets x (0), y (1), size (2), background cut (3), background colour (4), brightness (5) or opacity (6)
+    /// of the picture shown in place `i`; `None` puts position and size back.
     pub fn set_fit(&mut self, i: usize, which: Option<usize>, value: i32) {
         let panel = &mut self.panels[i];
         let current = panel.current;
         if let Some(fit) = panel.fits.get_mut(current) {
             let before = *fit;
-            match which {
-                Some(k) if k < 2 => fit[k] = value.clamp(-100, 100),
-                Some(2) => fit[2] = value.clamp(10, 400),
-                Some(3) => fit[3] = value.clamp(0, 100),
-                Some(_) => fit[4] = value.clamp(-1, 0xFF_FFFF),
-                None => fit[..3].copy_from_slice(&DEFAULT_FIT[..3]),
-            }
-            // The background cut is part of the bitmap: make it anew.
-            if before[3..] != fit[3..] {
+            set_in(fit, which, value);
+            // The background cut is part of the bitmap, and in the knobs the brightness: make it anew.
+            if before[3..5] != fit[3..5] || (i == KNOBS && before[5] != fit[5]) {
                 panel.bitmap.borrow_mut().clear();
                 panel.failed.set(false);
             }
@@ -857,7 +899,7 @@ impl Theme {
     /// The knobs' picture is a moving GIF: the knobs are then drawn on every frame.
     pub fn knob_moves(&self) -> bool {
         let panel = &self.panels[KNOBS];
-        !panel.failed.get() && panel.opacity > 0 && panel.pixels.borrow().as_ref().is_some_and(|p| p.frames.len() > 1)
+        !panel.failed.get() && self.fit(KNOBS)[6] > 0 && panel.pixels.borrow().as_ref().is_some_and(|p| p.frames.len() > 1)
     }
 
     pub fn draw_panel(&self, g: &Gfx, i: usize, x: f32, y: f32, w: f32, h: f32, round: f32) -> bool {
@@ -904,14 +946,15 @@ impl Theme {
             panel.shape.set(w / h);
         }
         let Some(path) = panel.paths.get(panel.current) else { return false };
+        let fit = panel.fits.get(panel.current).copied().unwrap_or(DEFAULT_FIT);
+        let (bright, alpha) = (fit[5], fit[6] as f32 / 100.0);
         // An invisible picture in a knob is none: the knob then shows its value.
-        if panel.failed.get() || (cut.is_some() && panel.opacity == 0) {
+        if panel.failed.get() || (cut.is_some() && fit[6] == 0) {
             return false;
         }
-        let fit = panel.fits.get(panel.current).copied().unwrap_or(DEFAULT_FIT);
         let (x, y, w, h, fit, round) = if grow {
             let s = fit[2] as f32 / 100.0;
-            (x + w / 2.0 - w * s / 2.0, y + h / 2.0 - h * s / 2.0, w * s, h * s, [0, 0, 100, fit[3], fit[4]], round * s)
+            (x + w / 2.0 - w * s / 2.0, y + h / 2.0 - h * s / 2.0, w * s, h * s, [0, 0, 100, fit[3], fit[4], fit[5], fit[6]], round * s)
         } else {
             (x, y, w, h, fit, round)
         };
@@ -946,7 +989,7 @@ impl Theme {
                 bitmaps.resize(frames.frames.len(), None);
             }
             if bitmaps[shown].is_none() {
-                match Self::frame_bitmap(g, frames, shown, fit[3], fit[4], panel.less.get()) {
+                match Self::frame_bitmap(g, frames, shown, fit[3], fit[4], panel.less.get(), if cut.is_some() { bright } else { 100 }) {
                     Ok(bitmap) => bitmaps[shown] = Some(bitmap),
                     Err(_) => {
                         panel.failed.set(true);
@@ -966,14 +1009,14 @@ impl Theme {
             let (cx, cy) = (x + w / 2.0 + w * fit[0] as f32 / 100.0, y + h / 2.0 + h * fit[1] as f32 / 100.0);
             let dest = D2D_RECT_F { left: cx - dw / 2.0, top: cy - dh / 2.0, right: cx + dw / 2.0, bottom: cy + dh / 2.0 };
             if let Some(outline) = cut {
-                g.picture_in(outline, bitmap, [frames.frames[shown].as_ptr() as u64, (fit[3] as u64) << 32 | fit[4] as u32 as u64], &dest, panel.opacity as f32 / 100.0);
+                g.picture_in(outline, bitmap, [frames.frames[shown].as_ptr() as u64, (fit[3] as u64) << 32 | fit[4] as u32 as u64 ^ (bright as u64) << 48], &dest, alpha);
                 return true;
             }
             let rounded = round > 0.0 && g.clip_round(x, y, w, h, round);
             if !rounded {
                 g.clip(x, y, w, h);
             }
-            g.picture(bitmap, [frames.frames[shown].as_ptr() as u64, (fit[3] as u64) << 32 | fit[4] as u32 as u64], &dest, panel.opacity as f32 / 100.0, None);
+            g.picture_lit(bitmap, [frames.frames[shown].as_ptr() as u64, (fit[3] as u64) << 32 | fit[4] as u32 as u64], &dest, alpha, bright);
             if rounded {
                 g.unclip_round();
             } else {
@@ -984,8 +1027,8 @@ impl Theme {
     }
 
     /// One frame of the picture as a bitmap, with `cut` percent of its background (colour `key`) made see-through.
-    /// `less`: made this many times smaller.
-    unsafe fn frame_bitmap(g: &Gfx, frames: &Frames, shown: usize, cut: i32, key: i32, less: u32) -> Result<ID2D1Bitmap> {
+    /// `less`: made this many times smaller. `bright`: in this brightness (percent).
+    unsafe fn frame_bitmap(g: &Gfx, frames: &Frames, shown: usize, cut: i32, key: i32, less: u32, bright: i32) -> Result<ID2D1Bitmap> {
         let (w, h) = (&frames.w, &frames.h);
         let Some(source) = frames.frames.get(shown) else { return Err(windows::core::Error::empty()) };
         let cut_copy;
@@ -1004,6 +1047,11 @@ impl Theme {
         } else {
             (w, h, pixels)
         };
+        if bright != 100 {
+            let mut lit = copy_of(pixels)?;
+            brighten(&mut lit, bright);
+            return bitmap_of(g, *w, *h, &lit);
+        }
         bitmap_of(g, *w, *h, pixels)
     }
 
@@ -1012,41 +1060,45 @@ impl Theme {
         self.layers.draw(g, &self.store)
     }
 
-    /// Draws the picture over the whole window, cropped (not stretched) to the window's shape.
-    /// False when there is no picture, so the caller paints the plain background.
+    /// Draws the background picture. At 100 % it just fills the window; it is moved and resized from there.
+    /// False when there is none.
     pub fn draw(&self, g: &Gfx) -> bool {
         let Some(path) = self.image() else { return false };
+        let fit = self.image_fit();
+        let picture = self.store.get(path);
+        let Some((pw, ph)) = picture.ready() else { return false };
+        if pw < 1.0 || ph < 1.0 {
+            return false;
+        }
+        let k = (W / pw).max(H / ph) * fit[2] as f32 / 100.0;
+        let (w, h) = (pw * k, ph * k);
         // A moving GIF shows the frame whose time it is.
-        let Some((bitmap, id)) = self.store.get(path).bitmap(g, None, (0, -1)) else { return false };
-        unsafe {
-            let size = bitmap.GetSize();
-            if size.width < 1.0 || size.height < 1.0 {
-                return false;
-            }
-            // The largest centred part of the picture that has the window's shape.
-            let (mut sw, mut sh) = (size.width, size.width * H / W);
-            if sh > size.height {
-                sh = size.height;
-                sw = size.height * W / H;
-            }
-            let (sx, sy) = ((size.width - sw) / 2.0, (size.height - sh) / 2.0);
-            let source = D2D_RECT_F { left: sx, top: sy, right: sx + sw, bottom: sy + sh };
-            let dest = D2D_RECT_F { left: 0.0, top: 0.0, right: W, bottom: H };
-            g.picture(&bitmap, id, &dest, self.opacity as f32 / 100.0, Some(&source));
-        }
-        // Brightness: a black or a white layer over the picture, under everything else.
-        if self.bright != 100 {
-            let was = g.see_through(false);
-            // As strong as the picture is solid, so a faint picture is not buried under the layer.
-            let solid = self.opacity as f32 / 100.0;
-            if self.bright < 100 {
-                g.fill(0.0, 0.0, W, H, 0x000000, (100 - self.bright) as f32 / 100.0 * solid);
-            } else {
-                g.fill(0.0, 0.0, W, H, 0xFFFFFF, (self.bright - 100) as f32 / 100.0 * solid);
-            }
-            g.see_through(was);
-        }
+        let Some((bitmap, id)) = picture.bitmap(g, (fit[2] < 100).then(|| w * g.scale()), (fit[3], fit[4])) else { return false };
+        let (cx, cy) = (W / 2.0 + W * fit[0] as f32 / 100.0, H / 2.0 + H * fit[1] as f32 / 100.0);
+        let dest = D2D_RECT_F { left: cx - w / 2.0, top: cy - h / 2.0, right: cx + w / 2.0, bottom: cy + h / 2.0 };
+        g.clip(0.0, 0.0, W, H);
+        g.picture_lit(&bitmap, id, &dest, fit[6] as f32 / 100.0, fit[5]);
+        g.unclip();
         true
+    }
+}
+
+/// Sets one value of a picture's fit; `None` puts position and size back.
+fn set_in(fit: &mut FitOf, which: Option<usize>, value: i32) {
+    match which {
+        Some(k) => fit[k] = within(k, value),
+        None => fit[..3].copy_from_slice(&DEFAULT_FIT[..3]),
+    }
+}
+
+/// The premultiplied pixels in another brightness (10 to 150 percent), as `Gfx::picture_lit` shows it.
+fn brighten(px: &mut [u8], bright: i32) {
+    for p in px.chunks_exact_mut(4) {
+        let a = p[3] as i32;
+        for c in &mut p[..3] {
+            let v = *c as i32;
+            *c = (if bright <= 100 { v * bright / 100 } else { v + (a - v).max(0) * (bright - 100) / 100 }).clamp(0, 255) as u8;
+        }
     }
 }
 
@@ -1373,6 +1425,30 @@ mod tests {
         assert_eq!(shrink(&px, 2, 2, 2).unwrap(), [85; 4]);
         // An odd row and column at the end are left out.
         assert_eq!(shrink(&[7; 3 * 3 * 4], 3, 3, 2).unwrap(), [7; 4]);
+    }
+
+    #[test]
+    fn a_pictures_numbers_come_back() {
+        let fit = [-30, 12, 250, 40, 0xFFFFFF, 55, 80];
+        assert_eq!(read_fit(fit_text(&fit).split('*'), 100, 100), fit);
+        // An older file ends after the colour: brightness and opacity were set for all together.
+        assert_eq!(read_fit("5*6*100*0*-1".split('*'), 38, 70), [5, 6, 100, 0, -1, 38, 70]);
+        assert_eq!(read_fit(std::iter::empty(), 100, 100), DEFAULT_FIT);
+        assert_eq!(read_fit("x*999*1*-4*-9*0*900".split('*'), 100, 100), [0, 100, 10, 0, -1, 10, 100]);
+        // Older versions read the first five and leave the rest alone: their order must stay.
+        assert_eq!(&DEFAULT_FIT[..5], &[0, 0, 100, 0, -1]);
+        let mut moved = fit;
+        set_in(&mut moved, None, 0);
+        assert_eq!(moved, [0, 0, 100, 40, 0xFFFFFF, 55, 80]);
+    }
+
+    #[test]
+    fn brightness_keeps_what_is_see_through() {
+        let mut px = [200, 100, 0, 255, 50, 50, 50, 100, 0, 0, 0, 0];
+        brighten(&mut px, 50);
+        assert_eq!(px, [100, 50, 0, 255, 25, 25, 25, 100, 0, 0, 0, 0]);
+        brighten(&mut px, 150);
+        assert_eq!(px, [177, 152, 127, 255, 62, 62, 62, 100, 0, 0, 0, 0]);
     }
 
     #[test]

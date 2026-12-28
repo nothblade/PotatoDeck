@@ -259,7 +259,7 @@ pub fn colour(widgets: &[Widget], n: usize) -> Vec<Area> {
         138 => group(widgets, 3),
         139 => group(widgets, 5),
         140..=146 => popups(),
-        147 | 148 => meters(),
+        147 | 148 | 150 => meters(),
         149 => those(widgets, |w| matches!(w.kind, Kind::Pad { .. })),
         // All outlines, all text.
         _ => vec![(2.0, 2.0, W - 4.0, H - 4.0)],

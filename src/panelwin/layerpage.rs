@@ -8,8 +8,8 @@ use crate::layers::{name_of, Cut, LIMIT, SIZE_MAX, SIZE_MIN, SIZE_NEW};
 #[derive(Clone)]
 pub struct LayerRow {
     path: String,
-    pub(super) opacity: u8,
-    pub(super) size: i32,
+    /// The sliders' values, but the last one's: opacity, brightness, left / right, up / down, size.
+    pub(super) values: [i32; 5],
     pub(super) cut: Cut,
     shown: bool,
     /// Why it is not shown, or not whole ("" = all is well).
@@ -24,10 +24,20 @@ pub struct LayerRows {
     pub(super) moving: bool,
 }
 
+impl LayerRow {
+    pub(super) fn value(&self, k: usize) -> i32 {
+        self.values.get(k).copied().unwrap_or(self.cut.0)
+    }
+
+    pub(super) fn put(&mut self, k: usize, value: i32) {
+        *self.values.get_mut(k).unwrap_or(&mut self.cut.0) = value;
+    }
+}
+
 impl LayerRows {
     pub fn of(theme: &Theme) -> LayerRows {
         let layers = &theme.layers;
-        let rows = layers.list.iter().enumerate().map(|(n, l)| LayerRow { note: theme.layer_note(n), path: l.path.clone(), opacity: l.opacity, size: l.size.round() as i32, shown: l.shown, cut: l.cut }).collect();
+        let rows = layers.list.iter().enumerate().map(|(n, l)| LayerRow { note: theme.layer_note(n), path: l.path.clone(), values: [l.opacity as i32, l.bright as i32, l.offset().0, l.offset().1, l.size.round() as i32], shown: l.shown, cut: l.cut }).collect();
         LayerRows { rows, at: layers.at, moving: layers.on }
     }
 }
@@ -49,23 +59,29 @@ pub(super) enum Part {
     Remove(usize),
 }
 
-pub(super) const LAYER_SLIDES: [Slide; 3] = [
+pub(super) const LAYER_SLIDES: [Slide; 6] = [
     Slide { name: "Opacity", action: LAYER_OPACITY, low: 0, high: 100, default: 100, wheel: 2, style: 0 },
+    Slide { name: "Brightness", action: LAYER_BRIGHT, low: 10, high: 150, default: 100, wheel: 5, style: 0 },
+    Slide { name: "Left / right", action: LAYER_X, low: -100, high: 100, default: 0, wheel: 1, style: 1 },
+    Slide { name: "Up / down", action: LAYER_Y, low: -100, high: 100, default: 0, wheel: 1, style: 1 },
     Slide { name: "Size", action: LAYER_SIZE, low: SIZE_MIN, high: SIZE_MAX, default: SIZE_NEW, wheel: 2, style: 0 },
     Slide { name: "Remove background", action: LAYER_CUT, low: 0, high: 100, default: 0, wheel: 2, style: 2 },
 ];
+
+/// The height of a slider's row here.
+pub(super) const STEP: f32 = 24.0;
 
 const ADD: Rc = (RX, 50.0, 259.0, 30.0);
 const MOVE: Rc = (RX + 267.0, 50.0, 259.0, 30.0);
 const LIST_Y: f32 = 112.0;
 const PITCH: f32 = 36.0;
-const RESET: Rc = (RX, 592.0, 158.0, 30.0);
-const KEY_BUTTON: Rc = (RX + 166.0, 592.0, 158.0, 30.0);
-const KEY_DROPPER: Rc = (RX + 328.0, 592.0, 30.0, 30.0);
-const KEY_CORNER: Rc = (RX + 366.0, 592.0, 160.0, 30.0);
+const RESET: Rc = (RX, 625.0, 158.0, 28.0);
+const KEY_BUTTON: Rc = (RX + 166.0, 625.0, 158.0, 28.0);
+const KEY_DROPPER: Rc = (RX + 328.0, 625.0, 28.0, 30.0);
+const KEY_CORNER: Rc = (RX + 366.0, 625.0, 160.0, 28.0);
 
 pub(super) fn slider_top(k: usize) -> f32 {
-    492.0 + SLIDER_STEP * k as f32
+    480.0 + STEP * k as f32
 }
 
 /// The row on line `line` of the list, and its buttons.
@@ -225,12 +241,12 @@ impl State {
                 ("cannot be read".to_string(), WARN)
             } else if !row.shown {
                 ("hidden".to_string(), WARN)
-            } else if row.opacity == 0 {
+            } else if row.values[0] == 0 {
                 ("0 %".to_string(), WARN)
             } else if !row.note.is_empty() {
                 (row.note.to_string(), WARN)
             } else {
-                (format!("{} %", row.opacity), SOFT)
+                (format!("{} %", row.values[0]), SOFT)
             };
             g.text(&shortened(&name_of(&row.path), 26), x + 60.0, y, 190.0, h, 12.5, if on { BOLD } else { 0 }, if row.shown { TEXT } else { FAINT }, LEFT);
             g.text(&note, x + 250.0, y, 92.0, h, 11.0, 0, colour, RIGHT);
@@ -256,7 +272,7 @@ impl State {
                 }
             }
         }
-        g.fill(RX, 480.0, RW, 1.0, RING, 1.0);
+        g.fill(RX, 476.0, RW, 1.0, RING, 1.0);
         for k in 0..LAYER_SLIDES.len() {
             self.slider(g, k);
         }
@@ -274,8 +290,6 @@ impl State {
                 g.rr_o(x + 6.0, y + 10.0, 10.0, 10.0, 2.5, 1.0, TEXT, 1.0);
             }
         }
-        g.text("Remove background: the plain colour around the chosen picture turns see-through. Higher = cuts more.", RX, 628.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
-        g.text("Move pictures: drag them on the deck, or a corner to resize. The deck's controls wait until it is off.", RX, 643.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
-        g.text("A click on a picture that is already chosen goes on to the one under it.", RX, 658.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+        g.text("Move pictures: drag them on the deck, or a corner to resize. The deck's controls wait until it is off.", RX, 656.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
     }
 }

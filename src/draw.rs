@@ -435,17 +435,26 @@ impl Gfx {
         self.meter_look.set((mid, opacity.min(100) as f32 / 100.0, bright as u32));
     }
 
+    /// A colour of a meter's level in the brightness the user set.
+    fn meter_shade(&self, c: u32) -> u32 {
+        shade(c, self.meter_look.get().2)
+    }
+
+    /// The lit cells of Voicemeeter's own meters: above 0 dB, from there to the lower mark, below it. The
+    /// middle ones look like the low ones until the user gives them a colour. `plain`: without any colour.
+    fn cell_colours(&self, plain: u32) -> [u32; 3] {
+        let low = self.meter_colour.get().0.unwrap_or(plain);
+        [self.meter_top.get().unwrap_or(RED ^ 1), self.meter_look.get().0.unwrap_or(low), low].map(|c| self.meter_shade(c))
+    }
+
     /// The level of one bar: the user's lit colour up to the lower mark, the middle colour (green) from
     /// there to the 0 dB mark, red above. `y` = top of the level; all in the brightness the user set.
     fn bar_level(&self, x: f32, w: f32, y: f32, zero: f32, mid: f32, bottom: f32) {
         if y >= bottom {
             return;
         }
-        let (own_mid, _, bright) = self.meter_look.get();
-        let shade = |c: u32| {
-            let ch = |v: u32| if bright <= 100 { v * bright / 100 } else { v + (255 - v) * (bright - 100).min(100) / 100 };
-            ch(c >> 16 & 255) << 16 | ch(c >> 8 & 255) << 8 | ch(c & 255)
-        };
+        let own_mid = self.meter_look.get().0;
+        let shade = |c: u32| self.meter_shade(c);
         let low = y.max(mid);
         self.fill(x, low, w, bottom - low, shade(self.meter_colour.get().0.unwrap_or(METER_ON)), 1.0);
         if y < mid {
@@ -478,10 +487,10 @@ impl Gfx {
     }
 
     /// A filled rounded rectangle in a colour of the user's: drawn also over a picture.
-    fn rr_own(&self, x: f32, y: f32, w: f32, h: f32, r: f32, hex: u32) {
+    fn rr_own(&self, x: f32, y: f32, w: f32, h: f32, r: f32, hex: u32, a: f32) {
         let was = self.see_through.get();
         self.see_through.set(false);
-        self.rr(x, y, w, h, r, hex, 1.0);
+        self.rr(x, y, w, h, r, hex, a);
         self.see_through.set(was);
     }
 
@@ -670,6 +679,45 @@ impl Gfx {
             return;
         }
         unsafe { self.t.DrawBitmap(bitmap, Some(dest), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, source.map(|r| r as *const _)) };
+    }
+
+    /// The same in the picture's own brightness (percent): a black or a white veil over it, only where the
+    /// picture is, and as strong as the picture is solid.
+    pub fn picture_lit(&self, bitmap: &ID2D1Bitmap, id: [u64; 2], dest: &D2D_RECT_F, alpha: f32, bright: i32) {
+        self.picture(bitmap, id, dest, alpha, None);
+        if bright == 100 {
+            return;
+        }
+        let (hex, veil) = if bright < 100 { (0x000000, 100 - bright) } else { (0xFFFFFF, bright - 100) };
+        let veil = veil as f32 / 100.0 * alpha;
+        self.col(hex, veil);
+        if self.noted(22, &[dest.left, dest.top, dest.right, dest.bottom, veil]) {
+            for n in [bitmap.as_raw() as u64, id[0], id[1]] {
+                self.mix(n);
+            }
+            return;
+        }
+        unsafe {
+            // Windows only takes a picture as a mask with this switched off.
+            let was = self.t.GetAntialiasMode();
+            self.t.SetAntialiasMode(windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
+            self.t.FillOpacityMask(bitmap, &self.b, windows::Win32::Graphics::Direct2D::D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(dest), None);
+            self.t.SetAntialiasMode(was);
+        }
+    }
+
+    /// The edge around the bars of the level meters: its colour (`plain` = when the user set none) in its
+    /// own brightness, and how solid it is (0 = hidden).
+    fn meter_edge(&self, plain: u32) -> (u32, f32) {
+        let look = self.knob_look();
+        let [solid, bright] = look.edge_look;
+        (shade(look.meter_edge.unwrap_or(plain), bright as u32), if look.meter_edged { solid as f32 / 100.0 } else { 0.0 })
+    }
+
+    /// The user changed that edge: it is no longer one with the meter's background.
+    fn meter_edge_own(&self) -> bool {
+        let look = self.knob_look();
+        look.meter_edge.is_some() || !look.meter_edged || look.edge_look[1] != 100 || (look.edge_look[0] as f32 / 100.0 - self.meter_look.get().1).abs() > 0.001
     }
 
     /// A shape of the faders' knobs, filled.
@@ -1459,20 +1507,34 @@ fn db(level: f32) -> f32 {
     20.0 * level.max(0.000_001).log10()
 }
 
+/// A colour in another brightness, in percent: under 100 darker, over 100 lighter.
+fn shade(c: u32, bright: u32) -> u32 {
+    let ch = |v: u32| if bright <= 100 { v * bright / 100 } else { v + (255 - v) * (bright - 100).min(100) / 100 };
+    ch(c >> 16 & 255) << 16 | ch(c >> 8 & 255) << 8 | ch(c & 255)
+}
+
 /// Segmented stereo meter of an input strip: 39 cells, 6 px apart. The top six (drawn reddish even
 /// when dark) are the range above 0 dB, the other 33 run from 0 down to -60 dB.
 pub fn strip_meter(g: &Gfx, x: f32, left: f32, right: f32) {
     if g.meter_bars.get() {
         return strip_bars(g, x, left, right);
     }
-    let (own_lit, own_back) = g.meter_colour.get();
+    let own_back = g.meter_colour.get().1;
+    let back = g.meter_look.get().1;
+    let lit = g.cell_colours(METER_ON);
     match own_back {
-        Some(c) => g.rr_own(x, 497.0, 39.0, 249.0, 4.0, c),
+        // The edge has a colour of its own, or is hidden: then only what lies behind the cells is left.
+        _ if g.meter_edge_own() => {
+            let (edge, solid) = g.meter_edge(own_back.unwrap_or(0x2E3B43));
+            g.rr_own(x, 497.0, 39.0, 249.0, 4.0, edge, solid);
+            g.own(|| g.fill(x + 4.0, 502.0, 30.0, 239.0, own_back.unwrap_or(0x000000), back));
+        }
+        Some(c) => g.rr_own(x, 497.0, 39.0, 249.0, 4.0, c, back),
         None => {
-            g.rr(x, 497.0, 39.0, 249.0, 4.0, 0x2E3B43, 1.0);
-            g.fill(x + 0.5, 498.0, 1.0, 247.0, 0x26353C, 1.0);
-            g.fill(x + 37.5, 498.0, 1.0, 247.0, 0x3C4D57, 1.0);
-            g.fill(x + 4.0, 502.0, 30.0, 239.0, 0x000000, 1.0);
+            g.rr(x, 497.0, 39.0, 249.0, 4.0, 0x2E3B43, back);
+            g.fill(x + 0.5, 498.0, 1.0, 247.0, 0x26353C, back);
+            g.fill(x + 37.5, 498.0, 1.0, 247.0, 0x3C4D57, back);
+            g.fill(x + 4.0, 502.0, 30.0, 239.0, 0x000000, back);
         }
     }
     if let Some(c) = g.meter_frame.get() {
@@ -1483,14 +1545,14 @@ pub fn strip_meter(g: &Gfx, x: f32, left: f32, right: f32) {
         for cell in 0..39 {
             let hot = cell < 6;
             let floor = if hot { 10.0 - 2.0 * cell as f32 } else { -60.0 * (cell - 5) as f32 / 33.0 };
-            let color = match (d > floor, hot) {
-                (true, true) => RED,
-                (true, false) => own_lit.unwrap_or(METER_ON),
-                _ if own_back.is_some() => continue,
-                (false, true) => 0x1F1715,
-                (false, false) => 0x191B1B,
-            };
-            g.fill(x + 7.0 + 14.0 * col as f32, 505.0 + 6.0 * cell as f32, 11.0, 5.0, color, 1.0);
+            let (cx, cy) = (x + 7.0 + 14.0 * col as f32, 505.0 + 6.0 * cell as f32);
+            if d > floor {
+                // The lower mark is at -24 dB, as on the plain bars.
+                let color = lit[if hot { 0 } else if cell < 18 { 1 } else { 2 }];
+                g.own(|| g.fill(cx, cy, 11.0, 5.0, color, 1.0));
+            } else if own_back.is_none() && back > 0.0 {
+                g.fill(cx, cy, 11.0, 5.0, if hot { 0x1F1715 } else { 0x191B1B }, back);
+            }
         }
     }
 }
@@ -1507,8 +1569,9 @@ fn strip_bars(g: &Gfx, x: f32, left: f32, right: f32) {
     // The tracks: a little lighter than the frame.
     let lift = |c: u32| ((c >> 16 & 255) + 26).min(255) << 16 | ((c >> 8 & 255) + 26).min(255) << 8 | ((c & 255) + 26).min(255);
     let track = lift(frame);
-    if back > 0.0 {
-        g.rr(x, 497.0, 39.0, 249.0, 5.0, frame, back);
+    let (edge, solid) = g.meter_edge(frame);
+    if solid > 0.0 {
+        g.rr(x, 497.0, 39.0, 249.0, 5.0, edge, solid);
     }
     let (top, bottom): (f32, f32) = (505.0, 739.0);
     let zero = top + 30.0;
@@ -1543,8 +1606,9 @@ fn thin_bars(g: &Gfx, x: f32, y: f32, h: f32, inset: f32, levels: &[f32]) {
     g.see_through.set(false);
     let frame = own_back.unwrap_or(0x101010);
     let lift = |c: u32| ((c >> 16 & 255) + 26).min(255) << 16 | ((c >> 8 & 255) + 26).min(255) << 8 | ((c & 255) + 26).min(255);
-    if back > 0.0 {
-        g.rr(x, y + inset, 17.0, h - inset, 3.0, frame, back);
+    let (edge, solid) = g.meter_edge(frame);
+    if solid > 0.0 {
+        g.rr(x, y + inset, 17.0, h - inset, 3.0, edge, solid);
     }
     let (top, bottom) = (y + inset + 4.0, y + h - 4.0);
     let zero = (top + (bottom - top) / 6.0).round();
@@ -1575,13 +1639,22 @@ pub fn thin_meter(g: &Gfx, x: f32, y: f32, h: f32, inset: f32, levels: &[f32]) {
     if g.meter_bars.get() {
         return thin_bars(g, x, y, h, inset, levels);
     }
-    let (own_lit, own_back) = g.meter_colour.get();
+    let own_back = g.meter_colour.get().1;
+    let back = g.meter_look.get().1;
+    let lit = g.cell_colours(0x85ADB9);
     match own_back {
-        Some(c) => g.rr_own(x, y + inset, 17.0, h - inset, 3.0, c),
-        None => g.rr(x, y + inset, 17.0, h - inset, 3.0, 0x0C1013, 1.0),
+        _ if g.meter_edge_own() => {
+            let (edge, solid) = g.meter_edge(own_back.unwrap_or(0x0C1013));
+            g.rr_own(x, y + inset, 17.0, h - inset, 3.0, edge, solid);
+            let top = inset.max(3.0);
+            g.own(|| g.fill(x + 1.0, y + top, 15.0, h - top - 3.0, own_back.unwrap_or(0x0C1013), back));
+        }
+        Some(c) => g.rr_own(x, y + inset, 17.0, h - inset, 3.0, c, back),
+        None => g.rr(x, y + inset, 17.0, h - inset, 3.0, 0x0C1013, back),
     }
     match g.meter_frame.get() {
         Some(c) => g.rr_o_own(x, y + inset, 17.0, h - inset, 3.0, c),
+        None if g.meter_edge_own() => {}
         None => g.rr_o(x, y + inset, 17.0, h - inset, 3.0, 1.0, 0x33434E, 1.0),
     }
     let cells = ((h - 6.0) / 3.0) as i32;
@@ -1591,14 +1664,13 @@ pub fn thin_meter(g: &Gfx, x: f32, y: f32, h: f32, inset: f32, levels: &[f32]) {
         for cell in 0..cells {
             let floor = 12.0 - 72.0 * (cell + 1) as f32 / cells as f32;
             let hot = cell < hot_cells;
-            let color = match (d > floor, hot) {
-                (true, true) => RED,
-                (true, false) => own_lit.unwrap_or(0x85ADB9),
-                _ if own_back.is_some() => continue,
-                (false, true) => 0x1F1715,
-                (false, false) => 0x191B1B,
-            };
-            g.fill(x + 1.0 + 2.0 * k as f32, y + 4.0 + 3.0 * cell as f32, 1.0, 2.0, color, 1.0);
+            let (cx, cy) = (x + 1.0 + 2.0 * k as f32, y + 4.0 + 3.0 * cell as f32);
+            if d > floor {
+                let color = lit[if hot { 0 } else if cell < cells / 2 { 1 } else { 2 }];
+                g.own(|| g.fill(cx, cy, 1.0, 2.0, color, 1.0));
+            } else if own_back.is_none() && back > 0.0 {
+                g.fill(cx, cy, 1.0, 2.0, if hot { 0x1F1715 } else { 0x191B1B }, back);
+            }
         }
     }
 }

@@ -3,6 +3,18 @@
 What is new and what was fixed in each version, the newest first.
 To update, close Voicemeeter and run `update.bat`.
 
+## Next
+
+New
+- Every picture has its own opacity, brightness, position, size and "Remove background": the main background,
+  the free pictures and the pictures of every place.
+- The main background picture can be moved and resized, and the colour under it can be changed.
+- The edge around the bars of the level meters has its own colour, opacity and brightness, and can be hidden.
+
+Fixed
+- The colours of the level's middle and top part, the meter brightness and the opacity of the meter
+  background now work with the meter style "cells" too, not only with the bars.
+
 ## 2.0 - 2026-12-28
 
 New

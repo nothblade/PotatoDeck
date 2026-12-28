@@ -65,6 +65,8 @@ Voicemeeter's own files are not changed: opened from its own shortcut, Voicemeet
   original's.
 - **Free pictures** (Background and themes page): up to ten pictures over the background and under every
   control. "Move pictures" lets you drag and resize them on the deck; Esc or Done ends it.
+- **Every picture** has its own opacity, brightness, position, size and "Remove background". "Main background"
+  on the Background and themes page is the colour under all of them.
 - **Line thickness**: every part has its own on its page, in pixels; "as all" follows the one for all lines.
 - **Knobs and arrows**: the Faders page has seven knob shapes, six shapes for the fader itself and a picture inside the knob. The A1-B3 buttons
   page has the colour of the small arrows, and shows or hides them. "Knob size" on the Faders page makes

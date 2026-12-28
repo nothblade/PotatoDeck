@@ -124,7 +124,7 @@ struct Sheets {
 /// Which pictures `draw_pictures` found to draw.
 #[derive(Default)]
 struct Pictured {
-    /// The background or a section has one.
+    /// The background or a section has one, or the deck has a colour of the user's.
     any: bool,
     pads: [bool; 5],
 }
@@ -1253,20 +1253,18 @@ impl App {
 
     /// The background and every picture that lies under the captions and controls.
     fn draw_pictures(&self, g: &Gfx) -> Pictured {
-        // With a background picture the two flat background colours become a veil over it.
-        // A picture that is not solid lies over the deck's own two colours.
+        // The deck's own colour lies under everything: it shows beside a picture that was moved or made
+        // smaller, and through one that is not solid.
         g.see_through(false);
-        let under = !self.theme.has_image() || self.theme.opacity < 100;
-        if under {
-            g.fill(0.0, 0.0, W, H, BG, 1.0);
-            g.fill(0.0, 0.0, W, HEADER_H, HEADER, 1.0);
+        match self.theme.base {
+            Some(base) => g.own(|| g.fill(0.0, 0.0, W, H, base, 1.0)),
+            None => {
+                g.fill(0.0, 0.0, W, H, BG, 1.0);
+                g.fill(0.0, 0.0, W, HEADER_H, HEADER, 1.0);
+            }
         }
         let pictured = self.theme.draw(g);
         g.see_through(false);
-        if !pictured && !under {
-            g.fill(0.0, 0.0, W, H, BG, 1.0);
-            g.fill(0.0, 0.0, W, HEADER_H, HEADER, 1.0);
-        }
         // The pictures of the sections lie over the background, under every control.
         let mut sectioned = false;
         for (k, (x, y, w, h)) in theme::SECTIONS.iter().enumerate() {
@@ -1274,7 +1272,7 @@ impl App {
         }
         // The free pictures lie over these, from the lowest to the topmost.
         let free = self.theme.draw_layers(g);
-        let mut found = Pictured { any: pictured || sectioned || free, pads: [false; 5] };
+        let mut found = Pictured { any: pictured || sectioned || free || self.theme.base.is_some(), pads: [false; 5] };
         // Each INTELLIPAN panel's own picture lies under the panel's drawing.
         for wd in &self.widgets {
             if let Kind::Pad { strip, .. } = &wd.kind {
@@ -1289,7 +1287,7 @@ impl App {
                 rc.bottom as f32 / zoom_of(self.hwnd)
             };
             if bottom > H {
-                g.fill(0.0, H, W, bottom - H + 1.0, BG, 1.0);
+                g.own(|| g.fill(0.0, H, W, bottom - H + 1.0, self.theme.base.unwrap_or(BG), 1.0));
             }
         }
         found
@@ -2217,7 +2215,7 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
         // Inside the mixer: its own main menu, with its own ticks, under this Menu button.
         After::MainMenu { x, y } if host::ready(vm.as_ref()).is_some() => hold(false, 1503.0, 24.0, Some((on_screen(x, y), host::Asked::Main))),
         After::MainMenu { x, y } | After::OwnMenu { x, y } => {
-            let Ok(state) = cell.try_borrow().map(|app| menu::MenuState { lines: app.theme.lines, bright: app.theme.bright, image: app.theme.has_image() }) else { return };
+            let Ok(state) = cell.try_borrow().map(|app| menu::MenuState { lines: app.theme.lines, bright: app.theme.image_fit()[5] as u8, image: app.theme.has_image() }) else { return };
             let z = zoom_of(hwnd);
             let done = menu::main_menu(hwnd, vm.as_ref(), &state, x * z, y * z);
             if let Ok(mut app) = cell.try_borrow_mut() {
@@ -2254,8 +2252,7 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
                 }
                 menu::Done::Bright(percent) => {
                     if let Ok(mut app) = cell.try_borrow_mut() {
-                        app.theme.bright = percent;
-                        app.theme.save();
+                        app.theme.set_image_fit(Some(5), percent as i32);
                     }
                 }
                 menu::Done::Lines(percent) => {
@@ -2777,8 +2774,21 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                         (panelwin::BACKGROUND, panelwin::LAYER_KEY) => app.theme.cut_layer(None, Some(value as i32)),
                         (panelwin::BACKGROUND, panelwin::LAYER_RESET) => app.theme.layers.reset(),
                         (panelwin::BACKGROUND, panelwin::LAYER_MOVE) => app.theme.layers.arrange(value != 0),
-                        (panelwin::BACKGROUND, 0) => app.theme.opacity = value.clamp(0, 100) as u8,
-                        (panelwin::BACKGROUND, panelwin::BG_BRIGHT) => app.theme.bright = value.clamp(10, 150) as u8,
+                        (panelwin::BACKGROUND, panelwin::LAYER_BRIGHT) => {
+                            if let Some(layer) = app.theme.layers.chosen() {
+                                layer.bright = value.clamp(10, 150) as u8;
+                            }
+                        }
+                        (panelwin::BACKGROUND, panelwin::LAYER_X | panelwin::LAYER_Y) => {
+                            if let Some(layer) = app.theme.layers.chosen() {
+                                let to = Some(value as i32);
+                                layer.set_offset(to.filter(|_| action == panelwin::LAYER_X), to.filter(|_| action == panelwin::LAYER_Y));
+                            }
+                        }
+                        (panelwin::BACKGROUND, panelwin::BASE) => app.theme.base = Some(value as u32 & 0xFF_FFFF),
+                        (panelwin::BACKGROUND, panelwin::BASE_RESET) => app.theme.base = None,
+                        (panelwin::BACKGROUND, panelwin::RESET) => app.theme.set_image_fit(None, 0),
+                        (panelwin::BACKGROUND, _) if panelwin::fit_of(action).is_some() => app.theme.set_image_fit(panelwin::fit_of(action), value as i32),
                         (panelwin::LOOK, panelwin::LINES) => app.theme.lines = value.clamp(10, 250) as u8,
                         (panelwin::LOOK, panelwin::OUTLINES) => app.theme.outlines = Some(value as u32 & 0xFF_FFFF),
                         (panelwin::LOOK, panelwin::TEXT_COLOUR) => app.theme.text = Some(value as u32 & 0xFF_FFFF),
@@ -2799,7 +2809,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                                 app.theme.surround[part] = !app.theme.surround[part];
                             }
                         }
-                        (panelwin::LOOK, n) if n == knobs::SIZE || (knobs::SHAPE..=knobs::OUT_ARROWS).contains(&n) || (knobs::ARROW_FIRST..=knobs::TRACK).contains(&n) || (knobs::LINE_FIRST..knobs::LINE_FIRST + knobs::PLACES).contains(&n) => app.theme.knob.change(n, value),
+                        (panelwin::LOOK, n) if n == knobs::SIZE || (knobs::SHAPE..=knobs::OUT_ARROWS).contains(&n) || (knobs::ARROW_FIRST..=knobs::EDGE_BRIGHT).contains(&n) || (knobs::LINE_FIRST..knobs::LINE_FIRST + knobs::PLACES).contains(&n) => app.theme.knob.change(n, value),
                         (panelwin::LOOK, panelwin::MARKS) => app.theme.marks = Some(value as u32 & 0xFF_FFFF),
                         (panelwin::LOOK, panelwin::SEP_THICK) => app.theme.sep_thick = value.clamp(10, 400) as u16,
                         (_, panelwin::SLEEP_AFTER) => app.theme.sleep_after = value.clamp(0, 60) as u16,
@@ -2872,7 +2882,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                         app.theme.save();
                     }
                     // Not while a slider is dragged: it already shows the value.
-                    if !(knobs::LINE_FIRST..knobs::LINE_FIRST + knobs::PLACES).contains(&action) && !matches!(action, 0 | panelwin::BG_BRIGHT | panelwin::LINES | panelwin::METER_OPACITY | panelwin::METER_BRIGHT | panelwin::HANDLE_SIZE | panelwin::SEP_THICK | panelwin::SEP_OPACITY | panelwin::METER_FALL | panelwin::SLEEP_AFTER | knobs::SIZE | knobs::DETAIL_BACK | knobs::LIMIT_BACK | knobs::PAD_SOLID) {
+                    if !(knobs::LINE_FIRST..knobs::LINE_FIRST + knobs::PLACES).contains(&action) && !matches!(action, 0 | panelwin::BRIGHT | panelwin::MOVE_X | panelwin::MOVE_Y | panelwin::SIZE | panelwin::CUT | panelwin::LINES | panelwin::METER_OPACITY | panelwin::METER_BRIGHT | panelwin::HANDLE_SIZE | panelwin::SEP_THICK | panelwin::SEP_OPACITY | panelwin::METER_FALL | panelwin::SLEEP_AFTER | knobs::SIZE | knobs::DETAIL_BACK | knobs::LIMIT_BACK | knobs::PAD_SOLID | knobs::EDGE_SOLID | knobs::EDGE_BRIGHT) {
                         let row = if panel == panelwin::BACKGROUND { panelwin::Row::background(&app.theme) } else { panelwin::Row::look(&app.theme) };
                         panelwin::set_row(panel, row);
                     }
@@ -2890,16 +2900,11 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                         panelwin::REMOVE => app.theme.remove_picture(panel),
                         panelwin::PREVIOUS => app.theme.step_picture(panel, false),
                         panelwin::NEXT => app.theme.step_picture(panel, true),
-                        panelwin::MOVE_X => app.theme.set_fit(panel, Some(0), lparam.0 as i32),
-                        panelwin::MOVE_Y => app.theme.set_fit(panel, Some(1), lparam.0 as i32),
-                        panelwin::SIZE => app.theme.set_fit(panel, Some(2), lparam.0 as i32),
                         panelwin::RESET => app.theme.set_fit(panel, None, 0),
-                        panelwin::CUT => app.theme.set_fit(panel, Some(3), lparam.0 as i32),
-                        panelwin::KEY => app.theme.set_fit(panel, Some(4), lparam.0 as i32),
-                        panelwin::SELECT => {}
                         _ => {
-                            app.theme.panels[panel].opacity = lparam.0.clamp(0, 100) as u8;
-                            app.theme.save();
+                            if let Some(which) = panelwin::fit_of(action) {
+                                app.theme.set_fit(panel, Some(which), lparam.0 as i32);
+                            }
                         }
                     }
                     // An INTELLIPAN panel's pictures go by its view: the deck turns to the view of the picture
@@ -2916,8 +2921,8 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                     panelwin::set_caption(panel, &app.theme.caption(panel));
                     let row = panelwin::Row::of(&app.theme, panel);
                     panelwin::set_picture(panel, row.path, row.count, row.opacity);
-                    // Not while one of the three sliders is being dragged: it already shows the value.
-                    if !matches!(action, panelwin::MOVE_X | panelwin::MOVE_Y | panelwin::SIZE | panelwin::CUT) {
+                    // Not while a slider is being dragged: it already shows the value.
+                    if !matches!(action, 0 | panelwin::BRIGHT | panelwin::MOVE_X | panelwin::MOVE_Y | panelwin::SIZE | panelwin::CUT) {
                         panelwin::set_fit(panel, app.theme.fit(panel));
                     }
                 }

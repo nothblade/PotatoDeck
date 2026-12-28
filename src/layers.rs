@@ -68,7 +68,7 @@ impl Shared {
     }
 
     /// Width and height of the picture, once it is decoded.
-    fn ready(&self) -> Option<(f32, f32)> {
+    pub fn ready(&self) -> Option<(f32, f32)> {
         if self.failed.get() {
             return None;
         }
@@ -237,6 +237,8 @@ pub struct Layer {
     pub size: f32,
     /// 0 = invisible, 100 = solid.
     pub opacity: u8,
+    /// In percent, 10 to 150.
+    pub bright: u8,
     pub shown: bool,
     pub cut: Cut,
     /// The picture's own width and height, once known.
@@ -245,7 +247,7 @@ pub struct Layer {
 
 impl Layer {
     fn new(path: String) -> Layer {
-        Layer { path, x: W / 2.0, y: H / 2.0, size: SIZE_NEW as f32, opacity: 100, shown: true, cut: (0, -1), shape: Cell::new((1.0, 1.0)) }
+        Layer { path, x: W / 2.0, y: H / 2.0, size: SIZE_NEW as f32, opacity: 100, bright: 100, shown: true, cut: (0, -1), shape: Cell::new((1.0, 1.0)) }
     }
 
     /// Where it is drawn: never quite outside the window.
@@ -258,6 +260,17 @@ impl Layer {
             at.clamp(-most, all + most)
         };
         (keep(self.x, w, W) - w / 2.0, keep(self.y, h, H) - h / 2.0, w, h)
+    }
+
+    /// How far its middle is from the deck's, in percent of the deck's width and height.
+    pub fn offset(&self) -> (i32, i32) {
+        (((self.x / W - 0.5) * 100.0).round() as i32, ((self.y / H - 0.5) * 100.0).round() as i32)
+    }
+
+    pub fn set_offset(&mut self, x: Option<i32>, y: Option<i32>) {
+        let at = |percent: i32, all: f32| all * (0.5 + percent.clamp(-100, 100) as f32 / 100.0);
+        self.x = x.map_or(self.x, |x| at(x, W));
+        self.y = y.map_or(self.y, |y| at(y, H));
     }
 
     fn visible(&self) -> bool {
@@ -273,7 +286,7 @@ impl Layer {
         self.shape.set(shape);
         let (x, y, w, h) = self.rect();
         let Some((bitmap, id)) = picture.bitmap(g, Some(w * g.scale()), self.cut) else { return false };
-        g.picture(&bitmap, id, &D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, self.opacity as f32 / 100.0, None);
+        g.picture_lit(&bitmap, id, &D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, self.opacity as f32 / 100.0, self.bright as i32);
         true
     }
 }
@@ -321,7 +334,7 @@ pub struct Layers {
 }
 
 impl Layers {
-    /// From the settings file: path*x*y*size*opacity*shown*cut*colour, separated by |.
+    /// From the settings file: path*x*y*size*opacity*shown*cut*colour*brightness, separated by |.
     pub fn parse(text: &str) -> Layers {
         let mut out = Layers::default();
         for entry in text.split('|').map(str::trim).filter(|s| !s.is_empty()).take(LIMIT) {
@@ -337,6 +350,7 @@ impl Layers {
             layer.opacity = number(100.0, 0.0, 100.0) as u8;
             layer.shown = number(1.0, 0.0, 1.0) > 0.5;
             layer.cut = (number(0.0, 0.0, 100.0) as i32, number(-1.0, -1.0, 0xFF_FFFF as f32) as i32);
+            layer.bright = number(100.0, 10.0, 150.0) as u8;
             out.list.push(layer);
         }
         out.at = out.list.len().saturating_sub(1);
@@ -344,7 +358,7 @@ impl Layers {
     }
 
     pub fn text(&self) -> String {
-        let all: Vec<String> = self.list.iter().map(|l| format!("{}*{:.1}*{:.1}*{:.2}*{}*{}*{}*{}", l.path, l.x, l.y, l.size, l.opacity, l.shown as u8, l.cut.0, l.cut.1)).collect();
+        let all: Vec<String> = self.list.iter().map(|l| format!("{}*{:.1}*{:.1}*{:.2}*{}*{}*{}*{}*{}", l.path, l.x, l.y, l.size, l.opacity, l.shown as u8, l.cut.0, l.cut.1, l.bright)).collect();
         all.join("|")
     }
 
@@ -561,12 +575,16 @@ mod tests {
         all.list[0].size = 33.333;
         all.list[1].opacity = 7;
         all.list[1].shown = false;
+        all.list[1].bright = 45;
+        all.list[1].set_offset(Some(-25), None);
+        assert_eq!(all.list[1].offset().0, -25);
         (all.list[0].cut, all.list[1].cut) = ((35, 0xFF_FFFF), (100, -1));
         let text = all.text();
         let again = Layers::parse(&text);
         assert_eq!(again.text(), text);
         assert!(!again.on && again.list.len() == 2 && !again.list[1].shown && again.list[1].opacity == 7);
         assert_eq!((again.list[0].cut, again.list[1].cut), ((35, 0xFF_FFFF), (100, -1)));
+        assert_eq!((again.list[0].bright, again.list[1].bright, again.list[1].offset().0), (100, 45, -25));
         // A file of an older version: nothing is cut.
         assert_eq!(Layers::parse(r"C:\a.png*800*400*40*100*1").list[0].cut, (0, -1));
     }
