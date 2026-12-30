@@ -1,6 +1,6 @@
 [package]
 name = "pd-launch"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "Starts Voicemeeter Potato with the PotatoDeck interface loaded inside it."
 
