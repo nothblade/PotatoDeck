@@ -264,7 +264,7 @@ impl State {
     pub(super) fn pane_help(&self) -> [&'static str; 2] {
         match self.pane {
             REMOVE => ["Automatic: colour 1 is the picture's corner, colour 2 the next most common colour of its edge.", "The eyedropper takes a colour from the preview above, or from anywhere on the screen."],
-            FILTERS => ["A filter changes this picture in this place only. Its file stays as it is.", "The result shows on the mixer and in the small picture on the left."],
+            FILTERS => ["A filter changes only what the mixer shows here. The picture's file stays as it is.", "The result shows on the mixer and in the small picture on the left."],
             _ => ["Drag a slider, turn the mouse wheel over it, or double-click it to put it back.", "Size 100 % = the picture just fills the place."],
         }
     }

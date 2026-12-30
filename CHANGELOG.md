@@ -6,6 +6,16 @@ To update, close Voicemeeter and run `update.bat`.
 ## Next
 
 New
+- "Remove background" takes two colours out of a picture, each with its own strength, from the edges or
+  everywhere in it.
+- Filters for every picture: Black & White, Sepia, Invert, Warm, Cool and a tint of your own, with strength,
+  contrast, saturation and blur. GIFs too.
+- Free pictures can be cropped: "Crop..." shows the whole picture with a frame to drag.
+- A picture inside the Reverb and the Delay button. A middle click on the button opens its page.
+- "All" after the numbers 1-5 of the INTELLIPAN panels, the stereo input strips and the round knobs: a picture and
+  its settings go to all of them at once.
+- WebP pictures, moving ones too, TIFF and ICO; AVIF, HEIC and JPEG XL where Windows has the extension for them.
+  When a picture cannot be shown, the settings window says why.
 - The cassette's "input" display and the small cells of its level have their own colours, and the grey box
   behind "input" can be hidden: "Input, level" on the Cassette page.
 

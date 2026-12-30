@@ -205,7 +205,7 @@ mod tests {
             std::fs::write(path, bytes).unwrap();
         }
         let (a, b) = (a.display(), b.display());
-        let text = format!("width=900\nimage={a}\nimages={a}|C:\\gone\\y.png\nimage_fits=1|2\npanel_marks=FFFFFF\npanel17={b}*0*0*100|{a}*5*0*100\npanel17_opacity=70\nlayers={b}*1.0*2.0\nknob_picture=\n");
+        let text = format!("width=900\nimage={a}\nimages={a}|C:\\gone\\y.png\nimage_fits=1|2\npanel_marks=FFFFFF\npanel17={b}*0*0*100|{a}*5*0*100\npanel17_opacity=70\nlayers={b}*1.0*2.0*30.00*100*1*20*-1*100*35*255*1*1*crop:0.25000,0.00000,1.00000,0.50000\npanel25={a}*0*0*100*20*-1*100*100*0*-1*0*6*80*255\nknob_picture=\n");
         let file = at.join("صديق theme.potatotheme");
         assert_eq!(write(&file, &text).unwrap(), 1);
         let got = read(&file, &at.join("out")).unwrap();
@@ -217,6 +217,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(entries[0].strip_suffix("*0*0*100").unwrap()).unwrap(), "two");
         assert_eq!(std::fs::read_to_string(entries[1].strip_suffix("*5*0*100").unwrap()).unwrap(), "one");
         assert_eq!((line("images=").split('|').count(), line("panel17_opacity="), line("panel_marks=")), (2, "70".into(), "FFFFFF".into()));
+        // All that is done to a picture comes along: the colours removed, the filter, the crop.
+        assert!(line("layers=").ends_with("x.gif*1.0*2.0*30.00*100*1*20*-1*100*35*255*1*1*crop:0.25000,0.00000,1.00000,0.50000"));
+        assert!(line("panel25=").ends_with("x.gif*0*0*100*20*-1*100*100*0*-1*0*6*80*255"));
         // Opened again: the same folder.
         assert_eq!(read(&file, &at.join("out")).unwrap(), got);
         assert_eq!(std::fs::read_dir(at.join("out")).unwrap().count(), 1);

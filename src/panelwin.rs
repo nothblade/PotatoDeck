@@ -2247,7 +2247,7 @@ impl State {
         }
         if self.selected < 5 {
             self.button(g, PANEL_JUMP, "Lines inside the panels, handles...", Hit::Jump, true);
-            g.text("One picture per view of the panel", RX, 584.0, RW, 18.0, 12.0, BOLD, TITLE, LEFT);
+            g.text("One picture per view of the panel", RX, 587.0, RW, 18.0, 12.0, BOLD, TITLE, LEFT);
             g.text("Add up to three: 1 = Position (3D Panel), 2 = Voice (Color Panel), 3 = Modulation (Fx Panel).", RX, 604.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             g.text("A right click on the panel changes its view, and the picture with it. A single picture stays on all three.", RX, 620.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
         }

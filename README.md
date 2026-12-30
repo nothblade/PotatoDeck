@@ -67,10 +67,18 @@ Voicemeeter's own files are not changed: opened from its own shortcut, Voicemeet
   original's.
 - **Free pictures** (Background and themes page): up to ten pictures over the background and under every
   control. "Move pictures" lets you drag and resize them on the deck; Esc or Done ends it.
-- **Every picture** has its own opacity, brightness, position, size and "Remove background". "Main background"
-  on the Background and themes page is the colour under all of them.
+  "Crop..." shows the whole picture with a frame to drag; the file is not changed, and the crop can be set again.
+- **Every picture** has its own opacity, brightness, position and size, and two more tabs beside them. "Main
+  background" on the Background and themes page is the colour under all of them.
+- **Remove background** takes up to two colours out of a picture, each with its own strength: from the edges, which
+  keeps the same colour inside the subject, or everywhere. "Automatic" finds the colours by itself.
+- **Filters**: Black & White, Sepia, Invert, Warm, Cool or a tint of your own, with strength, contrast, saturation
+  and blur. They work on moving pictures too.
 - **Round knobs** can have a picture inside: each stereo input its own, the virtual inputs, FX RET. and External FX
   Return. Middle click a knob, or open "Round knobs" under Pictures.
+- **Reverb and Delay** can have a picture inside each button: middle click the button.
+- **All**, after the numbers 1-5 of the INTELLIPAN panels, the stereo input strips and the round knobs, changes all of
+  them at once. For the round knobs that is every one of the mixer.
 - **Line thickness**: every part has its own on its page, in pixels; "as all" follows the one for all lines.
 - **Knobs and arrows**: the Faders page has seven knob shapes, six shapes for the fader itself and a picture inside the knob. The A1-B3 buttons
   page has the colour of the small arrows, and shows or hides them. "Knob size" on the Faders page makes
