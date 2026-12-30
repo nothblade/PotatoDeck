@@ -8,6 +8,7 @@
 //! process when memory is short.
 
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 use windows::core::{Result, HSTRING};
 use windows::Win32::Foundation::GENERIC_READ;
@@ -19,11 +20,12 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
+use crate::bake::Bake;
 use crate::draw::Gfx;
 use crate::knobs;
 use crate::layers::{name_of, Layers, Store};
 use crate::layout::{H, W};
-use crate::treat::{self, Treat};
+use crate::treat::{self, shrink, Recipe, Treat};
 
 /// The larger picture places (x, y, w, h), which are `Theme::panels[5..]`: the right section from the dividing
 /// line, the virtual inputs, the five stereo inputs together, then each stereo input's strip.
@@ -87,6 +89,10 @@ pub fn treat_of(fit: &FitOf) -> Treat {
     let mut out = Treat::default();
     (0..treat::COUNT).for_each(|k| out.set(k, fit[slot_of(k)]));
     out
+}
+
+fn put_treat(fit: &mut FitOf, treat: &Treat) {
+    (0..treat::COUNT).for_each(|k| fit[slot_of(k)] = treat.get(k));
 }
 
 /// What follows a picture's path in the settings file: numbers separated by *. Older files end after the
@@ -352,18 +358,16 @@ pub struct PanelImage {
     /// in percent (100 = it just fills the place).
     pub fits: Vec<FitOf>,
     pub current: usize,
-    /// One bitmap per frame of the shown picture, each made when it is first drawn.
-    bitmap: RefCell<Vec<Option<ID2D1Bitmap>>>,
+    /// The bitmaps of the shown picture.
+    bake: Bake,
     /// The knobs' picture only, which has frames of its own, no larger than a knob needs: the shown picture, while a
     /// helper thread reads it (embedded edition), and the size in which it could not be had. The other
     /// places take their pictures from `Theme::store`.
-    pixels: RefCell<Option<Frames>>,
+    pixels: RefCell<Option<Arc<Frames>>>,
     pending: RefCell<Option<Decoding>>,
     refused: Cell<u32>,
     failed: Cell<bool>,
     trouble: Cell<Option<Trouble>>,
-    /// Its bitmaps are made this many times smaller than the picture (the knobs' picture only).
-    less: Cell<u32>,
     /// Width / height of the place as it was drawn last (0 = not drawn yet).
     pub shape: Cell<f32>,
 }
@@ -380,6 +384,8 @@ pub struct Theme {
     /// Where each lies, as in a place that is the whole window.
     image_fits: Vec<FitOf>,
     image_at: usize,
+    /// The bitmaps of the one shown.
+    back: Bake,
     /// The user's colour for the deck itself, under every picture. None = Voicemeeter's two.
     pub base: Option<u32>,
     /// The free pictures, over the background and under the controls.
@@ -492,7 +498,7 @@ fn read_config() -> String {
 
 impl Theme {
     pub fn load() -> Theme {
-        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, bitmap: RefCell::new(Vec::new()), pixels: RefCell::new(None), pending: RefCell::new(None), refused: Cell::new(0), failed: Cell::new(false), trouble: Cell::new(None), less: Cell::new(1), shape: Cell::new(0.0) }), knob: knobs::Look::default(), lines: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, images: Vec::new(), image_fits: Vec::new(), base: None, image_at: 0, layers: Layers::default(), store: Store::default(), width: W as i32, width_saved: false };
+        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, bake: Bake::default(), pixels: RefCell::new(None), pending: RefCell::new(None), refused: Cell::new(0), failed: Cell::new(false), trouble: Cell::new(None), shape: Cell::new(0.0) }), knob: knobs::Look::default(), lines: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, images: Vec::new(), image_fits: Vec::new(), back: Bake::default(), base: None, image_at: 0, layers: Layers::default(), store: Store::default(), width: W as i32, width_saved: false };
         let mut image = "";
         // How the pictures lie: read when the older settings for all of them together are known.
         let (mut bright, mut opacity) = (100u8, 100u8);
@@ -735,6 +741,7 @@ impl Theme {
             self.image_fits.remove(self.image_at);
             self.image_at = self.image_at.saturating_sub(1);
         }
+        self.back.clear();
         self.pictures_changed();
     }
 
@@ -755,33 +762,34 @@ impl Theme {
     /// The same as `set_fit` for the background picture shown.
     pub fn set_image_fit(&mut self, which: Option<usize>, value: i32) {
         let Some(fit) = self.image_fits.get_mut(self.image_at) else { return };
-        let before = *fit;
         set_in(fit, which, value);
-        if before[3..5] != fit[3..5] {
-            if let Some(path) = self.images.get(self.image_at) {
-                self.store.forget(path);
-            }
-        }
         self.save();
     }
 
-    /// How much of the chosen free picture's background is removed, or its colour.
-    pub fn cut_layer(&mut self, cut: Option<i32>, colour: Option<i32>) {
+    /// Sets number `k` of what is done to the chosen free picture (see treat.rs); `None` = its filters are taken off.
+    pub fn treat_layer(&mut self, k: Option<usize>, value: i32) {
         let Some(layer) = self.layers.chosen() else { return };
-        let mut new = layer.cut;
-        if let Some(cut) = cut {
-            new.0 = cut.clamp(0, 100);
+        match k {
+            Some(k) => layer.treat.choose(k, value),
+            None => layer.treat.plain_tone(),
         }
-        if let Some(colour) = colour {
-            new.1 = colour.clamp(-1, 0xFF_FFFF);
-            // A colour is chosen to see it go.
-            if new.0 == 0 {
-                new.0 = crate::layers::CUT_NEW;
+    }
+
+    /// Takes the filters off the picture shown in place `i` (`None` = the background picture).
+    pub fn plain_tone(&mut self, i: Option<usize>) {
+        let fit = match i {
+            Some(i) => {
+                let panel = &mut self.panels[i];
+                panel.fits.get_mut(panel.current)
             }
+            None => self.image_fits.get_mut(self.image_at),
+        };
+        if let Some(fit) = fit {
+            let mut treat = treat_of(fit);
+            treat.plain_tone();
+            put_treat(fit, &treat);
         }
-        if new != std::mem::replace(&mut layer.cut, new) {
-            self.store.forget(&layer.path);
-        }
+        self.save();
     }
 
     /// Call when pictures came or went: the others' decoded files are let go of.
@@ -801,15 +809,18 @@ impl Theme {
     /// The render target was recreated, or the picture changed: decode again on the next frame.
     pub fn new_target(&self) {
         self.store.new_target();
+        for bake in self.layers.list.iter().map(|l| &l.bake).chain([&self.back]) {
+            bake.clear();
+        }
         for panel in &self.panels {
-            panel.bitmap.borrow_mut().clear();
+            panel.bake.clear();
             panel.failed.set(false);
         }
     }
 
     fn changed(&mut self, i: usize) {
         let panel = &mut self.panels[i];
-        panel.bitmap.borrow_mut().clear();
+        panel.bake.clear();
         *panel.pixels.borrow_mut() = None;
         *panel.pending.borrow_mut() = None;
         panel.refused.set(0);
@@ -880,19 +891,13 @@ impl Theme {
         panel.fits.get(panel.current).copied().unwrap_or(DEFAULT_FIT)
     }
 
-    /// Sets x (0), y (1), size (2), background cut (3), background colour (4), brightness (5) or opacity (6)
-    /// of the picture shown in place `i`; `None` puts position and size back.
+    /// Sets x (0), y (1), size (2), background cut (3), background colour (4), brightness (5), opacity (6)
+    /// or one of the numbers of treat.rs (7..) of the picture shown in place `i`; `None` puts position and size back.
     pub fn set_fit(&mut self, i: usize, which: Option<usize>, value: i32) {
         let panel = &mut self.panels[i];
         let current = panel.current;
         if let Some(fit) = panel.fits.get_mut(current) {
-            let before = *fit;
             set_in(fit, which, value);
-            // The background cut is part of the bitmap, and in the knobs the brightness: make it anew.
-            if before[3..5] != fit[3..5] || (in_knob(i) && before[5] != fit[5]) {
-                panel.bitmap.borrow_mut().clear();
-                panel.failed.set(false);
-            }
             self.save();
         }
     }
@@ -988,9 +993,8 @@ impl Theme {
             // No room for all of its frames in the new size: the old ones are better.
             Got::Ready(new) if has > 0 && new.cut.is_some() => panel.refused.set(need),
             Got::Ready(new) => {
-                panel.bitmap.borrow_mut().clear();
                 panel.trouble.set(new.cut);
-                *panel.pixels.borrow_mut() = Some(new);
+                *panel.pixels.borrow_mut() = Some(Arc::new(new));
                 tell_news();
             }
             Got::Wait => {}
@@ -1020,17 +1024,18 @@ impl Theme {
         }
         let (x, y, w, h, fit, round) = if grow {
             let s = fit[2] as f32 / 100.0;
-            (x + w / 2.0 - w * s / 2.0, y + h / 2.0 - h * s / 2.0, w * s, h * s, [0, 0, 100, fit[3], fit[4], fit[5], fit[6]], round * s)
+            let mut whole = fit;
+            whole[..3].copy_from_slice(&DEFAULT_FIT[..3]);
+            (x + w / 2.0 - w * s / 2.0, y + h / 2.0 - h * s / 2.0, w * s, h * s, whole, round * s)
         } else {
             (x, y, w, h, fit, round)
         };
         unsafe {
-            let shared;
             let frames = if cut.is_some() {
                 self.knob_frames(g, i, path, fit[2]);
-                std::cell::Ref::filter_map(panel.pixels.borrow(), |frames| frames.as_ref()).ok()
+                panel.pixels.borrow().clone()
             } else {
-                shared = self.store.get(path);
+                let shared = self.store.get(path);
                 let frames = shared.frames();
                 if shared.failed() {
                     panel.failed.set(true);
@@ -1038,9 +1043,7 @@ impl Theme {
                 frames
             };
             let Some(frames) = frames else { return false };
-            let frames = &*frames;
-            let shown = frames.at(now_ms());
-            let mut bitmaps = panel.bitmap.borrow_mut();
+            let mut recipe = Recipe { treat: treat_of(&fit).working(), halved: 0, less: 1, bright: 100 };
             if cut.is_some() {
                 // A knob is small: its bitmaps are made close to the size of the largest knob on the screen, so
                 // that a large picture is drawn smoothly and a GIF stays cheap.
@@ -1050,25 +1053,10 @@ impl Theme {
                 } else {
                     (largest(i), largest(i))
                 };
-                let less = smaller(frames.w, frames.h, hw * 2.0 * g.scale(), hh * 2.0 * g.scale(), fit[2]);
-                if panel.less.replace(less) != less {
-                    bitmaps.clear();
-                }
+                recipe.less = smaller(frames.w, frames.h, hw * 2.0 * g.scale(), hh * 2.0 * g.scale(), fit[2]);
+                recipe.bright = bright;
             }
-            if bitmaps.len() != frames.frames.len() {
-                bitmaps.clear();
-                bitmaps.resize(frames.frames.len(), None);
-            }
-            if bitmaps[shown].is_none() {
-                match Self::frame_bitmap(g, frames, shown, fit[3], fit[4], panel.less.get(), if cut.is_some() { bright } else { 100 }) {
-                    Ok(bitmap) => bitmaps[shown] = Some(bitmap),
-                    Err(_) => {
-                        panel.failed.set(true);
-                        return false;
-                    }
-                }
-            }
-            let Some(bitmap) = bitmaps[shown].as_ref() else { return false };
+            let Some((bitmap, id)) = panel.bake.get(g, path, &frames, frames.at(now_ms()), recipe) else { return false };
             let size = bitmap.GetSize();
             if size.width < 1.0 || size.height < 1.0 {
                 return false;
@@ -1080,14 +1068,14 @@ impl Theme {
             let (cx, cy) = (x + w / 2.0 + w * fit[0] as f32 / 100.0, y + h / 2.0 + h * fit[1] as f32 / 100.0);
             let dest = D2D_RECT_F { left: cx - dw / 2.0, top: cy - dh / 2.0, right: cx + dw / 2.0, bottom: cy + dh / 2.0 };
             if let Some(outline) = cut {
-                g.picture_in(outline, bitmap, [frames.frames[shown].as_ptr() as u64, (fit[3] as u64) << 32 | fit[4] as u32 as u64 ^ (bright as u64) << 48], &dest, alpha);
+                g.picture_in(outline, &bitmap, id, &dest, alpha);
                 return true;
             }
             let rounded = round > 0.0 && g.clip_round(x, y, w, h, round);
             if !rounded {
                 g.clip(x, y, w, h);
             }
-            g.picture_lit(bitmap, [frames.frames[shown].as_ptr() as u64, (fit[3] as u64) << 32 | fit[4] as u32 as u64], &dest, alpha, bright);
+            g.picture_lit(&bitmap, id, &dest, alpha, bright);
             if rounded {
                 g.unclip_round();
             } else {
@@ -1095,35 +1083,6 @@ impl Theme {
             }
         }
         true
-    }
-
-    /// One frame of the picture as a bitmap, with `cut` percent of its background (colour `key`) made see-through.
-    /// `less`: made this many times smaller. `bright`: in this brightness (percent).
-    unsafe fn frame_bitmap(g: &Gfx, frames: &Frames, shown: usize, cut: i32, key: i32, less: u32, bright: i32) -> Result<ID2D1Bitmap> {
-        let (w, h) = (&frames.w, &frames.h);
-        let Some(source) = frames.frames.get(shown) else { return Err(windows::core::Error::empty()) };
-        let cut_copy;
-        let pixels: &[u8] = if cut > 0 {
-            let mut copy = copy_of(source)?;
-            cut_background(&mut copy, *w as usize, *h as usize, cut, key);
-            cut_copy = copy;
-            &cut_copy
-        } else {
-            source
-        };
-        let small;
-        let (w, h, pixels) = if less > 1 {
-            small = shrink(pixels, *w as usize, *h as usize, less as usize)?;
-            (&(frames.w / less), &(frames.h / less), &small[..])
-        } else {
-            (w, h, pixels)
-        };
-        if bright != 100 {
-            let mut lit = copy_of(pixels)?;
-            brighten(&mut lit, bright);
-            return bitmap_of(g, *w, *h, &lit);
-        }
-        bitmap_of(g, *w, *h, pixels)
     }
 
     /// Draws the free pictures. False when none is seen.
@@ -1144,7 +1103,7 @@ impl Theme {
         let k = (W / pw).max(H / ph) * fit[2] as f32 / 100.0;
         let (w, h) = (pw * k, ph * k);
         // A moving GIF shows the frame whose time it is.
-        let Some((bitmap, id)) = picture.bitmap(g, (fit[2] < 100).then(|| w * g.scale()), (fit[3], fit[4])) else { return false };
+        let Some((bitmap, id)) = picture.bitmap(g, &self.back, (fit[2] < 100).then(|| w * g.scale()), &treat_of(&fit)) else { return false };
         let (cx, cy) = (W / 2.0 + W * fit[0] as f32 / 100.0, H / 2.0 + H * fit[1] as f32 / 100.0);
         let dest = D2D_RECT_F { left: cx - w / 2.0, top: cy - h / 2.0, right: cx + w / 2.0, bottom: cy + h / 2.0 };
         g.clip(0.0, 0.0, W, H);
@@ -1157,19 +1116,15 @@ impl Theme {
 /// Sets one value of a picture's fit; `None` puts position and size back.
 fn set_in(fit: &mut FitOf, which: Option<usize>, value: i32) {
     match which {
-        Some(k) => fit[k] = within(k, value),
+        Some(slot) => match number_at(slot) {
+            Some(k) => {
+                let mut treat = treat_of(fit);
+                treat.choose(k, value);
+                put_treat(fit, &treat);
+            }
+            None => fit[slot] = within(slot, value),
+        },
         None => fit[..3].copy_from_slice(&DEFAULT_FIT[..3]),
-    }
-}
-
-/// The premultiplied pixels in another brightness (10 to 150 percent), as `Gfx::picture_lit` shows it.
-fn brighten(px: &mut [u8], bright: i32) {
-    for p in px.chunks_exact_mut(4) {
-        let a = p[3] as i32;
-        for c in &mut p[..3] {
-            let v = *c as i32;
-            *c = (if bright <= 100 { v * bright / 100 } else { v + (a - v).max(0) * (bright - 100) / 100 }).clamp(0, 255) as u8;
-        }
     }
 }
 
@@ -1199,29 +1154,6 @@ fn smaller(pw: u32, ph: u32, w: f32, h: f32, size: i32) -> u32 {
     less
 }
 
-/// The premultiplied pixels made `n` times smaller: each new pixel is the middle of `n` x `n` old ones.
-fn shrink(px: &[u8], w: usize, h: usize, n: usize) -> Result<Vec<u8>> {
-    let (sw, sh) = (w / n, h / n);
-    let mut out = zeroed(sw * sh * 4)?;
-    for y in 0..sh {
-        for x in 0..sw {
-            let mut sum = [0u32; 4];
-            for row in y * n..(y + 1) * n {
-                let at = (row * w + x * n) * 4;
-                for p in px[at..at + n * 4].chunks_exact(4) {
-                    for (s, c) in sum.iter_mut().zip(p) {
-                        *s += *c as u32;
-                    }
-                }
-            }
-            for (o, s) in out[(y * sw + x) * 4..].iter_mut().zip(sum) {
-                *o = (s / (n * n) as u32) as u8;
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// The place of `path` in the list of background pictures; it is added when it is not there. The first
 /// one without a path.
 fn place_in(images: &mut Vec<String>, path: &str) -> usize {
@@ -1238,81 +1170,6 @@ fn place_in(images: &mut Vec<String>, path: &str) -> usize {
 pub unsafe fn bitmap_of(g: &Gfx, w: u32, h: u32, pixels: &[u8]) -> Result<ID2D1Bitmap> {
     let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
     g.t.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(pixels.as_ptr() as *const core::ffi::c_void), w * 4, &props)
-}
-
-/// Makes the picture's background see-through: every area of the background colour that reaches the
-/// picture's edge. The same colour inside the subject stays, as it is not connected to the edge.
-/// `cut` (1..100) is how far a colour may be from the background's to count as background.
-pub fn cut_background(px: &mut [u8], w: usize, h: usize, cut: i32, key: i32) {
-    if w == 0 || h == 0 || px.len() < w * h * 4 {
-        return;
-    }
-    // Colour of a pixel without its alpha: (b, g, r), or None when it is fully see-through already.
-    let colour = |px: &[u8], i: usize| -> Option<[i32; 3]> {
-        let a = px[i * 4 + 3] as i32;
-        if a == 0 {
-            return None;
-        }
-        Some([px[i * 4] as i32 * 255 / a, px[i * 4 + 1] as i32 * 255 / a, px[i * 4 + 2] as i32 * 255 / a])
-    };
-    let key = if key >= 0 {
-        [key & 0xFF, key >> 8 & 0xFF, key >> 16 & 0xFF]
-    } else {
-        match colour(px, 0) {
-            Some(c) => c,
-            None => return,
-        }
-    };
-    let limit = cut * 160 / 100;
-    const SOFT: i32 = 24;
-    let away = |px: &[u8], i: usize| -> i32 {
-        match colour(px, i) {
-            Some(c) => (c[0] - key[0]).abs().max((c[1] - key[1]).abs()).max((c[2] - key[2]).abs()),
-            None => 0,
-        }
-    };
-    // No memory for the work lists: the picture stays as it is (never the end of the process).
-    let mut seen: Vec<bool> = Vec::new();
-    let mut todo: Vec<usize> = Vec::new();
-    if seen.try_reserve_exact(w * h).is_err() || todo.try_reserve_exact(w * h).is_err() {
-        return;
-    }
-    seen.resize(w * h, false);
-    let start = |i: usize, seen: &mut Vec<bool>, todo: &mut Vec<usize>, px: &[u8]| {
-        if !seen[i] && away(px, i) <= limit {
-            seen[i] = true;
-            todo.push(i);
-        }
-    };
-    for x in 0..w {
-        start(x, &mut seen, &mut todo, px);
-        start((h - 1) * w + x, &mut seen, &mut todo, px);
-    }
-    for y in 0..h {
-        start(y * w, &mut seen, &mut todo, px);
-        start(y * w + w - 1, &mut seen, &mut todo, px);
-    }
-    while let Some(i) = todo.pop() {
-        px[i * 4..i * 4 + 4].fill(0);
-        let (x, y) = (i % w, i / w);
-        let around = [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)];
-        for n in around.into_iter().flatten() {
-            if seen[n] {
-                continue;
-            }
-            seen[n] = true;
-            let d = away(px, n);
-            if d <= limit {
-                todo.push(n);
-            } else if d < limit + SOFT {
-                // The rim of the subject fades out instead of ending in a hard step.
-                let keep = d - limit;
-                for c in &mut px[n * 4..n * 4 + 4] {
-                    *c = (*c as i32 * keep / SOFT) as u8;
-                }
-            }
-        }
-    }
 }
 
 /// Frame `i` of the file as premultiplied BGRA pixels: width, height, pixels.
@@ -1486,55 +1343,31 @@ mod tests {
     }
 
     #[test]
-    fn only_the_background_joined_to_the_edge_goes() {
-        // 5 x 5: white, a black ring in it, and a white middle inside the ring.
-        let ring = |x: usize, y: usize| (1..4).contains(&x) && (1..4).contains(&y) && (x, y) != (2, 2);
-        let picture: Vec<u8> = (0..25).flat_map(|i| if ring(i % 5, i / 5) { [0, 0, 0, 255] } else { [255; 4] }).collect();
-        for key in [-1, 0xFFFFFF] {
-            let mut px = picture.clone();
-            cut_background(&mut px, 5, 5, 20, key);
-            for i in 0..25 {
-                let (x, y) = (i % 5, i / 5);
-                let inside = (1..4).contains(&x) && (1..4).contains(&y);
-                assert_eq!(px[i * 4 + 3], if inside { 255 } else { 0 }, "{x},{y}");
-            }
-        }
-        // Another colour than the background's: nothing goes.
-        let mut px = picture.clone();
-        cut_background(&mut px, 5, 5, 20, 0x0000FF);
-        assert_eq!(px, picture);
-    }
-
-    #[test]
-    fn shrinking_takes_the_middle() {
-        let px: Vec<u8> = [0u8, 100, 200, 40].iter().flat_map(|v| [*v; 4]).collect();
-        assert_eq!(shrink(&px, 2, 2, 2).unwrap(), [85; 4]);
-        // An odd row and column at the end are left out.
-        assert_eq!(shrink(&[7; 3 * 3 * 4], 3, 3, 2).unwrap(), [7; 4]);
-    }
-
-    #[test]
     fn a_pictures_numbers_come_back() {
-        let fit = [-30, 12, 250, 40, 0xFFFFFF, 55, 80];
+        let old = |seven: [i32; 7]| {
+            let mut fit = DEFAULT_FIT;
+            fit[..7].copy_from_slice(&seven);
+            fit
+        };
+        let fit = old([-30, 12, 250, 40, 0xFFFFFF, 55, 80]);
+        // Nothing new is set: the file is as it was.
+        assert_eq!(fit_text(&fit), "-30*12*250*40*16777215*55*80");
+        let mut more = fit;
+        for (k, value) in [(treat::KEY2, 0x102030), (treat::FILTER, 2), (treat::BLUR, 400)] {
+            set_in(&mut more, Some(slot_of(k)), value);
+        }
+        assert_eq!((more[slot_of(treat::CUT2)], more[slot_of(treat::BLUR)]), (treat::CUT_NEW, 100));
+        assert_eq!(read_fit(fit_text(&more).split('*'), 100, 100), more);
         assert_eq!(read_fit(fit_text(&fit).split('*'), 100, 100), fit);
         // An older file ends after the colour: brightness and opacity were set for all together.
-        assert_eq!(read_fit("5*6*100*0*-1".split('*'), 38, 70), [5, 6, 100, 0, -1, 38, 70]);
+        assert_eq!(read_fit("5*6*100*0*-1".split('*'), 38, 70), old([5, 6, 100, 0, -1, 38, 70]));
         assert_eq!(read_fit(std::iter::empty(), 100, 100), DEFAULT_FIT);
-        assert_eq!(read_fit("x*999*1*-4*-9*0*900".split('*'), 100, 100), [0, 100, 10, 0, -1, 10, 100]);
+        assert_eq!(read_fit("x*999*1*-4*-9*0*900".split('*'), 100, 100), old([0, 100, 10, 0, -1, 10, 100]));
         // Older versions read the first five and leave the rest alone: their order must stay.
         assert_eq!(&DEFAULT_FIT[..5], &[0, 0, 100, 0, -1]);
         let mut moved = fit;
         set_in(&mut moved, None, 0);
-        assert_eq!(moved, [0, 0, 100, 40, 0xFFFFFF, 55, 80]);
-    }
-
-    #[test]
-    fn brightness_keeps_what_is_see_through() {
-        let mut px = [200, 100, 0, 255, 50, 50, 50, 100, 0, 0, 0, 0];
-        brighten(&mut px, 50);
-        assert_eq!(px, [100, 50, 0, 255, 25, 25, 25, 100, 0, 0, 0, 0]);
-        brighten(&mut px, 150);
-        assert_eq!(px, [177, 152, 127, 255, 62, 62, 62, 100, 0, 0, 0, 0]);
+        assert_eq!(moved, old([0, 0, 100, 40, 0xFFFFFF, 55, 80]));
     }
 
     #[test]

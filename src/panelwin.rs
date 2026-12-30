@@ -10,6 +10,7 @@
 //! lparam = the value. The owner answers with `set_caption`, `set_fit` and `set_picture`.
 
 mod layerpage;
+mod treatpage;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -39,7 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::draw::{Gfx, BOLD, CENTER, LEFT, RIGHT};
 use crate::{aim, bundle, knobs};
 use crate::layout::{GREEN, LIT};
-use crate::theme::{FitOf, Theme};
+use crate::theme::{slot_of, FitOf, Theme, DEFAULT_FIT};
+use crate::treat;
 pub use layerpage::{set_layers, LayerRows};
 
 pub const WM_PANEL: u32 = WM_APP + 0x61;
@@ -63,17 +65,27 @@ pub const SIZE: usize = 7;
 pub const RESET: usize = 8;
 /// This place was selected: the owner answers with what it holds.
 pub const SELECT: usize = 9;
-/// How much of the shown picture's background is cut away: lparam = 0 (none) .. 100.
-pub const CUT: usize = 10;
-/// The background's colour: lparam = 0xRRGGBB, or -1 = the colour of the picture's top left corner.
-pub const KEY: usize = 11;
-
+/// What is done to the shown picture's pixels: number k of treat.rs is action TREAT + k, lparam = its value.
+/// One more: no filters.
+pub const TREAT: usize = 300;
+pub const PLAIN_TONE: usize = TREAT + treat::COUNT;
+/// How much of its background is cut away, and the background's colour.
+pub const CUT: usize = TREAT + treat::CUT1;
+pub const KEY: usize = TREAT + treat::KEY1;
 /// Brightness of the picture shown: lparam = 10..150.
 pub const BRIGHT: usize = 12;
 
 /// Which value of a picture's fit an action sets.
 pub fn fit_of(action: usize) -> Option<usize> {
-    [MOVE_X, MOVE_Y, SIZE, CUT, KEY, BRIGHT, 0].iter().position(|a| *a == action)
+    match action {
+        MOVE_X => Some(0),
+        MOVE_Y => Some(1),
+        SIZE => Some(2),
+        BRIGHT => Some(5),
+        0 => Some(6),
+        TREAT..PLAIN_TONE => Some(slot_of(action - TREAT)),
+        _ => None,
+    }
 }
 /// Place LOOK: thickness of the lines in percent; colour of the outlines / of the text (lparam = 0xRRGGBB);
 /// both colours back to Voicemeeter's; the deck window back to its own size.
@@ -146,9 +158,9 @@ pub const LAYER_OPACITY: usize = 146;
 pub const LAYER_SIZE: usize = 147;
 pub const LAYER_RESET: usize = 148;
 pub const LAYER_MOVE: usize = 149;
-/// The chosen one's background: how much of it is removed (0..100), and its colour as with `KEY`.
-pub const LAYER_CUT: usize = 150;
-pub const LAYER_KEY: usize = 151;
+/// What is done to the chosen one's pixels, as with `TREAT` and `PLAIN_TONE`.
+pub const LAYER_TREAT: usize = 330;
+pub const LAYER_PLAIN_TONE: usize = LAYER_TREAT + treat::COUNT;
 /// Place LOOK: this window has another size now (see `percent`): to be saved.
 pub const SETTINGS_SIZE: usize = 152;
 /// Place BACKGROUND: the colour of the deck itself (lparam = 0xRRGGBB), and Voicemeeter's own again.
@@ -375,16 +387,11 @@ const PREV: Rc = (RX, 248.0, 34.0, 28.0);
 const NEXT_BTN: Rc = (RX + RW - 34.0, 248.0, 34.0, 28.0);
 const ADD: Rc = (RX, 286.0, 259.0, 30.0);
 const REMOVE_BTN: Rc = (RX + 267.0, 286.0, 259.0, 30.0);
-const SLIDER_Y: f32 = 330.0;
 const SLIDER_STEP: f32 = 32.0;
 /// The sliders' track: X and width.
 const TRACK_X: f32 = RX + 160.0;
 const TRACK_W: f32 = 290.0;
-const RESET_BTN: Rc = (RX, 500.0, 158.0, 30.0);
-const KEY_BTN: Rc = (RX + 166.0, 500.0, 158.0, 30.0);
-/// The eyedropper of the background colour.
-const KEY_PICK: Rc = (RX + 328.0, 500.0, 30.0, 30.0);
-const CORNER_BTN: Rc = (RX + 366.0, 500.0, 160.0, 30.0);
+const RESET_BTN: Rc = (RX, 502.0, 158.0, 28.0);
 /// On the "Colours and lines" page: the four colours (name, what it is without a colour of the user's),
 /// each in a row of its own with its swatch, "Change..." and "Reset"; and the window size button.
 const LOOK_COLOURS: [(&str, &str); 24] = [
@@ -616,25 +623,18 @@ struct Slide {
     wheel: i32,
     style: u8,
 }
-const PLACE_SLIDES: [Slide; 6] = [
+const PLACE_SLIDES: [Slide; 5] = [
     Slide { name: "Opacity", action: 0, low: 0, high: 100, default: 100, wheel: 2, style: 0 },
     Slide { name: "Brightness", action: BRIGHT, low: 10, high: 150, default: 100, wheel: 5, style: 0 },
     Slide { name: "Left / right", action: MOVE_X, low: -100, high: 100, default: 0, wheel: 1, style: 1 },
     Slide { name: "Up / down", action: MOVE_Y, low: -100, high: 100, default: 0, wheel: 1, style: 1 },
     Slide { name: "Size", action: SIZE, low: SIZE_MIN as i32, high: SIZE_MAX as i32, default: 100, wheel: 5, style: 0 },
-    Slide { name: "Remove background", action: CUT, low: 0, high: 100, default: 0, wheel: 2, style: 2 },
 ];
 /// Which value of the picture's fit each of them sets.
-const FIT_SLIDES: [usize; 6] = [6, 5, 0, 1, 2, 3];
-const BACKGROUND_SLIDES: [Slide; 7] = [
-    Slide { name: "Opacity", action: 0, low: 0, high: 100, default: 100, wheel: 2, style: 0 },
-    Slide { name: "Brightness", action: BRIGHT, low: 10, high: 150, default: 100, wheel: 5, style: 0 },
-    Slide { name: "Left / right", action: MOVE_X, low: -100, high: 100, default: 0, wheel: 1, style: 1 },
-    Slide { name: "Up / down", action: MOVE_Y, low: -100, high: 100, default: 0, wheel: 1, style: 1 },
-    Slide { name: "Size", action: SIZE, low: SIZE_MIN as i32, high: SIZE_MAX as i32, default: 100, wheel: 5, style: 0 },
-    Slide { name: "Remove background", action: CUT, low: 0, high: 100, default: 0, wheel: 2, style: 2 },
-    Slide { name: "Sleep after", action: SLEEP_AFTER, low: 0, high: 60, default: 10, wheel: 1, style: 3 },
-];
+const FIT_SLIDES: [usize; 5] = [6, 5, 0, 1, 2];
+/// The one more of the General page, and the number it goes by.
+const SLEEP_SLIDE: Slide = Slide { name: "Sleep after", action: SLEEP_AFTER, low: 0, high: 60, default: 10, wheel: 1, style: 3 };
+const SLEEP: usize = 99;
 /// The first of that page's sliders for the thickness of one place's lines.
 const LINE_SLIDES: usize = 12;
 /// After them: the two for the edge around the bars of the level meters.
@@ -688,14 +688,6 @@ fn look_slot(k: usize) -> usize {
     }
 }
 
-fn slides(place: usize) -> &'static [Slide] {
-    match place {
-        BACKGROUND => &BACKGROUND_SLIDES,
-        LOOK => &LOOK_SLIDES,
-        _ => &PLACE_SLIDES,
-    }
-}
-
 // Colours, beside the deck's own.
 // Dark mode: neutral tones of this window's own (not the deck's blue-grey ones).
 const BG: u32 = 0x111111;
@@ -732,8 +724,6 @@ enum Hit {
     Remove,
     Slider(usize),
     Reset,
-    Key,
-    Corner,
     /// The meter style button and the header names button of the "Colours and lines" page.
     Style,
     /// A piece of the header (0..5), shown or hidden.
@@ -759,9 +749,8 @@ enum Hit {
     /// The "Change..." and the "Reset" button of colour n on the "Colours and lines" page.
     Change(usize),
     ResetOne(usize),
-    /// The eyedropper of colour n on that page, and the one of a picture's background colour.
+    /// The eyedropper of colour n on that page.
     Dropper(usize),
-    KeyDropper,
     /// The colour of the deck itself.
     BaseChange,
     BaseDropper,
@@ -777,6 +766,8 @@ enum Hit {
     Size,
     /// A control of the free pictures.
     Layer(layerpage::Part),
+    /// A tab of a picture's page, or a button of one.
+    Pick(treatpage::Pick),
 }
 
 /// What a click leads to, done after the window's state is let go of (the owner calls back into it).
@@ -848,7 +839,9 @@ impl Row {
     /// Colours and lines: `fit` = line thickness, outline colour, text colour, fader colour (-1 = none of the user's).
     pub fn look(theme: &Theme) -> Row {
         let colour = |c: Option<u32>| c.map(|c| c as i32).unwrap_or(-1);
-        Row { caption: String::new(), note: "", opacity: 100, path: None, count: 0, fit: [theme.lines as i32, colour(theme.outlines), colour(theme.text), colour(theme.fader), colour(theme.fader_line), 100, 100], shape: 0.0, extra: [colour(theme.fader_text), colour(theme.meter), colour(theme.meter_back), colour(theme.meter_frame), theme.meter_bars as i32, colour(theme.meter_mid), theme.meter_opacity as i32, theme.meter_bright as i32, colour(theme.meter_top), theme.brand.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>(), colour(theme.handle), colour(theme.sep), colour(theme.tape_edge), colour(theme.tape_btn), theme.shown[0] as i32, theme.shown[1] as i32, theme.shown[2] as i32, theme.handle_size as i32, theme.shown[3] as i32, colour(theme.lit[0]), colour(theme.lit[1]), colour(theme.lit[2]), colour(theme.lit[3]), colour(theme.lit[4]), colour(theme.lit[5]), theme.sep_thick as i32, theme.sep_opacity as i32, theme.surround.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>() + ((theme.arrows as i32) << 3), colour(theme.lit[6]), colour(theme.lit[7]), colour(theme.lit[8]), colour(theme.marks), theme.meter_fall as i32, theme.sleep_after as i32, theme.knob.size as i32, theme.knob.detail_back as i32, theme.knob.limit_back as i32, theme.knob.pad_solid as i32], knob: theme.knob }
+        let mut fit = DEFAULT_FIT;
+        fit[..5].copy_from_slice(&[theme.lines as i32, colour(theme.outlines), colour(theme.text), colour(theme.fader), colour(theme.fader_line)]);
+        Row { caption: String::new(), note: "", opacity: 100, path: None, count: 0, fit, shape: 0.0, extra: [colour(theme.fader_text), colour(theme.meter), colour(theme.meter_back), colour(theme.meter_frame), theme.meter_bars as i32, colour(theme.meter_mid), theme.meter_opacity as i32, theme.meter_bright as i32, colour(theme.meter_top), theme.brand.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>(), colour(theme.handle), colour(theme.sep), colour(theme.tape_edge), colour(theme.tape_btn), theme.shown[0] as i32, theme.shown[1] as i32, theme.shown[2] as i32, theme.handle_size as i32, theme.shown[3] as i32, colour(theme.lit[0]), colour(theme.lit[1]), colour(theme.lit[2]), colour(theme.lit[3]), colour(theme.lit[4]), colour(theme.lit[5]), theme.sep_thick as i32, theme.sep_opacity as i32, theme.surround.iter().enumerate().map(|(n, b)| (*b as i32) << n).sum::<i32>() + ((theme.arrows as i32) << 3), colour(theme.lit[6]), colour(theme.lit[7]), colour(theme.lit[8]), colour(theme.marks), theme.meter_fall as i32, theme.sleep_after as i32, theme.knob.size as i32, theme.knob.detail_back as i32, theme.knob.limit_back as i32, theme.knob.pad_solid as i32], knob: theme.knob }
     }
 
     /// Every entry of the window's list.
@@ -886,6 +879,8 @@ struct State {
     preview: Option<ID2D1Bitmap>,
     /// The General page shows the free pictures.
     free: bool,
+    /// Which tab of a picture's page is shown (`treatpage::PANES`).
+    pane: usize,
     /// The controls of the deck, for where each setting works.
     widgets: Vec<crate::layout::Widget>,
     /// The small picture of the deck, and its number in `aim::shot`.
@@ -1111,6 +1106,7 @@ pub unsafe fn open(owner: HWND, rows: &[Row]) {
             preview_of: None,
             preview: None,
             free: false,
+            pane: 0,
             widgets: crate::layout::build(&mut crate::layout::Params::new()),
             view: None,
             found: None,
@@ -1220,21 +1216,49 @@ impl State {
         self.row().count > 0
     }
 
+    /// The page shows a picture that can be changed.
+    fn pictured(&self) -> bool {
+        if self.on_layers() { !self.layers.rows.is_empty() } else { self.has_picture() }
+    }
+
     fn slides(&self) -> &'static [Slide] {
-        if self.on_layers() {
-            return &layerpage::LAYER_SLIDES;
+        if self.selected == LOOK {
+            return &LOOK_SLIDES;
         }
-        slides(self.selected)
+        match self.pane {
+            treatpage::REMOVE => &treatpage::REMOVE_SLIDES,
+            treatpage::FILTERS => &treatpage::FILTER_SLIDES,
+            _ if self.on_layers() => &layerpage::LAYER_SLIDES,
+            _ => &PLACE_SLIDES,
+        }
+    }
+
+    fn slide(&self, k: usize) -> Option<&'static Slide> {
+        if self.sleep(k) { Some(&SLEEP_SLIDE) } else { self.slides().get(k) }
+    }
+
+    /// The numbers of the sliders on the page.
+    fn slider_numbers(&self) -> impl Iterator<Item = usize> {
+        (0..self.slides().len()).chain(self.sleep(SLEEP).then_some(SLEEP))
+    }
+
+    /// Slider `k` sets this number of what is done to the picture (see treat.rs).
+    fn treat_slot(&self, k: usize) -> Option<usize> {
+        if self.selected == LOOK || self.pane == treatpage::PLACE { None } else { self.slides().get(k).map(|slide| slide.action - TREAT) }
     }
 
     /// Which value of the row's fit a slider sets.
     fn slot(&self, k: usize) -> usize {
-        if self.selected == LOOK { 0 } else { FIT_SLIDES[k.min(5)] }
+        match self.treat_slot(k) {
+            Some(number) => slot_of(number),
+            None if self.selected == LOOK => 0,
+            None => FIT_SLIDES[k.min(FIT_SLIDES.len() - 1)],
+        }
     }
 
     /// The slider "Sleep after" of the General page.
     fn sleep(&self, k: usize) -> bool {
-        self.selected == BACKGROUND && !self.free && k == 6
+        self.selected == BACKGROUND && !self.free && k == SLEEP
     }
 
     /// The height of a slider's row.
@@ -1242,7 +1266,7 @@ impl State {
         if self.on_layers() {
             layerpage::STEP
         } else if self.selected == BACKGROUND {
-            27.0
+            25.0
         } else if self.selected == LOOK {
             SLIDER_STEP
         } else {
@@ -1266,7 +1290,7 @@ impl State {
     fn slider_value(&self, k: usize) -> i32 {
         let row = self.row();
         if self.on_layers() {
-            return self.layers.rows.get(self.layers.at).map_or(0, |row| row.value(k));
+            return self.layers.rows.get(self.layers.at).map_or(0, |row| self.treat_slot(k).map_or_else(|| row.value(k), |k| row.treat.get(k)));
         }
         if self.selected == LOOK && k >= EDGE_SLIDES {
             return row.knob.edge_look[k - EDGE_SLIDES] as i32;
@@ -1297,12 +1321,10 @@ impl State {
             Hit::Add => true,
             Hit::Previous | Hit::Next => !look && several,
             Hit::Remove => picture || look,
-            Hit::Reset => !look && picture,
-            Hit::Key => picture || look,
+            Hit::Reset => !look && picture && self.pane == treatpage::PLACE,
             Hit::BaseReset => self.row().extra[1] >= 0,
             // Only a colour the user set can be put back.
             Hit::ResetOne(n) => look && look_colour(self.row(), n) >= 0,
-            Hit::Corner | Hit::KeyDropper => !look && picture,
             Hit::Change(_) | Hit::Dropper(_) | Hit::Style | Hit::Brand(_) | Hit::Surround(_) | Hit::Toggle(_) => look,
             Hit::Preset(n) => n < 5 || n >= 10 || Theme::preset_exists(n - 5),
             Hit::BoxRemove => boxed(self.tab).is_some_and(|place| self.rows[place].count > 0),
@@ -1328,17 +1350,14 @@ impl State {
 
     /// Top of slider k's row on the page shown, if it is there.
     fn slider_top(&self, k: usize) -> Option<f32> {
-        if k >= self.slides().len() {
-            return None;
-        }
-        if self.on_layers() {
-            return Some(layerpage::slider_top(k));
-        }
         if self.sleep(k) {
             return Some(SLEEP_Y);
         }
+        if k >= self.slides().len() {
+            return None;
+        }
         if self.selected != LOOK {
-            return Some(self.spot((RX, SLIDER_Y - 2.0, RW, 0.0)).1 + self.step() * k as f32);
+            return Some(self.pane_slider(k));
         }
         tab_layout(self.tab).0.into_iter().find_map(|(item, y)| matches!(item, Item::Slide(n) if n == k).then_some(y + 3.0))
     }
@@ -1348,7 +1367,7 @@ impl State {
         if x < RX || x >= RX + RW {
             return None;
         }
-        (0..self.slides().len()).find(|k| self.slider_enabled(*k) && self.slider_top(*k).is_some_and(|top| y >= top && y < top + self.step()))
+        self.slider_numbers().find(|k| self.slider_enabled(*k) && self.slider_top(*k).is_some_and(|top| y >= top && y < top + self.step()))
     }
 
     /// What is at the point. Controls that cannot be used now are not found.
@@ -1426,6 +1445,9 @@ impl State {
             }
             return Hit::Nothing;
         }
+        if let Some(hit) = self.pick_hit(x, y) {
+            return hit;
+        }
         if matches!(self.selected, HANDLES | KNOBS | POPUPS | 0..=4 | ROUND..=ROUND_LAST) && inside(jump_rect(self.selected), x, y) {
             return Hit::Jump;
         }
@@ -1450,7 +1472,7 @@ impl State {
         if inside(self.spot(ADD), x, y) {
             return Hit::Add;
         }
-        for (rect, hit) in [(PREV, Hit::Previous), (NEXT_BTN, Hit::Next), (REMOVE_BTN, Hit::Remove), (RESET_BTN, Hit::Reset), (KEY_BTN, Hit::Key), (KEY_PICK, Hit::KeyDropper), (CORNER_BTN, Hit::Corner)] {
+        for (rect, hit) in [(PREV, Hit::Previous), (NEXT_BTN, Hit::Next), (REMOVE_BTN, Hit::Remove), (RESET_BTN, Hit::Reset)] {
             if self.usable(hit) && inside(self.spot(rect), x, y) {
                 return hit;
             }
@@ -1460,17 +1482,20 @@ impl State {
 
     /// Sets a slider's value. The message for the owner, when the value changed.
     fn set_slider(&mut self, k: usize, value: i32) -> Act {
-        let Some(slide) = self.slides().get(k) else { return Act::Nothing };
+        let Some(slide) = self.slide(k) else { return Act::Nothing };
         let value = value.clamp(slide.low, slide.high);
         if value == self.slider_value(k) {
             return Act::Nothing;
         }
         if self.on_layers() {
-            let at = self.layers.at;
+            let (at, number) = (self.layers.at, self.treat_slot(k));
             if let Some(row) = self.layers.rows.get_mut(at) {
-                row.put(k, value);
+                match number {
+                    Some(number) => row.treat.set(number, value),
+                    None => row.put(k, value),
+                }
             }
-            return Act::Send(BACKGROUND, slide.action, value as isize);
+            return Act::Send(BACKGROUND, number.map_or(slide.action, |number| LAYER_TREAT + number), value as isize);
         }
         let selected = self.selected;
         let (slot, sleep) = (self.slot(k), self.sleep(k));
@@ -1500,7 +1525,7 @@ impl State {
 
     /// The slider's value for a mouse position on its track.
     fn slider_at(&self, k: usize, x: f32) -> i32 {
-        let Some(slide) = self.slides().get(k) else { return 0 };
+        let Some(slide) = self.slide(k) else { return 0 };
         let (low, high) = (slide.low, slide.high);
         let t = ((x - TRACK_X) / TRACK_W).clamp(0.0, 1.0);
         low + (t * (high - low) as f32).round() as i32
@@ -1598,7 +1623,7 @@ impl State {
                 None => Act::Nothing,
             },
             // A double click puts the slider back to its default.
-            Hit::Slider(k) if double => self.set_slider(k, self.slides().get(k).map(|s| s.default).unwrap_or(0)),
+            Hit::Slider(k) if double => self.set_slider(k, self.slide(k).map(|s| s.default).unwrap_or(0)),
             Hit::Slider(k) => {
                 self.drag = Some(k);
                 self.set_slider(k, self.slider_at(k, x))
@@ -1657,23 +1682,18 @@ impl State {
             Hit::Add => Act::AddDialog(place),
             Hit::Remove => Act::Send(place, REMOVE, 0),
             Hit::Reset => Act::Send(place, RESET, 0),
-            Hit::Key => {
-                let key = self.row().fit[4];
-                Act::ColourDialog(place, KEY, if key >= 0 { key as u32 } else { 0xFFFFFF })
-            }
             Hit::BaseChange => {
                 let base = self.row().extra[1];
                 Act::ColourDialog(place, BASE, if base >= 0 { base as u32 } else { crate::draw::BG })
             }
             Hit::BaseDropper => Act::Pick(place, BASE),
             Hit::BaseReset => Act::Send(place, BASE_RESET, 0),
-            Hit::KeyDropper => Act::Pick(place, KEY),
-            Hit::Corner => Act::Send(place, KEY, -1),
             Hit::Preset(11) => Act::ShareTheme,
             Hit::Preset(12) => Act::OpenTheme,
             Hit::Preset(n) => Act::Send(place, PRESET, n as isize),
             Hit::Size => Act::Send(place, RESET_SIZE, 0),
             Hit::Layer(part) => self.layer_up(part),
+            Hit::Pick(pick) => self.pick_up(pick),
             Hit::Jump => {
                 self.tab = match place {
                     KNOBS => FADERS_TAB,
@@ -1724,12 +1744,11 @@ impl State {
                 let top = tab_layout(self.tab).0.into_iter().find_map(|(item, y)| matches!(item, Item::Colour(c) if c == n).then_some(y)).unwrap_or(ITEMS_Y);
                 (look_name(n).0.to_string(), if now >= 0 { (action, now as isize) } else { look_reset(n) }, colour_row(top))
             }
-            None if action == LAYER_KEY => self.layer_asked(),
             None if action == BASE => {
                 let base = self.rows[BACKGROUND].extra[1];
                 ("Main background".to_string(), if base >= 0 { (BASE, base as isize) } else { (BASE_RESET, 0) }, colour_row(BASE_Y))
             }
-            _ => ("Background to remove".to_string(), (action, self.rows[place.min(TOTAL - 1)].fit[4] as isize), (RX, self.spot(KEY_BTN).1, RW, KEY_BTN.3)),
+            _ => self.treat_asked(action.wrapping_sub(self.treat_action(0).1).min(treat::COUNT - 1)),
         }
     }
 
@@ -1746,7 +1765,7 @@ impl State {
         let step = self.step();
         let Some(y) = self.slider_top(k) else { return };
         let cy = y + step / 2.0;
-        let Some(slide) = self.slides().get(k) else { return };
+        let Some(slide) = self.slide(k) else { return };
         let usable = self.slider_enabled(k);
         let value = self.slider_value(k);
         let active = usable && (self.drag == Some(k) || (self.drag.is_none() && self.hover == Hit::Slider(k)));
@@ -2000,23 +2019,12 @@ impl State {
         g.text(&caption, RX + 42.0, prev.1, RW - 84.0, prev.3, 13.0, 0, if noted { WARN } else if picture { SOFT } else { OFF_TEXT }, CENTER);
         self.button(g, self.spot(ADD), "Add picture...", Hit::Add, true);
         self.button(g, self.spot(REMOVE_BTN), "Remove this picture", Hit::Remove, picture);
-        for k in 0..self.slides().len() {
-            self.slider(g, k);
+        self.slider_numbers().for_each(|k| self.slider(g, k));
+        self.draw_panes(g);
+        if self.pane == treatpage::PLACE {
+            self.button(g, self.spot(RESET_BTN), "Reset position and size", Hit::Reset, picture);
         }
-        self.button(g, self.spot(RESET_BTN), "Reset position and size", Hit::Reset, picture);
-        self.button(g, self.spot(KEY_BTN), "Background colour...", Hit::Key, picture);
-        self.dropper(g, self.spot(KEY_PICK), Hit::KeyDropper, picture, (self.selected, KEY));
-        self.button(g, self.spot(CORNER_BTN), "Colour from corner", Hit::Corner, picture);
-        // Which background colour is in use: a green outline, and the picked colour itself.
-        if picture {
-            let key = row.fit[4];
-            let (x, y, w, h) = self.spot(if key >= 0 { KEY_BTN } else { CORNER_BTN });
-            g.rr_o(x, y, w, h, 7.0, 1.4, GREEN, 1.0);
-            if key >= 0 {
-                g.rr(x + 6.0, y + 10.0, 10.0, 10.0, 2.5, key as u32, 1.0);
-                g.rr_o(x + 6.0, y + 10.0, 10.0, 10.0, 2.5, 1.0, TEXT, 1.0);
-            }
-        }
+        let help = self.pane_help();
         if background {
             self.draw_base(g);
             g.text("Themes", RX, 469.0, 120.0, 20.0, 12.0, BOLD, TITLE, LEFT);
@@ -2032,11 +2040,11 @@ impl State {
             self.button(g, SIZE_BTN, "Reset window size", Hit::Size, true);
             g.text("Load, Open and New (the original look) replace what is shown now: save it first.", RX, 610.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             g.text("Sleep after: seconds in another program until the deck stops drawing.", RX, 626.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
-            g.text("Drag a slider, turn the mouse wheel over it, or double-click it to put it back.", RX, 642.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+            g.text(if self.pane == treatpage::PLACE { "Drag a slider, turn the mouse wheel over it, or double-click it to put it back." } else { help[0] }, RX, 642.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             return;
         }
-        g.text("Drag a slider, turn the mouse wheel over it, or double-click it to put it back. Size 100 % = fills the place.", RX, 539.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
-        g.text("Remove background makes the plain colour around the picture see-through. Higher = cuts more.", RX, 555.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+        g.text(help[0], RX, 539.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+        g.text(help[1], RX, 555.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
         if self.selected == HANDLES {
             g.text("The picture takes the place of the small square of every panel.", RX, 572.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             self.button(g, JUMP_BTN, "Colour, size, show / hide of the handles...", Hit::Jump, true);
@@ -2436,7 +2444,7 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             let turned = (wparam.0 >> 16 & 0xFFFF) as i16 as i32;
             let notches = if turned.abs() >= 120 { turned / 120 } else { turned.signum() };
             let act = with(|state| match state.slider_row(x, y) {
-                Some(k) if state.drag.is_none() => state.set_slider(k, state.slider_value(k) + notches * state.slides().get(k).map(|s| s.wheel).unwrap_or(1)),
+                Some(k) if state.drag.is_none() => state.set_slider(k, state.slider_value(k) + notches * state.slide(k).map(|s| s.wheel).unwrap_or(1)),
                 _ => Act::Nothing,
             })
             .unwrap_or(Act::Nothing);

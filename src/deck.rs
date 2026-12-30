@@ -1907,6 +1907,7 @@ pub(crate) unsafe fn run() -> Result<()> {
     let state = Box::into_raw(app);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
     SetTimer(hwnd, TIMER, 33, None);
+    crate::bake::set_deck(hwnd);
     if embedded {
         embed::set_deck(hwnd);
         // The host's own painting, and that of its other children, must not draw over the deck.
@@ -2428,6 +2429,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             WM_NCDESTROY => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 embed::set_deck(HWND::default());
+                crate::bake::set_deck(HWND::default());
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             // A click for the original is passed on now that the button is up again, unless the mouse was
@@ -2780,8 +2782,8 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                                 layer.size = value.clamp(layers::SIZE_MIN as isize, layers::SIZE_MAX as isize) as f32;
                             }
                         }
-                        (panelwin::BACKGROUND, panelwin::LAYER_CUT) => app.theme.cut_layer(Some(value as i32), None),
-                        (panelwin::BACKGROUND, panelwin::LAYER_KEY) => app.theme.cut_layer(None, Some(value as i32)),
+                        (panelwin::BACKGROUND, panelwin::LAYER_TREAT..=panelwin::LAYER_PLAIN_TONE) => app.theme.treat_layer(Some(action - panelwin::LAYER_TREAT).filter(|_| action < panelwin::LAYER_PLAIN_TONE), value as i32),
+                        (panelwin::BACKGROUND, panelwin::PLAIN_TONE) => app.theme.plain_tone(None),
                         (panelwin::BACKGROUND, panelwin::LAYER_RESET) => app.theme.layers.reset(),
                         (panelwin::BACKGROUND, panelwin::LAYER_MOVE) => app.theme.layers.arrange(value != 0),
                         (panelwin::BACKGROUND, panelwin::LAYER_BRIGHT) => {
@@ -2916,6 +2918,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                         panelwin::PREVIOUS => app.theme.step_picture(panel, false),
                         panelwin::NEXT => app.theme.step_picture(panel, true),
                         panelwin::RESET => app.theme.set_fit(panel, None, 0),
+                        panelwin::PLAIN_TONE => app.theme.plain_tone(Some(panel)),
                         _ => {
                             if let Some(which) = panelwin::fit_of(action) {
                                 app.theme.set_fit(panel, Some(which), lparam.0 as i32);

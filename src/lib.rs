@@ -6,6 +6,7 @@
 
 mod aim;
 mod apps;
+mod bake;
 mod bundle;
 mod colours;
 mod deck;

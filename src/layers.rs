@@ -5,16 +5,17 @@
 //! Also the store of decoded pictures that the free pictures, the main background and the panels share: a
 //! file is read once, however many of them show it.
 
-use std::cell::{Cell, Ref, RefCell};
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
+use crate::bake::Bake;
 use crate::draw::{Gfx, BOLD, CENTER, LEFT};
 use crate::layout::{GREEN, H, W};
-use crate::theme::{bitmap_of, copy_of, cut_background, fetch, now_ms, tell_news, zeroed, Decoding, Frames, Got, Trouble};
+use crate::theme::{fetch, now_ms, tell_news, Decoding, Frames, Got, Trouble};
+use crate::treat::{self, Recipe, Treat};
 
 /// So many free pictures at most.
 pub const LIMIT: usize = 10;
@@ -46,13 +47,11 @@ pub fn name_of(path: &str) -> String {
 }
 
 
-/// A picture file, decoded once, with its bitmaps for the current render target.
+/// A picture file, decoded once.
 pub struct Shared {
     path: String,
-    frames: RefCell<Option<Frames>>,
+    frames: RefCell<Option<Arc<Frames>>>,
     pending: RefCell<Option<Decoding>>,
-    /// Each made when first drawn: the frame, how many times its size was halved, and its background's cut.
-    bitmaps: RefCell<HashMap<(usize, u8, Cut), ID2D1Bitmap>>,
     /// The file could not be read: do not try again on every frame.
     failed: Cell<bool>,
     trouble: Cell<Option<Trouble>>,
@@ -60,7 +59,7 @@ pub struct Shared {
 
 impl Shared {
     fn new(path: &str) -> Shared {
-        Shared { path: path.to_string(), frames: RefCell::new(None), pending: RefCell::new(None), bitmaps: RefCell::new(HashMap::new()), failed: Cell::new(false), trouble: Cell::new(None) }
+        Shared { path: path.to_string(), frames: RefCell::new(None), pending: RefCell::new(None), failed: Cell::new(false), trouble: Cell::new(None) }
     }
 
     /// Width and height of the picture, once it is decoded.
@@ -72,7 +71,7 @@ impl Shared {
             match unsafe { fetch(&self.path, &self.pending, None) } {
                 Got::Ready(frames) => {
                     self.trouble.set(frames.cut);
-                    *self.frames.borrow_mut() = Some(frames);
+                    *self.frames.borrow_mut() = Some(Arc::new(frames));
                     tell_news();
                 }
                 Got::Wait => return None,
@@ -88,9 +87,9 @@ impl Shared {
     }
 
     /// Its frames, once it is decoded.
-    pub fn frames(&self) -> Option<Ref<'_, Frames>> {
+    pub fn frames(&self) -> Option<Arc<Frames>> {
         self.ready()?;
-        Ref::filter_map(self.frames.borrow(), |frames| frames.as_ref()).ok()
+        self.frames.borrow().clone()
     }
 
     pub fn failed(&self) -> bool {
@@ -100,47 +99,10 @@ impl Shared {
     /// The frame to show now, as a bitmap, and the number that tells its pixels from others (see
     /// `Gfx::picture`). `width`: the pixels it will take on the screen; a much larger picture is halved
     /// until it is near that, as drawing it so much smaller would leave pixels out. None = as it is.
-    pub fn bitmap(&self, g: &Gfx, width: Option<f32>, cut: Cut) -> Option<(ID2D1Bitmap, [u64; 2])> {
-        self.ready()?;
-        let frames = self.frames.borrow();
-        let frames = frames.as_ref()?;
-        let shown = frames.at(now_ms());
-        let source = frames.frames.get(shown)?;
+    pub fn bitmap(&self, g: &Gfx, bake: &Bake, width: Option<f32>, treat: &Treat) -> Option<crate::bake::Shown> {
+        let frames = self.frames()?;
         let halved = width.map_or(0, |width| halvings(frames.w, frames.h, width));
-        // Without a cut the colour does not matter.
-        let cut = if cut.0 > 0 { cut } else { (0, -1) };
-        let id = [source.as_ptr() as u64, halved as u64 | (cut.0 as u64) << 8 | (cut.1 as u32 as u64) << 32];
-        let mut bitmaps = self.bitmaps.borrow_mut();
-        if let Some(bitmap) = bitmaps.get(&(shown, halved, cut)) {
-            return Some((bitmap.clone(), id));
-        }
-        let made = (0..halved).try_fold((None::<Vec<u8>>, frames.w, frames.h), |(px, w, h), _| {
-            let less = half(px.as_deref().unwrap_or(source), w as usize, h as usize)?;
-            Some((Some(less), w / 2, h / 2))
-        });
-        // The background goes after the halving: there is much less to look through then.
-        let made = made.and_then(|(px, w, h)| {
-            if cut.0 <= 0 {
-                return Some((px, w, h));
-            }
-            let mut px = match px {
-                Some(px) => px,
-                None => copy_of(source).ok()?,
-            };
-            cut_background(&mut px, w as usize, h as usize, cut.0, cut.1);
-            Some((Some(px), w, h))
-        });
-        let bitmap = made.and_then(|(px, w, h)| unsafe { bitmap_of(g, w, h, px.as_deref().unwrap_or(source)) }.ok());
-        match bitmap {
-            Some(bitmap) => {
-                bitmaps.insert((shown, halved, cut), bitmap.clone());
-                Some((bitmap, id))
-            }
-            None => {
-                self.failed.set(true);
-                None
-            }
-        }
+        bake.get(g, &self.path, &frames, frames.at(now_ms()), Recipe { treat: treat.working(), halved, less: 1, bright: 100 })
     }
 }
 
@@ -151,22 +113,6 @@ fn halvings(w: u32, h: u32, width: f32) -> u8 {
         n += 1;
     }
     n
-}
-
-/// Premultiplied BGRA pixels at half the width and height: each the mean of four. None without memory.
-fn half(px: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
-    let (nw, nh) = (w / 2, h / 2);
-    let mut out = zeroed(nw * nh * 4).ok()?;
-    for (y, line) in out.chunks_exact_mut((nw * 4).max(1)).enumerate() {
-        let above = &px[y * 2 * w * 4..][..w * 4];
-        let below = &px[(y * 2 + 1) * w * 4..][..w * 4];
-        for ((to, a), b) in line.chunks_exact_mut(4).zip(above.chunks_exact(8)).zip(below.chunks_exact(8)) {
-            for c in 0..4 {
-                to[c] = ((a[c] as u32 + a[c + 4] as u32 + b[c] as u32 + b[c + 4] as u32 + 2) / 4) as u8;
-            }
-        }
-    }
-    Some(out)
 }
 
 /// The decoded pictures of the background, the free pictures and the panels.
@@ -196,16 +142,8 @@ impl Store {
                 p.trouble.set(None);
             } else if gone && p.trouble.get() == Some(Trouble::CutRoom) {
                 p.trouble.set(None);
-                p.bitmaps.borrow_mut().clear();
                 *p.frames.borrow_mut() = None;
             }
-        }
-    }
-
-    /// Lets go of the bitmaps of `path`: another cut is wanted.
-    pub fn forget(&self, path: &str) {
-        for p in self.0.borrow().iter().filter(|p| p.path == path) {
-            p.bitmaps.borrow_mut().clear();
         }
     }
 
@@ -214,17 +152,15 @@ impl Store {
         self.0.borrow().iter().find(|p| p.path == path)?.trouble.get()
     }
 
-    /// The bitmaps belong to a render target that is gone.
+    /// The render target is new: what failed is tried again.
     pub fn new_target(&self) {
         for p in self.0.borrow().iter() {
-            p.bitmaps.borrow_mut().clear();
             p.failed.set(false);
         }
     }
 }
 
 /// One free picture.
-#[derive(Clone)]
 pub struct Layer {
     pub path: String,
     /// The middle, in the deck's units.
@@ -237,13 +173,15 @@ pub struct Layer {
     pub bright: u8,
     pub shown: bool,
     pub treat: Treat,
+    /// Its bitmaps.
+    pub bake: Bake,
     /// The picture's own width and height, once known.
     shape: Cell<(f32, f32)>,
 }
 
 impl Layer {
     fn new(path: String) -> Layer {
-        Layer { path, x: W / 2.0, y: H / 2.0, size: SIZE_NEW as f32, opacity: 100, bright: 100, shown: true, cut: (0, -1), shape: Cell::new((1.0, 1.0)) }
+        Layer { path, x: W / 2.0, y: H / 2.0, size: SIZE_NEW as f32, opacity: 100, bright: 100, shown: true, treat: Treat::default(), bake: Bake::default(), shape: Cell::new((1.0, 1.0)) }
     }
 
     /// Where it is drawn: never quite outside the window.
@@ -281,7 +219,7 @@ impl Layer {
         let Some(shape) = picture.ready() else { return false };
         self.shape.set(shape);
         let (x, y, w, h) = self.rect();
-        let Some((bitmap, id)) = picture.bitmap(g, Some(w * g.scale()), self.cut) else { return false };
+        let Some((bitmap, id)) = picture.bitmap(g, &self.bake, Some(w * g.scale()), &self.treat) else { return false };
         g.picture_lit(&bitmap, id, &D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, self.opacity as f32 / 100.0, self.bright as i32);
         true
     }
@@ -330,7 +268,8 @@ pub struct Layers {
 }
 
 impl Layers {
-    /// From the settings file: path*x*y*size*opacity*shown*cut*colour*brightness, separated by |.
+    /// From the settings file: path*x*y*size*opacity*shown*cut*colour*brightness, then the rest of the `Treat`,
+    /// separated by |.
     pub fn parse(text: &str) -> Layers {
         let mut out = Layers::default();
         for entry in text.split('|').map(str::trim).filter(|s| !s.is_empty()).take(LIMIT) {
@@ -345,8 +284,13 @@ impl Layers {
             layer.size = number(layer.size, SIZE_MIN as f32, SIZE_MAX as f32);
             layer.opacity = number(100.0, 0.0, 100.0) as u8;
             layer.shown = number(1.0, 0.0, 1.0) > 0.5;
-            layer.cut = (number(0.0, 0.0, 100.0) as i32, number(-1.0, -1.0, 0xFF_FFFF as f32) as i32);
+            for k in 0..2 {
+                layer.treat.set(k, number(treat::usual(k) as f32, -1.0, 0xFF_FFFF as f32) as i32);
+            }
             layer.bright = number(100.0, 10.0, 150.0) as u8;
+            for k in 2..treat::COUNT {
+                layer.treat.set(k, number(treat::usual(k) as f32, -100.0, 0xFF_FFFF as f32) as i32);
+            }
             out.list.push(layer);
         }
         out.at = out.list.len().saturating_sub(1);
@@ -354,8 +298,13 @@ impl Layers {
     }
 
     pub fn text(&self) -> String {
-        let all: Vec<String> = self.list.iter().map(|l| format!("{}*{:.1}*{:.1}*{:.2}*{}*{}*{}*{}*{}", l.path, l.x, l.y, l.size, l.opacity, l.shown as u8, l.cut.0, l.cut.1, l.bright)).collect();
-        all.join("|")
+        let one = |l: &Layer| {
+            let start = format!("{}*{:.1}*{:.1}*{:.2}*{}*{}*{}*{}*{}", l.path, l.x, l.y, l.size, l.opacity, l.shown as u8, l.treat.get(treat::CUT1), l.treat.get(treat::KEY1), l.bright);
+            // The rest as far as something is set.
+            let own = (2..treat::COUNT).rev().find(|k| l.treat.get(*k) != treat::usual(*k)).map_or(2, |k| k + 1);
+            (2..own).fold(start, |text, k| format!("{text}*{}", l.treat.get(k)))
+        };
+        self.list.iter().map(one).collect::<Vec<_>>().join("|")
     }
 
     /// Adds a picture on top of the others, in the middle of the deck, and chooses it. False when there
@@ -574,15 +523,17 @@ mod tests {
         all.list[1].bright = 45;
         all.list[1].set_offset(Some(-25), None);
         assert_eq!(all.list[1].offset().0, -25);
-        (all.list[0].cut, all.list[1].cut) = ((35, 0xFF_FFFF), (100, -1));
+        for (n, k, value) in [(0, treat::CUT1, 35), (0, treat::KEY1, 0xFF_FFFF), (1, treat::CUT1, 100), (1, treat::KEY2, 0xFF_FFFE), (1, treat::CONTRAST, -40), (1, treat::CROP, 77)] {
+            all.list[n].treat.set(k, value);
+        }
         let text = all.text();
         let again = Layers::parse(&text);
         assert_eq!(again.text(), text);
         assert!(!again.on && again.list.len() == 2 && !again.list[1].shown && again.list[1].opacity == 7);
-        assert_eq!((again.list[0].cut, again.list[1].cut), ((35, 0xFF_FFFF), (100, -1)));
+        assert!(again.list.iter().zip(&all.list).all(|(a, b)| a.treat == b.treat));
         assert_eq!((again.list[0].bright, again.list[1].bright, again.list[1].offset().0), (100, 45, -25));
         // A file of an older version: nothing is cut.
-        assert_eq!(Layers::parse(r"C:\a.png*800*400*40*100*1").list[0].cut, (0, -1));
+        assert_eq!(Layers::parse(r"C:\a.png*800*400*40*100*1").list[0].treat, Treat::default());
     }
 
     #[test]
@@ -665,7 +616,5 @@ mod tests {
         assert_eq!(halvings(4000, 3000, 501.0), 2);
         assert_eq!(halvings(100, 100, 500.0), 0);
         assert_eq!(halvings(4000, 1, 5.0), 0);
-        let px: Vec<u8> = (0..3 * 2 * 4).map(|n| n as u8 * 4).collect();
-        assert_eq!(half(&px, 3, 2), Some(vec![32, 36, 40, 44]));
     }
 }

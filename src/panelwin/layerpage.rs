@@ -2,15 +2,16 @@
 //! previews, the topmost first, and the sliders of the chosen one (see layers.rs).
 
 use super::*;
-use crate::layers::{name_of, Cut, LIMIT, SIZE_MAX, SIZE_MIN, SIZE_NEW};
+use crate::layers::{name_of, LIMIT, SIZE_MAX, SIZE_MIN, SIZE_NEW};
+use crate::treat::Treat;
 
 /// One free picture as this page shows it.
 #[derive(Clone)]
 pub struct LayerRow {
     path: String,
-    /// The sliders' values, but the last one's: opacity, brightness, left / right, up / down, size.
+    /// The sliders' values: opacity, brightness, left / right, up / down, size.
     pub(super) values: [i32; 5],
-    pub(super) cut: Cut,
+    pub(super) treat: Treat,
     shown: bool,
     /// Why it is not shown, or not whole ("" = all is well).
     note: &'static str,
@@ -26,18 +27,20 @@ pub struct LayerRows {
 
 impl LayerRow {
     pub(super) fn value(&self, k: usize) -> i32 {
-        self.values.get(k).copied().unwrap_or(self.cut.0)
+        self.values.get(k).copied().unwrap_or(0)
     }
 
     pub(super) fn put(&mut self, k: usize, value: i32) {
-        *self.values.get_mut(k).unwrap_or(&mut self.cut.0) = value;
+        if let Some(slot) = self.values.get_mut(k) {
+            *slot = value;
+        }
     }
 }
 
 impl LayerRows {
     pub fn of(theme: &Theme) -> LayerRows {
         let layers = &theme.layers;
-        let rows = layers.list.iter().enumerate().map(|(n, l)| LayerRow { note: theme.layer_note(n), path: l.path.clone(), values: [l.opacity as i32, l.bright as i32, l.offset().0, l.offset().1, l.size.round() as i32], shown: l.shown, cut: l.cut }).collect();
+        let rows = layers.list.iter().enumerate().map(|(n, l)| LayerRow { note: theme.layer_note(n), path: l.path.clone(), values: [l.opacity as i32, l.bright as i32, l.offset().0, l.offset().1, l.size.round() as i32], shown: l.shown, treat: l.treat }).collect();
         LayerRows { rows, at: layers.at, moving: layers.on }
     }
 }
@@ -47,10 +50,6 @@ pub(super) enum Part {
     Add,
     Move,
     Reset,
-    /// The colour of the background to remove: the colour window, the eyedropper, the picture's corner.
-    Key,
-    Dropper,
-    Corner,
     /// With the picture's place in the list.
     Row(usize),
     Up(usize),
@@ -59,13 +58,12 @@ pub(super) enum Part {
     Remove(usize),
 }
 
-pub(super) const LAYER_SLIDES: [Slide; 6] = [
+pub(super) const LAYER_SLIDES: [Slide; 5] = [
     Slide { name: "Opacity", action: LAYER_OPACITY, low: 0, high: 100, default: 100, wheel: 2, style: 0 },
     Slide { name: "Brightness", action: LAYER_BRIGHT, low: 10, high: 150, default: 100, wheel: 5, style: 0 },
     Slide { name: "Left / right", action: LAYER_X, low: -100, high: 100, default: 0, wheel: 1, style: 1 },
     Slide { name: "Up / down", action: LAYER_Y, low: -100, high: 100, default: 0, wheel: 1, style: 1 },
     Slide { name: "Size", action: LAYER_SIZE, low: SIZE_MIN, high: SIZE_MAX, default: SIZE_NEW, wheel: 2, style: 0 },
-    Slide { name: "Remove background", action: LAYER_CUT, low: 0, high: 100, default: 0, wheel: 2, style: 2 },
 ];
 
 /// The height of a slider's row here.
@@ -74,19 +72,14 @@ pub(super) const STEP: f32 = 24.0;
 const ADD: Rc = (RX, 50.0, 259.0, 30.0);
 const MOVE: Rc = (RX + 267.0, 50.0, 259.0, 30.0);
 const LIST_Y: f32 = 112.0;
-const PITCH: f32 = 36.0;
-const RESET: Rc = (RX, 625.0, 158.0, 28.0);
-const KEY_BUTTON: Rc = (RX + 166.0, 625.0, 158.0, 28.0);
-const KEY_DROPPER: Rc = (RX + 328.0, 625.0, 28.0, 30.0);
-const KEY_CORNER: Rc = (RX + 366.0, 625.0, 160.0, 28.0);
-
-pub(super) fn slider_top(k: usize) -> f32 {
-    480.0 + STEP * k as f32
-}
+const PITCH: f32 = 34.0;
+const RESET: Rc = (RX, 622.0, 158.0, 28.0);
+/// The tabs of the chosen picture.
+pub(super) const PANES_Y: f32 = 463.0;
 
 /// The row on line `line` of the list, and its buttons.
 fn row_rect(line: usize) -> Rc {
-    (RX, LIST_Y + PITCH * line as f32, RW, 32.0)
+    (RX, LIST_Y + PITCH * line as f32, RW, 31.0)
 }
 
 fn row_button(line: usize, part: Part) -> Rc {
@@ -125,7 +118,8 @@ impl State {
         let count = self.layers.rows.len();
         match part {
             Part::Add => count < LIMIT,
-            Part::Move | Part::Reset | Part::Key | Part::Dropper | Part::Corner => count > 0,
+            Part::Move => count > 0,
+            Part::Reset => count > 0 && self.pane == treatpage::PLACE,
             Part::Up(n) => n + 1 < count,
             Part::Down(n) => n > 0,
             _ => true,
@@ -133,7 +127,7 @@ impl State {
     }
 
     pub(super) fn layer_hit(&self, x: f32, y: f32) -> Hit {
-        for (rect, part) in [(ADD, Part::Add), (MOVE, Part::Move), (RESET, Part::Reset), (KEY_BUTTON, Part::Key), (KEY_DROPPER, Part::Dropper), (KEY_CORNER, Part::Corner)] {
+        for (rect, part) in [(ADD, Part::Add), (MOVE, Part::Move), (RESET, Part::Reset)] {
             if self.layer_usable(part) && inside(rect, x, y) {
                 return Hit::Layer(part);
             }
@@ -150,16 +144,9 @@ impl State {
         Hit::Nothing
     }
 
-    /// How the chosen picture's background is removed.
-    fn layer_cut(&self) -> Cut {
-        self.layers.rows.get(self.layers.at).map_or((0, -1), |row| row.cut)
-    }
-
-    /// See `State::asked`. Where nothing was removed before, putting the colour back turns that off again.
-    pub(super) fn layer_asked(&self) -> (String, (usize, isize), Rc) {
-        let (cut, colour) = self.layer_cut();
-        let back = if cut > 0 { (LAYER_KEY, colour as isize) } else { (LAYER_CUT, 0) };
-        ("Background to remove".to_string(), back, (RX, KEY_BUTTON.1, RW, KEY_BUTTON.3))
+    /// What was done to the chosen picture.
+    pub(super) fn layer_treat(&self) -> Treat {
+        self.layers.rows.get(self.layers.at).map_or_else(Treat::default, |row| row.treat)
     }
 
     /// A button of the page was pressed.
@@ -169,12 +156,6 @@ impl State {
             Part::Add => Act::LayerDialog,
             Part::Move => send(LAYER_MOVE, !self.layers.moving as usize),
             Part::Reset => send(LAYER_RESET, 0),
-            Part::Key => {
-                let colour = self.layer_cut().1;
-                Act::ColourDialog(BACKGROUND, LAYER_KEY, if colour >= 0 { colour as u32 } else { 0xFFFFFF })
-            }
-            Part::Dropper => Act::Pick(BACKGROUND, LAYER_KEY),
-            Part::Corner => Act::Send(BACKGROUND, LAYER_KEY, -1),
             Part::Row(n) => send(LAYER_PICK, n),
             Part::Up(n) => send(LAYER_UP, n),
             Part::Down(n) => send(LAYER_DOWN, n),
@@ -272,24 +253,12 @@ impl State {
                 }
             }
         }
-        g.fill(RX, 476.0, RW, 1.0, RING, 1.0);
-        for k in 0..LAYER_SLIDES.len() {
-            self.slider(g, k);
+        g.fill(RX, 456.0, RW, 1.0, RING, 1.0);
+        self.slider_numbers().for_each(|k| self.slider(g, k));
+        self.draw_panes(g);
+        if self.pane == treatpage::PLACE {
+            self.button(g, RESET, "Reset position and size", Hit::Layer(Part::Reset), !rows.is_empty());
         }
-        self.button(g, RESET, "Reset position and size", Hit::Layer(Part::Reset), !rows.is_empty());
-        self.button(g, KEY_BUTTON, "Background colour...", Hit::Layer(Part::Key), !rows.is_empty());
-        self.dropper(g, KEY_DROPPER, Hit::Layer(Part::Dropper), !rows.is_empty(), (BACKGROUND, LAYER_KEY));
-        self.button(g, KEY_CORNER, "Colour from corner", Hit::Layer(Part::Corner), !rows.is_empty());
-        // The background colour in use, while something is removed.
-        let (cut, colour) = self.layer_cut();
-        if cut > 0 {
-            let (x, y, w, h) = if colour >= 0 { KEY_BUTTON } else { KEY_CORNER };
-            g.rr_o(x, y, w, h, 7.0, 1.4, GREEN, 1.0);
-            if colour >= 0 {
-                g.rr(x + 6.0, y + 10.0, 10.0, 10.0, 2.5, colour as u32, 1.0);
-                g.rr_o(x + 6.0, y + 10.0, 10.0, 10.0, 2.5, 1.0, TEXT, 1.0);
-            }
-        }
-        g.text("Move pictures: drag them on the deck, or a corner to resize. The deck's controls wait until it is off.", RX, 656.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+        g.text(if self.pane == treatpage::PLACE { "Move pictures: drag them on the deck, or a corner to resize. The deck's controls wait until it is off." } else { self.pane_help()[0] }, RX, 656.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
     }
 }
