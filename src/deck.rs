@@ -2782,6 +2782,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                         }
                         (panelwin::BACKGROUND, panelwin::LAYER_CUT) => app.theme.cut_layer(Some(value as i32), None),
                         (panelwin::BACKGROUND, panelwin::LAYER_KEY) => app.theme.cut_layer(None, Some(value as i32)),
+                        (panelwin::BACKGROUND, panelwin::LAYER_CROP) => app.theme.crop_layer(crate::crop::Crop::unpack(value as i64)),
                         (panelwin::BACKGROUND, panelwin::LAYER_RESET) => app.theme.layers.reset(),
                         (panelwin::BACKGROUND, panelwin::LAYER_MOVE) => app.theme.layers.arrange(value != 0),
                         (panelwin::BACKGROUND, panelwin::LAYER_BRIGHT) => {

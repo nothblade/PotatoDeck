@@ -158,6 +158,8 @@ pub const BASE_RESET: usize = 154;
 pub const LAYER_BRIGHT: usize = 155;
 pub const LAYER_X: usize = 156;
 pub const LAYER_Y: usize = 157;
+/// The part of it that is shown: `Crop::pack`.
+pub const LAYER_CROP: usize = 300;
 /// Place BACKGROUND: write the settings to their file now, and use the settings of a shared theme (`take_picked`).
 pub const SAVE_NOW: usize = 158;
 pub const OPEN_THEME: usize = 159;
@@ -893,6 +895,8 @@ struct State {
     /// The colour that was pointed at to come here.
     found: Option<usize>,
     layers: LayerRows,
+    /// The free picture being cropped: its page shows only that.
+    crop: Option<layerpage::Cropping>,
     /// Their small previews by file (None = it cannot be read).
     thumbs: HashMap<String, Option<ID2D1Bitmap>>,
 }
@@ -1115,6 +1119,7 @@ pub unsafe fn open(owner: HWND, rows: &[Row]) {
             view: None,
             found: None,
             layers: LayerRows::default(),
+            crop: None,
             thumbs: HashMap::new(),
         })
     });
@@ -1222,6 +1227,9 @@ impl State {
 
     fn slides(&self) -> &'static [Slide] {
         if self.on_layers() {
+            if self.crop.is_some() {
+                return &[];
+            }
             return &layerpage::LAYER_SLIDES;
         }
         slides(self.selected)
@@ -1527,6 +1535,7 @@ impl State {
             self.tab = tab.min(TABS.len() - 1);
         }
         self.free = place == BACKGROUND && tab == 1;
+        self.crop = None;
         self.found = spot;
         self.select(place)
     }
@@ -1605,6 +1614,7 @@ impl State {
             }
             _ => {
                 self.pressed = hit;
+                self.crop_down(x, y);
                 Act::Nothing
             }
         }
@@ -1612,7 +1622,7 @@ impl State {
 
     /// The mouse button went up at the point: a button pressed and let go of on itself does its work.
     fn up(&mut self, x: f32, y: f32) -> Act {
-        let dragged = self.drag.take().is_some();
+        let dragged = self.drag.take().is_some() | self.crop_up();
         let pressed = std::mem::replace(&mut self.pressed, Hit::Nothing);
         let hit = self.hit(x, y);
         self.hover = hit;
@@ -1795,6 +1805,7 @@ impl State {
         // The preview follows the picture shown in the selected place.
         // (In the handles' and the faders' section of "Colours and lines": the picture of its box.)
         let shown = match boxed(self.tab) {
+            _ if self.crop.is_some() => self.crop.as_ref().map(|c| c.path.clone()),
             Some(place) if self.selected == LOOK => self.rows[place].path.clone(),
             _ => self.row().path.clone(),
         };
@@ -1942,7 +1953,7 @@ impl State {
     unsafe fn draw_place(&self, g: &Gfx) {
         let row = self.row();
         let picture = row.count > 0;
-        g.text(self.heading(), RX, 12.0, RW, 30.0, 20.0, BOLD, TEXT, LEFT);
+        g.text(if self.crop.is_some() { "Crop picture" } else { self.heading() }, RX, 12.0, RW, 30.0, 20.0, BOLD, TEXT, LEFT);
         if let Some((first, n)) = several(self.selected) {
             for k in 0..n {
                 self.chip(g, chip_rect(first, k), &chip_name(first, k), first + k, self.selected);
@@ -2355,7 +2366,9 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 if let Some(k) = state.drag {
                     return (state.set_slider(k, state.slider_at(k, x)), track);
                 }
-                state.hover = state.hit(x, y);
+                if !state.crop_moved(x, y) {
+                    state.hover = state.hit(x, y);
+                }
                 (Act::Nothing, track)
             })
             .unwrap_or((Act::Nothing, false));
@@ -2380,10 +2393,9 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             let _ = GetCursorPos(&mut pt);
             let _ = ScreenToClient(window, &mut pt);
             let (x, y) = point(pt.x, pt.y);
-            if !in_grip(x, y) {
-                return DefWindowProcW(window, msg, wparam, lparam);
-            }
-            SetCursor(LoadCursorW(None, IDC_SIZENWSE).unwrap_or_default());
+            let cursor = if in_grip(x, y) { Some(IDC_SIZENWSE) } else { with(|state| state.crop_cursor(x, y)).flatten() };
+            let Some(cursor) = cursor else { return DefWindowProcW(window, msg, wparam, lparam) };
+            SetCursor(LoadCursorW(None, cursor).unwrap_or_default());
             return LRESULT(1);
         }
         // A double click on the grip: the normal size.
@@ -2421,6 +2433,7 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             if msg == WM_CANCELMODE || lparam.0 != window.0 as isize {
                 with(|state| {
                     state.drag = None;
+                    state.crop_up();
                     state.sizing = None;
                     state.pressed = Hit::Nothing;
                 });
@@ -2456,7 +2469,9 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             let act = match wparam.0 {
                 // Bit 30: held down since before, when it closed the colour window or the eyedropper.
                 0x1B if lparam.0 >> 30 & 1 == 1 => Act::Nothing,
-                // First it ends the moving of pictures.
+                // First it ends the cropping, then the moving of pictures. Enter keeps the crop.
+                0x1B if with(|state| state.crop.take()).flatten().is_some() => Act::Nothing,
+                0x0D => with(|state| state.crop_done()).unwrap_or(Act::Nothing),
                 0x1B if with(|state| state.layers.moving).unwrap_or(false) => Act::Send(BACKGROUND, LAYER_MOVE, 0),
                 0x1B => {
                     back_to_owner();
@@ -2465,7 +2480,7 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 }
                 // Not while a slider is dragged or a button is held: the mouse would then work on another place.
                 0x26 | 0x28 => with(|state| {
-                    if state.drag.is_some() || state.pressed != Hit::Nothing {
+                    if state.drag.is_some() || state.pressed != Hit::Nothing || state.crop.is_some() {
                         return Act::Nothing;
                     }
                     let at = state.at();

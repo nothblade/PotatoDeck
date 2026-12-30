@@ -8,6 +8,7 @@ mod aim;
 mod apps;
 mod bundle;
 mod colours;
+mod crop;
 mod deck;
 mod detail;
 mod draw;

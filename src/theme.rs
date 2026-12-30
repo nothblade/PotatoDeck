@@ -21,6 +21,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
 use crate::draw::Gfx;
 use crate::knobs;
+use crate::crop::Crop;
 use crate::layers::{name_of, Layers, Store};
 use crate::layout::{H, W};
 
@@ -751,6 +752,11 @@ impl Theme {
         }
     }
 
+    /// Which part of the chosen free picture is shown.
+    pub fn crop_layer(&mut self, crop: Crop) {
+        self.layers.crop(crop, &self.store);
+    }
+
     /// Call when pictures came or went: the others' decoded files are let go of.
     pub fn pictures_changed(&mut self) {
         let places = self.panels.iter().enumerate().filter(|(i, _)| !in_knob(*i)).filter_map(|(_, p)| p.paths.get(p.current));
@@ -1054,7 +1060,7 @@ impl Theme {
             if !rounded {
                 g.clip(x, y, w, h);
             }
-            g.picture_lit(bitmap, [frames.frames[shown].as_ptr() as u64, (fit[3] as u64) << 32 | fit[4] as u32 as u64], &dest, alpha, bright);
+            g.picture_lit(bitmap, [frames.frames[shown].as_ptr() as u64, (fit[3] as u64) << 32 | fit[4] as u32 as u64], &dest, alpha, bright, None);
             if rounded {
                 g.unclip_round();
             } else {
@@ -1115,7 +1121,7 @@ impl Theme {
         let (cx, cy) = (W / 2.0 + W * fit[0] as f32 / 100.0, H / 2.0 + H * fit[1] as f32 / 100.0);
         let dest = D2D_RECT_F { left: cx - w / 2.0, top: cy - h / 2.0, right: cx + w / 2.0, bottom: cy + h / 2.0 };
         g.clip(0.0, 0.0, W, H);
-        g.picture_lit(&bitmap, id, &dest, fit[6] as f32 / 100.0, fit[5]);
+        g.picture_lit(&bitmap, id, &dest, fit[6] as f32 / 100.0, fit[5], None);
         g.unclip();
         true
     }

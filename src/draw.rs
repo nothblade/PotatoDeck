@@ -689,15 +689,17 @@ impl Gfx {
 
     /// The same in the picture's own brightness (percent): a black or a white veil over it, only where the
     /// picture is, and as strong as the picture is solid.
-    pub fn picture_lit(&self, bitmap: &ID2D1Bitmap, id: [u64; 2], dest: &D2D_RECT_F, alpha: f32, bright: i32) {
-        self.picture(bitmap, id, dest, alpha, None);
+    #[allow(clippy::too_many_arguments)]
+    pub fn picture_lit(&self, bitmap: &ID2D1Bitmap, id: [u64; 2], dest: &D2D_RECT_F, alpha: f32, bright: i32, source: Option<&D2D_RECT_F>) {
+        self.picture(bitmap, id, dest, alpha, source);
         if bright == 100 {
             return;
         }
         let (hex, veil) = if bright < 100 { (0x000000, 100 - bright) } else { (0xFFFFFF, bright - 100) };
         let veil = veil as f32 / 100.0 * alpha;
         self.col(hex, veil);
-        if self.noted(22, &[dest.left, dest.top, dest.right, dest.bottom, veil]) {
+        let from = source.copied().unwrap_or_default();
+        if self.noted(22, &[dest.left, dest.top, dest.right, dest.bottom, veil, from.left, from.top, from.right, from.bottom]) {
             for n in [bitmap.as_raw() as u64, id[0], id[1]] {
                 self.mix(n);
             }
@@ -707,7 +709,7 @@ impl Gfx {
             // Windows only takes a picture as a mask with this switched off.
             let was = self.t.GetAntialiasMode();
             self.t.SetAntialiasMode(windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
-            self.t.FillOpacityMask(bitmap, &self.b, windows::Win32::Graphics::Direct2D::D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(dest), None);
+            self.t.FillOpacityMask(bitmap, &self.b, windows::Win32::Graphics::Direct2D::D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(dest), source.map(|r| r as *const _));
             self.t.SetAntialiasMode(was);
         }
     }
