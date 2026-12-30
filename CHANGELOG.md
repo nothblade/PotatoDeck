@@ -3,6 +3,12 @@
 What is new and what was fixed in each version, the newest first.
 To update, close Voicemeeter and run `update.bat`.
 
+## 2.3 - 2026-12-30
+
+New
+- "Undo theme change" on the Background and themes page brings back the look that Load, New theme or Open shared
+  replaced, saved or not. A second click goes back again.
+
 ## 2.2 - 2026-12-30
 
 New

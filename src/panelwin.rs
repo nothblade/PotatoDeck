@@ -255,12 +255,15 @@ fn list_rect(n: usize) -> Rc {
 }
 
 /// On the General page: the themes (0..5 save, 5..10 load, 10 a new theme, 11 share, 12 open a shared one).
-const PRESETS: usize = 13;
+const PRESETS: usize = 14;
+/// The one of them that brings back the look from before the last Load, New theme or Open shared.
+pub const UNDO: isize = 13;
 fn preset_rect(n: usize) -> Rc {
     let w = (RW - 24.0) / 5.0;
     match n {
         0..=4 => (RX + (w + 6.0) * n as f32, 489.0, w, 27.0),
         5..=9 => (RX + (w + 6.0) * (n - 5) as f32, 519.0, w, 27.0),
+        13 => (RX + 372.0, 468.0, 154.0, 19.0),
         _ => (RX + 133.0 * (n - 10) as f32, 549.0, 127.0, 28.0),
     }
 }
@@ -1528,6 +1531,7 @@ impl State {
             // Only a colour the user set can be put back.
             Hit::ResetOne(n) => look && look_colour(self.row(), n) >= 0,
             Hit::Change(_) | Hit::Dropper(_) | Hit::Style | Hit::Brand(_) | Hit::Surround(_) | Hit::Toggle(_) => look,
+            Hit::Preset(13) => Theme::before_exists(),
             Hit::Preset(n) => n < 5 || n >= 10 || Theme::preset_exists(n - 5),
             Hit::BoxRemove => boxed(self.tab).is_some_and(|place| self.rows[place].count > 0),
             Hit::BoxPrevious | Hit::BoxNext => boxed(self.tab).is_some_and(|place| self.rows[place].count > 1),
@@ -2303,8 +2307,9 @@ impl State {
             self.button(g, preset_rect(10), "New theme", Hit::Preset(10), true);
             self.button(g, preset_rect(11), "Share theme...", Hit::Preset(11), true);
             self.button(g, preset_rect(12), "Open shared...", Hit::Preset(12), true);
+            self.button(g, preset_rect(13), "Undo theme change", Hit::Preset(13), self.usable(Hit::Preset(13)));
             self.button(g, SIZE_BTN, "Reset window size", Hit::Size, true);
-            g.text("Load, Open and New (the original look) replace what is shown now: save it first.", RX, 610.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+            g.text("Load, Open and New (the original look) replace what is shown now; Undo brings it back.", RX, 610.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             g.text("Sleep after: seconds in another program until the deck stops drawing.", RX, 626.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             g.text(if self.pane == treatpage::PLACE { "Drag a slider, turn the mouse wheel over it, or double-click it to put it back." } else { help[0] }, RX, 642.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             return;

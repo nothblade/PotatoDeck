@@ -515,6 +515,19 @@ fn write_config(path: &std::path::Path, text: &str) {
     }
 }
 
+/// The look as it was put there by the last Load, New theme or Open shared (see `Theme::just_replaced`).
+static UNTOUCHED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// A settings text without the sizes of the windows, which are not part of a theme.
+fn without_sizes(text: &str) -> String {
+    text.lines().filter(|line| !line.starts_with("width=") && !line.starts_with("settings_size=")).map(|line| format!("{line}\n")).collect()
+}
+
+/// Only what is seen of a settings text: also without the list of the colours used last.
+fn look_of(text: &str) -> String {
+    without_sizes(text).lines().filter(|line| !line.starts_with("colours_used=")).map(|line| format!("{line}\n")).collect()
+}
+
 /// The text of the settings file; empty when there is none yet.
 /// A file that is there but cannot be read is left alone for the rest of this run (`KEEP_FILE`).
 /// The embedded edition's first start takes over the look saved by a standalone program beside the DLL
@@ -676,9 +689,38 @@ impl Theme {
         self.save();
         let (Some(from), Some(to)) = (config_path(), Theme::preset_path(n)) else { return };
         if let Ok(text) = std::fs::read_to_string(from) {
-            let text: String = text.lines().filter(|line| !line.starts_with("width=") && !line.starts_with("settings_size=")).map(|line| format!("{line}\n")).collect();
-            write_config(&to, &text);
+            write_config(&to, &without_sizes(&text));
         }
+    }
+
+    /// The file of the look that Load, New theme or Open shared replaced, beside the settings file.
+    fn before_path() -> Option<std::path::PathBuf> {
+        Some(config_path()?.with_file_name("potatodeck_before.cfg"))
+    }
+
+    pub fn before_exists() -> bool {
+        Theme::before_path().is_some_and(|p| p.exists())
+    }
+
+    /// To be called when a loaded, new or opened look is in use: until the user changes something in it,
+    /// replacing it by another does not push out the look kept for `undo`.
+    pub fn just_replaced(&self) {
+        self.save();
+        *UNTOUCHED.lock().unwrap_or_else(|e| e.into_inner()) = Theme::saved().map(|text| look_of(&text));
+    }
+
+    /// Brings back the look from before the last Load, New theme or Open shared. The one shown now takes
+    /// its place, so that a second call undoes the first.
+    pub fn undo(width: i32) -> Option<Theme> {
+        if KEEP_FILE.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let before = Theme::before_path()?;
+        let (old, now) = (std::fs::read_to_string(&before).ok()?, Theme::saved()?);
+        write_config(&config_path()?, &format!("width={width}\n{old}"));
+        write_config(&before, &without_sizes(&now));
+        *UNTOUCHED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Some(Theme::load())
     }
 
     /// Makes saved theme n the settings in use, or with `None` the look the deck starts with. The
@@ -705,6 +747,12 @@ impl Theme {
     pub fn take(text: &str, width: i32) -> Option<Theme> {
         if KEEP_FILE.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
+        }
+        if let (Some(before), Some(now)) = (Theme::before_path(), Theme::saved()) {
+            let untouched = UNTOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+            if untouched.as_deref() != Some(look_of(&now).as_str()) {
+                write_config(&before, &without_sizes(&now));
+            }
         }
         write_config(&config_path()?, &format!("width={width}\n{text}"));
         Some(Theme::load())
@@ -1682,6 +1730,13 @@ mod tests {
         let mut moved = fit;
         set_in(&mut moved, None, 0);
         assert_eq!(moved, old([0, 0, 100, 40, 0xFFFFFF, 55, 80]));
+    }
+
+    #[test]
+    fn sizes_and_used_colours_are_no_part_of_the_look() {
+        let text = "width=1645\r\nimage=a.png\nsettings_size=90\ncolours_used=FF0000\ntext=FFFFFF\n";
+        assert_eq!(without_sizes(text), "image=a.png\ncolours_used=FF0000\ntext=FFFFFF\n");
+        assert_eq!(look_of(text), "image=a.png\ntext=FFFFFF\n");
     }
 
     #[test]

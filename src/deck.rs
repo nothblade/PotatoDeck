@@ -2992,10 +2992,14 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                             let new = match action {
                                 panelwin::OPEN_THEME => panelwin::take_picked().and_then(|text| theme::Theme::take(&text, width)),
                                 _ if value == 10 => theme::Theme::load_preset(None, width),
+                                _ if value == panelwin::UNDO => theme::Theme::undo(width),
                                 _ => theme::Theme::load_preset(Some((value - 5).clamp(0, 4) as usize), width),
                             };
                             if let Some(theme) = new {
                                 app.theme = theme;
+                                if action == panelwin::OPEN_THEME || value != panelwin::UNDO {
+                                    app.theme.just_replaced();
+                                }
                                 // Every page of the settings window shows the new theme.
                                 for place in 0..panelwin::COUNT {
                                     panelwin::set_row(place, panelwin::Row::of(&app.theme, place));

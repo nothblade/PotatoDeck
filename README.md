@@ -100,7 +100,8 @@ Voicemeeter's own files are not changed: opened from its own shortcut, Voicemeet
 - **Share a theme**: "Share theme..." on the Background and themes page writes one `.potatotheme` file with all its
   pictures inside. Whoever gets it presses "Open shared..." there.
 - **Themes**: the Background and themes page of the settings window keeps up to five complete looks (Save 1-5, Load 1-5)
-  and has **New theme** to go back to the original look. They are stored as `potatodeck_theme1.cfg` ...
+  and has **New theme** to go back to the original look. **Undo theme change** brings back what Load, New theme or
+  Open shared replaced, even if it was not saved. They are stored as `potatodeck_theme1.cfg` ...
   `potatodeck_theme5.cfg` beside the settings file.
 - **Sleep after** (General page): how many seconds after you turn to another program the interface stops
   drawing. A change in the mixer is still shown while it sleeps.

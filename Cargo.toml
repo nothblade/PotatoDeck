@@ -1,6 +1,6 @@
 [package]
 name = "potatodeck"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 description = "A custom control surface for Voicemeeter Potato, laid out like the original mixer and linked to it through the Voicemeeter Remote API."
 
