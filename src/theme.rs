@@ -8,6 +8,7 @@
 //! process when memory is short.
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use windows::core::{Result, HSTRING};
 use windows::Win32::Foundation::GENERIC_READ;
@@ -163,6 +164,25 @@ impl Drop for Frames {
 static USED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The settings file could not be read although it is there: it is never written over in this run.
 static KEEP_FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Several places are being changed at once: the file is written once, at the end.
+static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// While it lives, nothing is written to the settings file.
+pub struct Hold;
+
+impl Hold {
+    pub fn new() -> Hold {
+        HOLD.store(true, std::sync::atomic::Ordering::Relaxed);
+        Hold
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        HOLD.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// One picture is decoded at a time on the helper threads.
 static DECODING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -327,7 +347,7 @@ pub struct PanelImage {
     /// The knobs' picture only, which has frames of its own, no larger than a knob needs: the shown picture, while a
     /// helper thread reads it (embedded edition), and the size in which it could not be had. The other
     /// places take their pictures from `Theme::store`.
-    pixels: RefCell<Option<Frames>>,
+    pixels: RefCell<Option<Rc<Frames>>>,
     pending: RefCell<Option<Decoding>>,
     refused: Cell<u32>,
     failed: Cell<bool>,
@@ -631,7 +651,7 @@ impl Theme {
 
     pub fn save(&self) {
         // A colour that is only being tried in the colour window is not written.
-        if crate::colours::trying() {
+        if crate::colours::trying() || HOLD.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         if KEEP_FILE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -813,6 +833,34 @@ impl Theme {
         self.changed(i);
     }
 
+    /// The file of the picture shown in place `i`.
+    pub fn shown(&self, i: usize) -> Option<&String> {
+        self.panels[i].paths.get(self.panels[i].current)
+    }
+
+    /// Shows the picture `path` in place `i`, if it is one of its pictures.
+    pub fn show_path(&mut self, i: usize, path: &str) {
+        if let Some(at) = self.panels[i].paths.iter().position(|p| p == path).filter(|at| *at != self.panels[i].current) {
+            self.panels[i].current = at;
+            self.changed(i);
+        }
+    }
+
+    /// Takes the picture `path` off the list of place `i`; the one shown stays, if it is another.
+    pub fn remove_path(&mut self, i: usize, path: &str) {
+        let panel = &mut self.panels[i];
+        let Some(at) = panel.paths.iter().position(|p| p == path) else { return };
+        if at == panel.current {
+            return self.remove_picture(i);
+        }
+        panel.paths.remove(at);
+        panel.fits.remove(at);
+        if at < panel.current {
+            panel.current -= 1;
+        }
+        self.pictures_changed();
+    }
+
     /// An INTELLIPAN panel (place 0..4) with two or more pictures shows one per view: picture 1 with the
     /// 3D panel (view 0), 2 with the colour panel, 3 with the FX panel; a view with no picture of its own
     /// shows the first. A single picture stays with every view. True when the picture shown changed.
@@ -853,11 +901,15 @@ impl Theme {
     /// Sets x (0), y (1), size (2), background cut (3), background colour (4), brightness (5) or opacity (6)
     /// of the picture shown in place `i`; `None` puts position and size back.
     pub fn set_fit(&mut self, i: usize, which: Option<usize>, value: i32) {
+        self.change_fit(i, |fit| set_in(fit, which, value));
+    }
+
+    pub fn change_fit(&mut self, i: usize, change: impl FnOnce(&mut FitOf)) {
         let panel = &mut self.panels[i];
         let current = panel.current;
         if let Some(fit) = panel.fits.get_mut(current) {
             let before = *fit;
-            set_in(fit, which, value);
+            change(fit);
             // The background cut is part of the bitmap, and in the knobs the brightness: make it anew.
             if before[3..5] != fit[3..5] || (in_knob(i) && before[5] != fit[5]) {
                 panel.bitmap.borrow_mut().clear();
@@ -959,18 +1011,38 @@ impl Theme {
         if has > 0 && (fits || panel.refused.get() == need) {
             return;
         }
-        match fetch(path, &panel.pending, Some((px, size))) {
+        // The same picture is in other knobs: it is read once for all of them.
+        let same = || self.panels.iter().enumerate().filter(|(k, other)| *k != i && in_knob(*k) && other.paths.get(other.current).is_some_and(|p| p == path));
+        let there = same().find_map(|(_, other)| other.pixels.borrow().as_ref().filter(|f| f.less == smaller(f.full.0, f.full.1, px, px, size)).cloned());
+        if let Some(there) = there {
+            panel.bitmap.borrow_mut().clear();
+            panel.trouble.set(there.cut);
+            *panel.pending.borrow_mut() = None;
+            *panel.pixels.borrow_mut() = Some(there);
+            return tell_news();
+        }
+        let reading = same().find(|(k, other)| largest(*k) == largest(i) && self.fit(*k)[2] == size && other.pending.borrow().is_some());
+        // One more frame, for those that waited for the same reading.
+        let again = || {
+            if same().next().is_some() && crate::embed::loaded() {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(crate::embed::deck(), None, false);
+            }
+        };
+        let pending = if panel.pending.borrow().is_some() { &panel.pending } else { reading.map_or(&panel.pending, |(_, other)| &other.pending) };
+        match fetch(path, pending, Some((px, size))) {
             // No room for all of its frames in the new size: the old ones are better.
             Got::Ready(new) if has > 0 && new.cut.is_some() => panel.refused.set(need),
             Got::Ready(new) => {
                 panel.bitmap.borrow_mut().clear();
                 panel.trouble.set(new.cut);
-                *panel.pixels.borrow_mut() = Some(new);
+                *panel.pixels.borrow_mut() = Some(Rc::new(new));
                 tell_news();
+                again();
             }
             Got::Wait => {}
             Got::Failed(_) if has > 0 => panel.refused.set(need),
             Got::Failed(why) => {
+                again();
                 panel.failed.set(true);
                 panel.trouble.set(Some(why));
                 tell_news();
@@ -1003,7 +1075,7 @@ impl Theme {
             let shared;
             let frames = if cut.is_some() {
                 self.knob_frames(g, i, path, fit[2]);
-                std::cell::Ref::filter_map(panel.pixels.borrow(), |frames| frames.as_ref()).ok()
+                std::cell::Ref::filter_map(panel.pixels.borrow(), |frames| frames.as_deref()).ok()
             } else {
                 shared = self.store.get(path);
                 let frames = shared.frames();
@@ -1033,6 +1105,9 @@ impl Theme {
             if bitmaps.len() != frames.frames.len() {
                 bitmaps.clear();
                 bitmaps.resize(frames.frames.len(), None);
+            }
+            if bitmaps[shown].is_none() {
+                bitmaps[shown] = self.twin(i, frames, shown);
             }
             if bitmaps[shown].is_none() {
                 match Self::frame_bitmap(g, frames, shown, fit[3], fit[4], panel.less.get(), if cut.is_some() { bright } else { 100 }) {
@@ -1070,6 +1145,24 @@ impl Theme {
             }
         }
         true
+    }
+
+    /// The bitmap another place made of the same frame with the same settings: a picture put into several
+    /// places is worked on once.
+    fn twin(&self, i: usize, frames: &Frames, shown: usize) -> Option<ID2D1Bitmap> {
+        let panel = &self.panels[i];
+        let (path, look) = (panel.paths.get(panel.current)?, pixels_of(i, self.fit(i)));
+        self.panels.iter().enumerate().find_map(|(k, other)| {
+            if k == i || in_knob(k) != in_knob(i) || other.paths.get(other.current) != Some(path) || pixels_of(k, self.fit(k)) != look || other.less.get() != panel.less.get() {
+                return None;
+            }
+            // The knobs' frames may be of different sizes.
+            if in_knob(i) && !other.pixels.borrow().as_deref().is_some_and(|f| std::ptr::eq(f, frames)) {
+                return None;
+            }
+            let bitmaps = other.bitmap.borrow();
+            if bitmaps.len() == frames.frames.len() { bitmaps[shown].clone() } else { None }
+        })
     }
 
     /// One frame of the picture as a bitmap, with `cut` percent of its background (colour `key`) made see-through.
@@ -1151,6 +1244,16 @@ fn brighten(px: &mut [u8], bright: i32) {
 /// Place `i` is inside knobs: its picture is read in a small size, for itself.
 fn in_knob(i: usize) -> bool {
     i == KNOBS || (ROUND..EFFECT).contains(&i)
+}
+
+/// What of a picture's fit is in the pixels of its bitmaps in place `i`: all but where it lies, how large and
+/// how solid it is, and, outside the knobs, how bright.
+fn pixels_of(i: usize, mut fit: FitOf) -> FitOf {
+    (fit[0], fit[1], fit[2], fit[6]) = (0, 0, 0, 0);
+    if !in_knob(i) {
+        fit[5] = 0;
+    }
+    fit
 }
 
 /// The radius of the largest knob of such a place.
@@ -1486,6 +1589,17 @@ mod tests {
         assert_eq!(shrink(&px, 2, 2, 2).unwrap(), [85; 4]);
         // An odd row and column at the end are left out.
         assert_eq!(shrink(&[7; 3 * 3 * 4], 3, 3, 2).unwrap(), [7; 4]);
+    }
+
+    #[test]
+    fn places_share_a_bitmap_only_with_the_same_pixels() {
+        let fit = [-30, 12, 250, 40, 0xFFFFFF, 55, 80];
+        // Where it lies, its size and its opacity are not in the pixels; the brightness is in the knobs' only.
+        assert_eq!(pixels_of(0, fit), pixels_of(4, [1, 2, 100, 40, 0xFFFFFF, 100, 10]));
+        assert_eq!(pixels_of(ROUND, fit), pixels_of(ROUND + 7, [1, 2, 100, 40, 0xFFFFFF, 55, 10]));
+        assert_ne!(pixels_of(ROUND, fit), pixels_of(ROUND + 7, [-30, 12, 250, 40, 0xFFFFFF, 100, 80]));
+        assert_ne!(pixels_of(0, fit), pixels_of(1, [-30, 12, 250, 41, 0xFFFFFF, 55, 80]));
+        assert!(!in_knob(EFFECT) && in_knob(EFFECT - 1));
     }
 
     #[test]

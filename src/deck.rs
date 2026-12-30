@@ -2361,6 +2361,75 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
     }
 }
 
+/// Does `action` of the settings window in every place that belongs together with `lead`, the one whose values
+/// the window shows.
+unsafe fn change_all(hwnd: HWND, cell: &RefCell<App>, lead: usize, action: usize, lparam: LPARAM) {
+    thread_local!(static BEFORE: RefCell<Vec<(usize, String, theme::FitOf)>> = const { RefCell::new(Vec::new()) });
+    let places = panelwin::members(lead);
+    let one = |place: usize| {
+        SendMessageW(hwnd, panelwin::WM_PANEL, WPARAM(place | action << 8), lparam);
+    };
+    // A colour that is only tried in the colour window: each place's own can come back.
+    let trying = crate::colours::trying();
+    if let (true, Ok(app)) = (trying, cell.try_borrow()) {
+        BEFORE.with(|before| {
+            let mut before = before.borrow_mut();
+            if before.is_empty() {
+                before.extend(places.clone().filter_map(|i| Some((i, app.theme.shown(i)?.clone(), app.theme.fit(i)))));
+            }
+        });
+    }
+    let before = if trying { Vec::new() } else { BEFORE.with(|before| before.take()) };
+    match action {
+        panelwin::CHOSEN => {
+            let Some(path) = panelwin::take_picked() else { return };
+            for place in places.clone() {
+                panelwin::put_picked(path.clone());
+                one(place);
+            }
+        }
+        // The picture shown goes, from every place that has it.
+        panelwin::REMOVE => {
+            let Ok(mut app) = cell.try_borrow_mut() else { return };
+            let Some(path) = app.theme.shown(lead).cloned() else { return };
+            for place in places.clone() {
+                app.theme.remove_path(place, &path);
+                if place < 5 {
+                    let view = app.panel[place];
+                    app.theme.show_view(place, view);
+                }
+            }
+        }
+        // The others follow to the picture shown now, where they have it.
+        panelwin::PREVIOUS | panelwin::NEXT => {
+            one(lead);
+            let Ok(mut app) = cell.try_borrow_mut() else { return };
+            let Some(path) = app.theme.shown(lead).cloned() else { return };
+            for place in places.clone() {
+                app.theme.show_path(place, &path);
+                if let (true, Some(view)) = (place < 5, app.theme.view_of(place)) {
+                    app.panel[place] = view;
+                }
+            }
+        }
+        panelwin::PUT_BACK => {
+            let Ok(mut app) = cell.try_borrow_mut() else { return };
+            for (place, path, fit) in before {
+                if app.theme.shown(place) == Some(&path) {
+                    app.theme.change_fit(place, |now| *now = fit);
+                }
+            }
+        }
+        _ => places.clone().for_each(one),
+    }
+    if let Ok(app) = cell.try_borrow() {
+        for place in places {
+            panelwin::set_row(place, panelwin::Row::of(&app.theme, place));
+        }
+    }
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
 /// Inside a host: gives the host's window a new width with the deck covering it at every moment.
 /// The deck is made as large as the new client area before the host grows, and is drawn at once after
 /// it, so the host's own interface never shows through in the part that was just added.
@@ -2754,6 +2823,15 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             }
         }
         // The Panel Images window changed something.
+        // "All" of several places: each of them is changed as if it were the one chosen.
+        panelwin::WM_PANEL if wparam.0 & panelwin::ALL != 0 => {
+            let hold = theme::Hold::new();
+            change_all(hwnd, cell, wparam.0 & 0xFF & !panelwin::ALL, wparam.0 >> 8, lparam);
+            drop(hold);
+            if let Ok(app) = cell.try_borrow() {
+                app.theme.save();
+            }
+        }
         panelwin::WM_PANEL => {
             let (panel, action) = (wparam.0 & 0xFF, wparam.0 >> 8);
             // The two entries that are not picture places: the main background, and colours and lines.
