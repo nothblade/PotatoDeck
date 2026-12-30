@@ -59,11 +59,16 @@ pub struct Look {
     pub eq: [Option<u32>; 2],
     /// The arrows of the HARDWARE OUT buttons are drawn. (Those of the routing buttons: `Theme::arrows`.)
     pub out_arrows: bool,
+    /// The cassette's state box: the letters, the outline and the marks of "input", the box behind them; the
+    /// words REC, play and pause. Then its level display: the blue, green and red cells, what is behind them.
+    pub tape_state: [Option<u32>; 11],
+    /// The box behind the state's word is drawn.
+    pub state_back: bool,
 }
 
 impl Default for Look {
     fn default() -> Look {
-        Look { shape: Shape::Circle, size: 100, value: true, arrows: [None; 2], dots: None, apps: [None; 2], fills: [None; 9], logo: [None; 4], tape: [None; 6], outlines: [None; 7], texts: [None; 7], on: [None; 2], detail: [None; 7], detail_back: 100, limit: [None; 2], limit_back: LIMIT_USUAL, widths: [0; PLACES], track: Track::Cylinder, pad_line: None, pad_solid: 100, pad_lines: true, meter_edge: None, meter_edged: true, edge_look: [100; 2], eq: [None; 2], out_arrows: true }
+        Look { shape: Shape::Circle, size: 100, value: true, arrows: [None; 2], dots: None, apps: [None; 2], fills: [None; 9], logo: [None; 4], tape: [None; 6], outlines: [None; 7], texts: [None; 7], on: [None; 2], detail: [None; 7], detail_back: 100, limit: [None; 2], limit_back: LIMIT_USUAL, widths: [0; PLACES], track: Track::Cylinder, pad_line: None, pad_solid: 100, pad_lines: true, meter_edge: None, meter_edged: true, edge_look: [100; 2], eq: [None; 2], out_arrows: true, tape_state: [None; 11], state_back: true }
     }
 }
 
@@ -88,6 +93,8 @@ pub enum Inside {
 const FILL_KEYS: [&str; 9] = ["fill_fader_knob", "fill_round_knob", "fill_fx_return", "fill_routing", "fill_hardware_out", "fill_button", "fill_effect", "fill_cassette", "fill_top"];
 const LOGO_KEYS: [&str; 4] = ["logo_box_colour", "logo_voice_colour", "logo_meeter_colour", "potato_colour"];
 const TAPE_KEYS: [&str; 6] = ["tape_label", "tape_writing", "tape_body", "tape_lower", "tape_strip", "tape_wheels"];
+
+const STATE_KEYS: [&str; 11] = ["tape_input_text", "tape_input_outline", "tape_input_marks", "tape_input_back", "tape_rec", "tape_play", "tape_pause", "tape_level_blue", "tape_level_green", "tape_level_red", "tape_level_back"];
 
 const KIND_KEYS: [&str; 16] = [
     "outline_routing", "outline_button", "outline_hardware_out", "outline_round_knob", "outline_fx_return", "outline_effect", "outline_top",
@@ -115,7 +122,7 @@ pub const OUT_ARROWS: usize = 122;
 /// + 47 and + 48 (see `Look::limit`), + 49 (see `Look::pad_line`), + 50 (see `Look::meter_edge`),
 /// + 51 and + 52 (see `Look::eq`), lparam = 0xRRGGBB.
 pub const ARROW_FIRST: usize = 160;
-/// One of these colours back to Voicemeeter's: lparam = 0 to 52.
+/// One of these colours back to Voicemeeter's: lparam = its place in `COLOURS`.
 pub const ARROW_RESET: usize = 220;
 /// How solid the background of the Comp., Gate and Denoiser panels is: lparam = 0..100.
 pub const DETAIL_BACK: usize = 221;
@@ -150,22 +157,36 @@ pub fn width(tenths: i32) -> u8 {
     if tenths <= 0 { 0 } else { tenths.clamp(3, LINE_MOST) as u8 }
 }
 
-/// These colours count as numbers 100 to 152 among the colours of the settings window.
+/// The colours after `ARROW_FIRST` + 52: STATE_FIRST + 0 to + 10 (see `Look::tape_state`), lparam = 0xRRGGBB.
+pub const STATE_FIRST: usize = 270;
+/// Shows or hides the box behind the cassette's state.
+pub const STATE_BACK: usize = 281;
+/// The first of them in `COLOURS`.
+const STATE_AT: usize = 53;
+
+/// The action that sets colour `k` of `COLOURS`.
+pub fn set_action(k: usize) -> usize {
+    if k < STATE_AT { ARROW_FIRST + k } else { STATE_FIRST + k - STATE_AT }
+}
+
+/// These colours count as numbers 100 to 163 among the colours of the settings window.
 pub const COLOUR_FIRST: usize = 100;
 /// Their names there, and what they are without a colour of the user's.
-pub const COLOURS: [(&str, &str); 53] = [("Arrows on A1-B3", "as the button"), ("Arrows, HARDWARE OUT", "Voicemeeter's own"), ("Dots inside the round knobs", "Voicemeeter's own"), ("App list: lines under the names", "Voicemeeter's own"), ("App list: sound level", "green"), ("Inside the fader knobs", "Voicemeeter's own"), ("Inside the round knobs", "Voicemeeter's own"), ("Inside the External FX Return knobs", "Voicemeeter's own"), ("Inside the A1-B3 buttons", "Voicemeeter's own"), ("Inside A1-A5, HARDWARE OUT", "Voicemeeter's own"), ("Inside the other buttons", "Voicemeeter's own"), ("Inside Reverb and Delay", "Voicemeeter's own"), ("Inside the cassette buttons", "Voicemeeter's own"), ("Inside Menu and settings", "Voicemeeter's own"), ("Logo: the box of VOICE", "Voicemeeter's own"), ("Logo: the word VOICE", "Voicemeeter's own"), ("Logo: the word MEETER", "Voicemeeter's own"), ("The word Potato", "Voicemeeter's own"), ("Cassette: the label", "Voicemeeter's own"), ("Cassette: writing on the label", "Voicemeeter's own"), ("Cassette: the body", "Voicemeeter's own"), ("Cassette: the lower part", "Voicemeeter's own"), ("Cassette: tape and clock", "Voicemeeter's own"), ("Cassette: the wheels", "Voicemeeter's own"),
+pub const COLOURS: [(&str, &str); 64] = [("Arrows on A1-B3", "as the button"), ("Arrows, HARDWARE OUT", "Voicemeeter's own"), ("Dots inside the round knobs", "Voicemeeter's own"), ("App list: lines under the names", "Voicemeeter's own"), ("App list: sound level", "green"), ("Inside the fader knobs", "Voicemeeter's own"), ("Inside the round knobs", "Voicemeeter's own"), ("Inside the External FX Return knobs", "Voicemeeter's own"), ("Inside the A1-B3 buttons", "Voicemeeter's own"), ("Inside A1-A5, HARDWARE OUT", "Voicemeeter's own"), ("Inside the other buttons", "Voicemeeter's own"), ("Inside Reverb and Delay", "Voicemeeter's own"), ("Inside the cassette buttons", "Voicemeeter's own"), ("Inside Menu and settings", "Voicemeeter's own"), ("Logo: the box of VOICE", "Voicemeeter's own"), ("Logo: the word VOICE", "Voicemeeter's own"), ("Logo: the word MEETER", "Voicemeeter's own"), ("The word Potato", "Voicemeeter's own"), ("Cassette: the label", "Voicemeeter's own"), ("Cassette: writing on the label", "Voicemeeter's own"), ("Cassette: the body", "Voicemeeter's own"), ("Cassette: the lower part", "Voicemeeter's own"), ("Cassette: tape and clock", "Voicemeeter's own"), ("Cassette: the wheels", "Voicemeeter's own"),
     ("A1-B3: outline", "as all outlines"), ("These buttons: outline", "as all outlines"), ("HARDWARE OUT: outline", "as all outlines"), ("Round knobs: outline", "as all outlines"), ("External FX Return: outline", "as all outlines"), ("Reverb, Delay: outline", "as all outlines"), ("Menu, settings: outline", "as all outlines"),
     ("A1-B3: text", "as all text"), ("These buttons: text", "as all text"), ("HARDWARE OUT: text", "as all text"), ("Round knobs: number", "as all text"), ("External FX Return: text", "as all text"), ("Reverb, Delay: text", "as all text"), ("Menu, settings: text", "as all text"),
     ("Round knobs: when turned up", "as A1-B3 when on"), ("Reverb, Delay: when on", "as A1-B3 when on"),
     ("Panels: background", "dark blue"), ("Panels: text and numbers", "fits the background"), ("Panels: outlines", "as all outlines"), ("Panels: lines", "dark"), ("Panels: lines, lit part", "as A1-B3 when on"), ("Panels: slider marks", "light grey"), ("Panels: buttons when on", "as A1-B3 when on"),
     ("Limiter: area and line", "yellow"), ("Limiter: number", "as all text"),
     ("Lines inside INTELLIPAN", "as all outlines"), ("Edge around the bars", "as the meters' background"),
-    ("Small EQ: letters when on", "as mono, Post, VBAN"), ("Small EQ: outline when on", "as mono, Post, VBAN")];
+    ("Small EQ: letters when on", "as mono, Post, VBAN"), ("Small EQ: outline when on", "as mono, Post, VBAN"),
+    ("Input: letters", "red"), ("Input: outline", "red"), ("Input: small marks", "red"), ("Input: box behind it", "grey"), ("REC, while it records", "red"), ("play, while it plays", "green"), ("pause", "yellow"),
+    ("Level: blue cells", "dark blue"), ("Level: green cells", "dark green"), ("Level: red cells", "dark red"), ("Level: behind the cells", "grey, black over a picture")];
 const D: u32 = crate::draw::DIM;
 const T: u32 = 0xFFFFFF;
 const ON: u32 = crate::layout::GREEN;
 /// The colour their dialog starts with when none is set.
-pub const COLOUR_START: [u32; 53] = [crate::draw::DIM, 0xB8C4CE, 0xD0D6DC, 0x6F8CA0, 0x24A731, 0x6F7D89, 0x2C3D4D, 0x2C3D4D, 0x2C3D4D, 0x3C5267, 0x2C3D4D, 0x22303C, 0x11222C, 0x2C3D4D, 0xFF4628, 0xF4F0F0, 0xCCCDD1, 0xD9B278, 0xDCDCC8, 0x111111, 0x57616C, 0x57616C, 0x545454, 0xCAE0F6, D, D, D, D, D, D, D, T, T, T, T, T, T, T, ON, ON, 0x22303D, 0xE6ECF0, D, 0x0E161D, ON, 0xC8D2DA, ON, crate::layout::YELLOW, 0xF2E28A, 0x38454E, 0x101010, 0x68E6F8, 0x68E6F8];
+pub const COLOUR_START: [u32; 64] = [crate::draw::DIM, 0xB8C4CE, 0xD0D6DC, 0x6F8CA0, 0x24A731, 0x6F7D89, 0x2C3D4D, 0x2C3D4D, 0x2C3D4D, 0x3C5267, 0x2C3D4D, 0x22303C, 0x11222C, 0x2C3D4D, 0xFF4628, 0xF4F0F0, 0xCCCDD1, 0xD9B278, 0xDCDCC8, 0x111111, 0x57616C, 0x57616C, 0x545454, 0xCAE0F6, D, D, D, D, D, D, D, T, T, T, T, T, T, T, ON, ON, 0x22303D, 0xE6ECF0, D, 0x0E161D, ON, 0xC8D2DA, ON, crate::layout::YELLOW, 0xF2E28A, 0x38454E, 0x101010, 0x68E6F8, 0x68E6F8, 0xF8634D, 0xF8634D, 0xF8634D, 0x404147, 0xF8634D, 0x70C399, 0xEFC24A, 0x002733, 0x003200, 0x2E0000, 0x4A525B];
 
 impl Look {
     /// One line of the settings file. False when it is not about any of this.
@@ -193,6 +214,7 @@ impl Look {
             }
             "fader_track" => self.track = Track::ALL.into_iter().find(|s| s.key() == value).unwrap_or_default(),
             "out_arrows" => self.out_arrows = value != "hidden",
+            "tape_input_box" => self.state_back = value != "hidden",
             "route_arrow_colour" => self.arrows[0] = colour(value),
             "out_arrow_colour" => self.arrows[1] = colour(value),
             "knob_dot_colour" => self.dots = colour(value),
@@ -200,7 +222,10 @@ impl Look {
             "app_level_colour" => self.apps[1] = colour(value),
             _ => match FILL_KEYS.iter().chain(&LOGO_KEYS).chain(&TAPE_KEYS).chain(&KIND_KEYS).chain(&DETAIL_KEYS).chain(&LIMIT_KEYS).position(|k| *k == key) {
                 Some(n) => *self.colour_mut(5 + n) = colour(value),
-                None => return false,
+                None => match STATE_KEYS.iter().position(|k| *k == key) {
+                    Some(n) => self.tape_state[n] = colour(value),
+                    None => return false,
+                },
             },
         }
         true
@@ -213,6 +238,10 @@ impl Look {
         out += &format!("knob_size={}\ndetail_opacity={}\nlimit_opacity={}\npad_lines={}\npad_line_opacity={}\npad_line_colour={}\nfader_track={}\nline_widths={}\n", self.size, self.detail_back, self.limit_back, shown(self.pad_lines), self.pad_solid, hex(self.pad_line), self.track.key(), self.widths.map(|w| w.to_string()).join(","));
         out += &format!("meter_edge={}\nmeter_edge_colour={}\nmeter_edge_opacity={}\nmeter_edge_bright={}\nsmall_eq_text={}\nsmall_eq_outline={}\n", shown(self.meter_edged), hex(self.meter_edge), self.edge_look[0], self.edge_look[1], hex(self.eq[0]), hex(self.eq[1]));
         for (key, own) in FILL_KEYS.iter().chain(&LOGO_KEYS).chain(&TAPE_KEYS).chain(&KIND_KEYS).chain(&DETAIL_KEYS).chain(&LIMIT_KEYS).zip(self.fills.into_iter().chain(self.logo).chain(self.tape).chain(self.outlines).chain(self.texts).chain(self.on).chain(self.detail).chain(self.limit)) {
+            out += &format!("{key}={}\n", hex(own));
+        }
+        out += &format!("tape_input_box={}\n", shown(self.state_back));
+        for (key, own) in STATE_KEYS.iter().zip(self.tape_state) {
             out += &format!("{key}={}\n", hex(own));
         }
         out
@@ -258,7 +287,8 @@ impl Look {
             47 | 48 => &mut self.limit[n - 47],
             49 => &mut self.pad_line,
             50 => &mut self.meter_edge,
-            _ => &mut self.eq[n.min(52) - 51],
+            51 | 52 => &mut self.eq[n - 51],
+            _ => &mut self.tape_state[(n - STATE_AT).min(10)],
         }
     }
 
@@ -277,6 +307,8 @@ impl Look {
             METER_EDGE => self.meter_edged = !self.meter_edged,
             a if (LINE_FIRST..LINE_FIRST + PLACES).contains(&a) => self.widths[a - LINE_FIRST] = width(value as i32),
             TRACK => self.track = Track::ALL.get(n).copied().unwrap_or_default(),
+            STATE_BACK => self.state_back = !self.state_back,
+            a if (STATE_FIRST..STATE_BACK).contains(&a) => self.tape_state[a - STATE_FIRST] = Some(value as u32 & 0xFF_FFFF),
             VALUE => self.value = !self.value,
             OUT_ARROWS => self.out_arrows = !self.out_arrows,
             ARROW_RESET => *self.colour_mut(n) = None,
@@ -569,7 +601,7 @@ mod tests {
     #[test]
     fn settings_come_back_as_they_were_written() {
         for shape in Shape::ALL {
-            let look = Look { shape, size: 80, value: false, arrows: [Some(0x12AB00), None], dots: Some(0x00FF7F), apps: [None, Some(0xC0FFEE)], fills: [Some(1), None, Some(0xFFFFFF), None, Some(0), Some(0x102030), None, Some(2), None], logo: [None, Some(3), Some(4), Some(5)], tape: [Some(6), None, Some(7), None, None, Some(8)], outlines: [Some(3), None, None, Some(4), None, None, Some(5)], texts: [None, Some(6), None, None, None, Some(7), None], on: [None, Some(8)], detail: [Some(9), None, None, Some(10), None, None, Some(11)], detail_back: 35, limit: [None, Some(12)], limit_back: 70, widths: [0, 3, 0, 0, 25, 0, 0, 60, 0, 0, 0, 0, 0, 9], track: Track::Dome, meter_edge: Some(14), meter_edged: false, edge_look: [30, 140], eq: [Some(15), None], pad_line: Some(13), pad_solid: 45, pad_lines: false, out_arrows: false };
+            let look = Look { shape, size: 80, value: false, arrows: [Some(0x12AB00), None], dots: Some(0x00FF7F), apps: [None, Some(0xC0FFEE)], fills: [Some(1), None, Some(0xFFFFFF), None, Some(0), Some(0x102030), None, Some(2), None], logo: [None, Some(3), Some(4), Some(5)], tape: [Some(6), None, Some(7), None, None, Some(8)], outlines: [Some(3), None, None, Some(4), None, None, Some(5)], texts: [None, Some(6), None, None, None, Some(7), None], on: [None, Some(8)], detail: [Some(9), None, None, Some(10), None, None, Some(11)], detail_back: 35, limit: [None, Some(12)], limit_back: 70, widths: [0, 3, 0, 0, 25, 0, 0, 60, 0, 0, 0, 0, 0, 9], track: Track::Dome, meter_edge: Some(14), meter_edged: false, edge_look: [30, 140], eq: [Some(15), None], pad_line: Some(13), pad_solid: 45, pad_lines: false, out_arrows: false, tape_state: [Some(16), None, Some(17), Some(18), None, Some(19), None, Some(20), None, Some(21), Some(22)], state_back: false };
             let mut back = Look::default();
             for line in look.lines().lines() {
                 let (key, value) = line.split_once('=').unwrap();
@@ -589,13 +621,42 @@ mod tests {
     fn each_colour_is_set_and_reset_alone() {
         for k in 0..COLOURS.len() {
             let mut look = Look::default();
-            look.change(ARROW_FIRST + k, 0x123456);
+            look.change(set_action(k), 0x123456);
             for other in 0..COLOURS.len() {
                 assert_eq!(look.colour(other), (other == k).then_some(0x123456));
             }
             look.change(ARROW_RESET, k as isize);
             assert_eq!(look, Look::default());
         }
+    }
+
+    #[test]
+    fn settings_without_the_state_box_keep_its_look() {
+        // As version 2.1 wrote them, and with values that mean nothing.
+        let mut look = Look::default();
+        for line in Look::default().lines().lines().filter(|l| !STATE_KEYS.iter().any(|k| l.starts_with(k)) && !l.starts_with("tape_input_box")) {
+            let (key, value) = line.split_once('=').unwrap();
+            assert!(look.read(key, value));
+        }
+        assert!(look.read("tape_input_text", "red") && look.read("tape_input_box", ""));
+        assert_eq!(look, Look::default());
+        look.change(STATE_BACK, 0);
+        assert!(!look.state_back && look.lines().contains("tape_input_box=hidden\n"));
+    }
+
+    #[test]
+    fn a_shared_theme_brings_the_state_box() {
+        let look = Look { tape_state: std::array::from_fn(|n| Some(n as u32 * 7)), state_back: false, ..Look::default() };
+        let at = std::env::temp_dir().join(format!("potatodeck-state-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        let file = at.join("state.potatotheme");
+        crate::bundle::write(&file, &look.lines()).unwrap();
+        let mut back = Look::default();
+        for (key, value) in crate::bundle::read(&file, &at.join("out")).unwrap().lines().filter_map(|l| l.split_once('=')) {
+            back.read(key, value);
+        }
+        std::fs::remove_dir_all(&at).unwrap();
+        assert_eq!(back, look);
     }
 
     #[test]

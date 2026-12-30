@@ -425,7 +425,7 @@ enum Item {
     Btn(Hit),
 }
 /// The sections of that page: the tab's name, what it holds from top to bottom, and a note below.
-const TABS: [(&str, &[Item], &str); 14] = [
+const TABS: [(&str, &[Item], &str); 15] = [
     ("A1-B3 buttons", &[Item::Colour(108), Item::Colour(124), Item::Colour(131), Item::Colour(14), Item::Colour(100), Item::Slide(12)], "The A1 to B3 buttons of every strip, and beside the cassette."),
     ("mono, solo, Mute, EQ, modes", &[Item::Colour(110), Item::Colour(125), Item::Colour(132), Item::Colour(151), Item::Colour(152), Item::Colour(17), Item::Colour(16), Item::Colour(15), Item::Colour(18), Item::Colour(19), Item::Colour(20), Item::Colour(21), Item::Colour(22), Item::Slide(13)], ""),
     ("HARDWARE OUT buttons", &[Item::Colour(109), Item::Colour(126), Item::Colour(133), Item::Colour(101), Item::Slide(14)], "The A1 to A5 buttons at the top right."),
@@ -440,6 +440,7 @@ const TABS: [(&str, &[Item], &str); 14] = [
     ("All text, outlines, separators", &[Item::Colour(1), Item::Colour(0), Item::Slide(0), Item::Colour(11), Item::Btn(Hit::Toggle(0)), Item::Slide(4), Item::Slide(5)], "For everything that has no colour or line thickness of its own on its page."),
     ("Comp., Gate, Denoiser panels", &[Item::Colour(140), Item::Colour(141), Item::Colour(142), Item::Colour(143), Item::Colour(144), Item::Colour(145), Item::Colour(146), Item::Slide(23), Item::Slide(9)], ""),
     ("Front / Rear panels", &[Item::Btn(Hit::Surround(0)), Item::Btn(Hit::Surround(1)), Item::Btn(Hit::Surround(2)), Item::Slide(24)], "The panels of AUX and VAIO3. Colour and size of their handles: \"INTELLIPAN lines, handles\"."),
+    ("Cassette", &[Item::Colour(153), Item::Colour(154), Item::Colour(155), Item::Colour(156), Item::Colour(157), Item::Colour(158), Item::Colour(159), Item::Colour(160), Item::Colour(161), Item::Colour(162), Item::Colour(163)], "Input: the small red display at the right. Level: the small cells at the left."),
 ];
 /// Their numbers.
 pub const ROUTING: usize = 0;
@@ -456,6 +457,19 @@ pub const HEADER: usize = 10;
 pub const COMMON: usize = 11;
 pub const DETAILS: usize = 12;
 pub const SURROUND_TAB: usize = 13;
+/// The second part of the Cassette page: its state box and its level display.
+pub const CASSETTE_PARTS: usize = 14;
+
+/// The section whose entry of the list stands for section `tab`.
+fn listed(tab: usize) -> usize {
+    if tab == CASSETTE_PARTS { CASSETTE } else { tab }
+}
+
+/// The two parts of the Cassette page: buttons beside its title.
+const PARTS: [(usize, &str); 2] = [(CASSETTE, "Cassette, buttons"), (CASSETTE_PARTS, "Input, level")];
+fn part_rect(k: usize) -> Rc {
+    (RX + 246.0 + 142.0 * k as f32, 14.0, 138.0, 26.0)
+}
 const ITEMS_Y: f32 = 56.0;
 
 /// The items of a section with the Y of each, and the Y below the last.
@@ -552,7 +566,7 @@ fn look_name(n: usize) -> (&'static str, &'static str) {
 /// The action that sets it, and the colour its dialog starts with when none is set.
 fn look_set(n: usize) -> (usize, u32) {
     match n.checked_sub(knobs::COLOUR_FIRST) {
-        Some(k) => (knobs::ARROW_FIRST + k, knobs::COLOUR_START[k]),
+        Some(k) => (knobs::set_action(k), knobs::COLOUR_START[k]),
         None => LOOK_SET[n],
     }
 }
@@ -573,6 +587,7 @@ fn row_switch(n: usize) -> Option<Hit> {
         1 => Some(Hit::OutArrows),
         49 => Some(Hit::PadLines),
         50 => Some(Hit::MeterEdge),
+        56 => Some(Hit::StateBack),
         _ => None,
     }
 }
@@ -746,6 +761,9 @@ enum Hit {
     OutArrows,
     PadLines,
     MeterEdge,
+    /// The box behind the cassette's state; part k of the Cassette page.
+    StateBack,
+    Part(usize),
     Track(usize),
     /// From the handles' (or the faders') section to its picture page, and back.
     Jump,
@@ -1380,6 +1398,11 @@ impl State {
                     return Hit::Entry(ROUND + k);
                 }
             }
+            if listed(self.tab) == CASSETTE {
+                if let Some(k) = (0..PARTS.len()).find(|k| inside(part_rect(*k), x, y)) {
+                    return Hit::Part(k);
+                }
+            }
             if boxed(self.tab).is_some() {
                 for (rect, hit) in [(BOX_ADD, Hit::BoxAdd), (BOX_REMOVE, Hit::BoxRemove), (BOX_PREV, Hit::BoxPrevious), (BOX_NEXT, Hit::BoxNext), (BOX_MORE, Hit::Jump)] {
                     if self.usable(hit) && inside(rect, x, y) {
@@ -1509,7 +1532,7 @@ impl State {
     /// The entry of the list that is open.
     fn at(&self) -> usize {
         let place = entry_of(self.selected);
-        LIST.iter().position(|(p, t)| *p == place && (place != LOOK || *t == self.tab) && (place != BACKGROUND || (*t == 1) == self.free)).unwrap_or(0)
+        LIST.iter().position(|(p, t)| *p == place && (place != LOOK || *t == listed(self.tab)) && (place != BACKGROUND || (*t == 1) == self.free)).unwrap_or(0)
     }
 
     /// Opens entry n of the list. The entry of the five keeps the one of them that is open.
@@ -1552,6 +1575,8 @@ impl State {
             Hit::Row(n) | Hit::Change(n) | Hit::Dropper(n) | Hit::ResetOne(n) => Some(aim::Aim { name: look_name(n).0.to_string(), areas: aim::colour(w, n), page, spot: Some(n), ..Default::default() }),
             Hit::PadLines => here("Lines inside INTELLIPAN", aim::colour(w, 149)),
             Hit::MeterEdge => here("Edge around the bars", aim::colour(w, 150)),
+            Hit::StateBack => here("Input: box behind it", aim::colour(w, 156)),
+            Hit::Part(k) => entry("Cassette", (LOOK, PARTS[k].0)),
             Hit::OutArrows => here("Arrows, HARDWARE OUT", aim::colour(w, 101)),
             Hit::Surround(3) => here("Arrows on A1-B3", aim::colour(w, 100)),
             Hit::Toggle(0) => here("Separator lines", aim::colour(w, 11)),
@@ -1588,6 +1613,7 @@ impl State {
                 Act::Nothing
             }
             Hit::Entry(i) => self.select(i),
+            Hit::Part(k) => self.turn_to(LOOK, PARTS[k].0, None),
             Hit::List(n) => self.go(n),
             // On the small picture: the page of what is there.
             Hit::View => match aim::get() {
@@ -1634,6 +1660,7 @@ impl State {
                 Hit::OutArrows => Act::Send(place, knobs::OUT_ARROWS, 0),
                 Hit::PadLines => Act::Send(place, knobs::PAD_LINES, 0),
                 Hit::MeterEdge => Act::Send(place, knobs::METER_EDGE, 0),
+                Hit::StateBack => Act::Send(place, knobs::STATE_BACK, 0),
                 Hit::Dropper(n) => Act::Pick(place, look_set(n).0),
                 Hit::ResetOne(n) => {
                     let (action, value) = look_reset(n);
@@ -1840,7 +1867,7 @@ impl State {
             let (x, y, w, h) = list_rect(n);
             let selected = n == self.at();
             // What the mouse is on, on the deck or in the small picture, is set on this page.
-            let meant = self.hover != Hit::List(n) && aimed.as_ref().is_some_and(|aim| (entry_of(aim.page.0), aim.page.1) == (i, tab));
+            let meant = self.hover != Hit::List(n) && aimed.as_ref().is_some_and(|aim| (entry_of(aim.page.0), if aim.page.0 == LOOK { listed(aim.page.1) } else { aim.page.1 }) == (i, tab));
             if selected {
                 g.rr(x, y, w, h, 7.0, GREEN, 0.20);
                 g.rr_o(x, y, w, h, 7.0, 1.2, GREEN, 1.0);
@@ -2067,6 +2094,14 @@ impl State {
     /// one below the other.
     fn draw_look(&self, g: &Gfx) {
         g.fill(RX, 46.0, RW, 1.0, RING, 1.0);
+        if listed(self.tab) == CASSETTE {
+            for (k, (tab, name)) in PARTS.into_iter().enumerate() {
+                let ((x, y, w, h), on, over) = (part_rect(k), self.tab == tab, self.hover == Hit::Part(k));
+                g.rr(x, y, w, h, 7.0, if on { 0x1F3A2E } else if over { HOVER } else { CARD }, 1.0);
+                g.rr_o(x, y, w, h, 7.0, if on { 1.4 } else { 1.0 }, if on { GREEN } else if over { HOVER_LINE } else { RING }, 1.0);
+                g.text(name, x, y - 1.0, w, h, 12.0, BOLD, if on { 0xFFFFFF } else { TEXT }, CENTER);
+            }
+        }
         let extra = self.row().extra;
         let pointed = aim::get().filter(|aim| aim.page == (LOOK, self.tab) && aim.spot.is_some());
         let (items, end) = tab_layout(self.tab);
@@ -2099,6 +2134,7 @@ impl State {
                             Hit::OutArrows => self.row().knob.out_arrows,
                             Hit::PadLines => self.row().knob.pad_lines,
                             Hit::MeterEdge => self.row().knob.meter_edged,
+                            Hit::StateBack => self.row().knob.state_back,
                             _ => extra[27] >> 3 & 1 == 1,
                         };
                         self.button(g, colour_switch(top), if on { "Shown" } else { "Hidden" }, hit, true);

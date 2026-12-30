@@ -263,6 +263,7 @@ pub fn colour(widgets: &[Widget], n: usize) -> Vec<Area> {
         140..=146 => popups(),
         147 | 148 | 150 => meters(),
         151 | 152 => those(widgets, |w| w.h < 20.0 && matches!(w.kind, Kind::Toggle { label: "EQ", .. })),
+        153..=163 => vec![crate::recorder::Recorder::place(n)],
         149 => those(widgets, |w| matches!(w.kind, Kind::Pad { .. })),
         // All outlines, all text.
         _ => vec![(2.0, 2.0, W - 4.0, H - 4.0)],
@@ -287,6 +288,7 @@ pub fn of_page(widgets: &[Widget], place: usize, tab: usize) -> Vec<Area> {
             page::PANELS => pads(widgets),
             page::EFFECTS => join(&[5, 6]),
             page::CASSETTE => vec![CASSETTE],
+            page::CASSETTE_PARTS => vec![crate::recorder::Recorder::place(153), crate::recorder::Recorder::place(160)],
             page::APPS => APPS.to_vec(),
             page::DETAILS => popups(),
             page::SURROUND_TAB => those(widgets, |w| matches!(w.kind, Kind::Surround { .. })),
@@ -327,7 +329,7 @@ mod tests {
             let areas = colour(&widgets, n);
             assert!(!areas.is_empty() && inside(&areas), "colour {n}");
         }
-        for tab in (0..page::COMMON).chain([page::DETAILS, page::SURROUND_TAB]) {
+        for tab in (0..page::COMMON).chain([page::DETAILS, page::SURROUND_TAB, page::CASSETTE_PARTS]) {
             assert!(!of_page(&widgets, page::LOOK, tab).is_empty(), "section {tab}");
         }
         for place in 0..page::COUNT {

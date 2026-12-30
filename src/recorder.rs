@@ -21,6 +21,10 @@ const LABEL: (f32, f32, f32, f32) = (1167.0, 123.0, 213.0, 34.0);
 const SHELL: (f32, f32, f32, f32) = (1163.0, 119.0, 221.0, 120.0);
 const TAPE: (f32, f32, f32, f32) = (1170.0, 189.0, 207.0, 16.0);
 
+// The state box ("input"), and the level display with a little room around it.
+const STATE: (f32, f32, f32, f32) = (1339.0, 163.0, 38.0, 24.0);
+const LEVEL: (f32, f32, f32, f32) = (1168.0, 162.0, 43.0, 26.0);
+
 fn inside(area: (f32, f32, f32, f32), x: f32, y: f32) -> bool {
     x >= area.0 && x < area.0 + area.2 && y >= area.1 && y < area.1 + area.3
 }
@@ -62,6 +66,20 @@ impl Recorder {
     /// True when (x, y) is on the strip of tape: a click there sets the play position.
     pub fn tape(x: f32, y: f32) -> bool {
         inside(TAPE, x, y)
+    }
+
+    /// The state box or the level display at (x, y): its name, its area and its colour in the settings window.
+    pub fn part(x: f32, y: f32) -> Option<(&'static str, (f32, f32, f32, f32), usize)> {
+        if inside(STATE, x, y) {
+            let edge = !inside((STATE.0 + 2.0, STATE.1 + 2.0, STATE.2 - 4.0, STATE.3 - 4.0), x, y);
+            return Some(("Input display", STATE, if edge { 154 } else if y >= 177.0 { 155 } else { 153 }));
+        }
+        inside(LEVEL, x, y).then(|| ("Cassette level", LEVEL, if x < 1189.0 { 160 } else if x < 1206.0 { 161 } else { 162 }))
+    }
+
+    /// Where colour `n` of the settings window (153 to 163) is on the deck.
+    pub fn place(n: usize) -> (f32, f32, f32, f32) {
+        if n < 160 { STATE } else { LEVEL }
     }
 
     /// The folder the file dialog starts in: that of the file loaded last.
@@ -129,6 +147,7 @@ impl Recorder {
     /// `edge`: the user's colour for the shell's outline over a picture, or None to leave it out.
     pub fn draw(&self, g: &Gfx, playing: bool, recording: bool, housing: bool, edge: Option<u32>) {
         let [label, writing, body, lower, strip, _] = g.knob_look().tape;
+        let [input, input_edge, input_marks, state_back, rec, play, pause, blue, green, red, level_back] = g.knob_look().tape_state;
         // Housing, the black bay and the cassette shell.
         if housing {
             g.rr(1145.0, 100.0, 306.0, 181.0, 16.0, 0x212E36, 1.0);
@@ -166,16 +185,18 @@ impl Recorder {
         }
 
         // Level grid: 13 columns by 8 rows of 2x2 cells. The recorder's level is not in the API, so no cell is lit.
-        g.fill(1169.0, 162.0, 40.0, 26.0, if housing { 0x4A525B } else { 0x101010 }, 1.0);
+        g.in_own(level_back, if housing { 0x4A525B } else { 0x101010 }, |c| g.fill(1169.0, 162.0, 40.0, 26.0, c, 1.0));
         for col in 0..13 {
-            let color = match col {
-                0..=5 => 0x002733,
-                6..=11 => 0x003200,
-                _ => 0x2E0000,
+            let (own, usual) = match col {
+                0..=5 => (blue, 0x002733),
+                6..=11 => (green, 0x003200),
+                _ => (red, 0x2E0000),
             };
-            for row in 0..8 {
-                g.fill(1171.0 + 3.0 * col as f32, 164.0 + 3.0 * row as f32, 2.0, 2.0, color, 1.0);
-            }
+            g.in_own(own, usual, |c| {
+                for row in 0..8 {
+                    g.fill(1171.0 + 3.0 * col as f32, 164.0 + 3.0 * row as f32, 2.0, 2.0, c, 1.0);
+                }
+            });
         }
 
         // Clock.
@@ -186,21 +207,25 @@ impl Recorder {
         g.text(&clock, 1244.0, 164.0, 59.0, 22.0, 11.0, 0, 0xC8C8C8, CENTER);
 
         // State box. "input" (red) is what the original shows while no file plays.
-        let (word, color) = if self.paused && (recording || playing) {
-            ("pause", 0xEFC24A)
+        let (word, color, [letters, outline, marks]) = if self.paused && (recording || playing) {
+            ("pause", 0xEFC24A, [pause; 3])
         } else if recording {
-            ("REC", 0xF8634D)
+            ("REC", 0xF8634D, [rec; 3])
         } else if playing {
-            ("play", 0x70C399)
+            ("play", 0x70C399, [play; 3])
         } else {
-            ("input", 0xF8634D)
+            ("input", 0xF8634D, [input, input_edge, input_marks])
         };
-        g.rr(1339.0, 163.0, 38.0, 24.0, 4.0, 0x404147, 1.0);
-        g.rr_o(1339.0, 163.0, 38.0, 24.0, 4.0, 1.0, color, 1.0);
-        g.text(word, 1339.0, 163.0, 38.0, 14.0, 11.0, 0, color, CENTER);
-        for k in 0..8 {
-            g.rr(1343.0 + 3.9 * k as f32, 178.0, 2.6, 5.0, 1.2, color, 1.0);
+        if g.knob_look().state_back {
+            g.in_own(state_back, 0x404147, |c| g.rr(STATE.0, STATE.1, STATE.2, STATE.3, 4.0, c, 1.0));
         }
+        g.in_own(outline, color, |c| g.rr_o(STATE.0, STATE.1, STATE.2, STATE.3, 4.0, 1.0, c, 1.0));
+        g.in_own(letters, color, |c| g.text(word, STATE.0, STATE.1, STATE.2, 14.0, 11.0, 0, c, CENTER));
+        g.in_own(marks, color, |c| {
+            for k in 0..8 {
+                g.rr(1343.0 + 3.9 * k as f32, 178.0, 2.6, 5.0, 1.2, c, 1.0);
+            }
+        });
 
         // The strip of tape.
         g.in_own(strip.map(|c| shade(c, 130)), 0x6E6E6E, |c| g.fill(1170.0, 189.0, 207.0, 16.0, c, 1.0));
