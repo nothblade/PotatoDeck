@@ -175,6 +175,11 @@ pub const LAYER_CROP: usize = 360;
 pub const SAVE_NOW: usize = 158;
 pub const OPEN_THEME: usize = 159;
 
+/// Added to a place in `WM_PANEL`: the action is for all the places that belong together with it (`members`).
+pub const ALL: usize = 0x80;
+/// With `ALL`: the pictures as they were before a colour was tried in the colour window.
+pub const PUT_BACK: usize = 900;
+
 pub const SIZE_MIN: isize = 10;
 pub const SIZE_MAX: isize = 400;
 
@@ -204,10 +209,15 @@ pub const LABELS: [&str; crate::theme::PLACES] = [
     "Round knobs of the Virtual Inputs",
     "FX RET. knobs",
     "External FX Return knobs",
+    "Reverb button",
+    "Delay button",
 ];
 /// The first and the last place inside the round knobs.
 const ROUND: usize = crate::theme::ROUND;
-const ROUND_LAST: usize = COUNT - 1;
+const ROUND_LAST: usize = EFFECT - 1;
+/// The first and the last place inside the Reverb and Delay buttons.
+const EFFECT: usize = crate::theme::EFFECT;
+const EFFECT_LAST: usize = EFFECT + crate::theme::EFFECTS - 1;
 /// Which of these the "Round knobs" section shows: the one last pointed at.
 static ROUND_AT: AtomicUsize = AtomicUsize::new(0);
 /// The handles' place: listed with the INTELLIPAN panels.
@@ -226,17 +236,17 @@ pub const TOTAL: usize = COUNT + 2;
 /// The five panels are one entry of the list, and so are the five strips: which of the five is picked
 /// with the numbers beside the title.
 /// The list on the left, from top to bottom: the place an entry opens, and for "Colours and lines" its section.
-const LIST: [(usize, usize); 25] = [
+const LIST: [(usize, usize); 26] = [
     (BACKGROUND, 0), (BACKGROUND, 1), (LOOK, COMMON),
-    (0, 0), (5, 0), (6, 0), (7, 0), (8, 0), (HANDLES, 0), (KNOBS, 0), (ROUND, 0), (POPUPS, 0),
+    (0, 0), (5, 0), (6, 0), (7, 0), (8, 0), (HANDLES, 0), (KNOBS, 0), (ROUND, 0), (EFFECT, 0), (POPUPS, 0),
     (LOOK, ROUTING), (LOOK, BUTTONS), (LOOK, OUTPUTS), (LOOK, ROUNDS), (LOOK, DETAILS), (LOOK, FADERS), (LOOK, METERS), (LOOK, PANELS), (LOOK, SURROUND_TAB), (LOOK, EFFECTS), (LOOK, CASSETTE), (LOOK, APPS), (LOOK, HEADER),
 ];
 
 fn list_rect(n: usize) -> Rc {
     let (x, y, k, step) = match n {
-        0..=2 => (GROUPS[0].1, GROUPS[0].2, n, 23.0),
-        3..=11 => (GROUPS[1].1, GROUPS[1].2, n - 3, 23.0),
-        _ => (GROUPS[2].1, GROUPS[2].2, n - 12, 25.0),
+        0..=2 => (GROUPS[0].1, GROUPS[0].2, n, 21.5),
+        3..=12 => (GROUPS[1].1, GROUPS[1].2, n - 3, 21.5),
+        _ => (GROUPS[2].1, GROUPS[2].2, n - 13, 25.0),
     };
     (x, y + step * k as f32, LW / 2.0 - 14.0, step - 2.0)
 }
@@ -266,6 +276,7 @@ fn entry_of(i: usize) -> usize {
         0..=4 => 0,
         8..=12 => 8,
         ROUND..=ROUND_LAST => ROUND,
+        EFFECT..=EFFECT_LAST => EFFECT,
         _ => i,
     }
 }
@@ -276,24 +287,48 @@ fn several(i: usize) -> Option<(usize, usize)> {
         0..=4 => Some((0, 5)),
         8..=12 => Some((8, 5)),
         ROUND..=ROUND_LAST => Some((ROUND, crate::theme::ROUNDS)),
+        EFFECT..=EFFECT_LAST => Some((EFFECT, crate::theme::EFFECTS)),
         _ => None,
+    }
+}
+
+/// The places that belong together with place `i`.
+pub fn members(i: usize) -> std::ops::Range<usize> {
+    several(i).map_or(i..i + 1, |(first, n)| first..first + n)
+}
+
+/// The button "All" beside those that pick one of the places from `first` on, if they have one.
+fn all_chip(first: usize) -> Option<Rc> {
+    match first {
+        ROUND => Some(round_all(14.0, 26.0)),
+        EFFECT => None,
+        _ => Some((RX + 339.0, 14.0, 36.0, 26.0)),
     }
 }
 
 /// The buttons beside the title that pick one of several: the numbers 1..5, and the other round knobs by name.
 fn chip_rect(first: usize, k: usize) -> Rc {
-    if first == ROUND { round_chip(k, 14.0, 26.0) } else { (RX + 196.0 + 32.0 * k as f32, 14.0, 28.0, 26.0) }
+    match first {
+        ROUND => round_chip(k, 14.0, 26.0),
+        EFFECT => (RX + 148.0 + 74.0 * k as f32, 14.0, 70.0, 26.0),
+        _ => (RX + 184.0 + 31.0 * k as f32, 14.0, 27.0, 26.0),
+    }
 }
 
 fn round_chip(k: usize, y: f32, h: f32) -> Rc {
     match k {
-        0..=4 => (RX + 156.0 + 30.0 * k as f32, y, 26.0, h),
-        _ => (RX + 308.0 + 74.0 * (k - 5) as f32, y, 70.0, h),
+        0..=4 => (RX + 134.0 + 29.0 * k as f32, y, 25.0, h),
+        _ => (RX + 319.0 + 69.0 * (k - 5) as f32, y, 65.0, h),
     }
+}
+
+fn round_all(y: f32, h: f32) -> Rc {
+    (RX + 279.0, y, 34.0, h)
 }
 
 fn chip_name(first: usize, k: usize) -> String {
     match k {
+        _ if first == EFFECT => ["Reverb", "Delay"][k.min(1)].to_string(),
         5.. if first == ROUND => ["Virtual", "FX RET.", "Ext. FX"][(k - 5).min(2)].to_string(),
         _ => (k + 1).to_string(),
     }
@@ -318,6 +353,7 @@ fn title(i: usize) -> &'static str {
         0..=4 => "INTELLIPAN panel",
         8..=12 => "Stereo Input strip",
         ROUND..=ROUND_LAST => "Round knobs",
+        EFFECT..=EFFECT_LAST => "Reverb, Delay",
         _ => LABELS[i],
     }
 }
@@ -329,6 +365,7 @@ fn short(i: usize) -> &'static str {
         0 => "INTELLIPAN panels (1-5)",
         8 => "Stereo Input strips (1-5)",
         ROUND => "Round knobs",
+        EFFECT => "Reverb, Delay buttons",
         _ => SHORT[i],
     }
 }
@@ -367,9 +404,11 @@ const SHORT: [&str; COUNT] = [
     "Round knobs, Virtual",
     "FX RET.",
     "External FX",
+    "Reverb",
+    "Delay",
 ];
 /// The groups of the list: heading, X and Y of its first entry.
-const GROUPS: [(&str, f32, f32); 3] = [("Whole mixer", LX + 8.0, 334.0), ("Pictures", LX + 8.0, 435.0), ("Parts of the mixer", LX + LW / 2.0 + 6.0, 334.0)];
+const GROUPS: [(&str, f32, f32); 3] = [("Whole mixer", LX + 8.0, 334.0), ("Pictures", LX + 8.0, 428.0), ("Parts of the mixer", LX + LW / 2.0 + 6.0, 334.0)];
 
 // The layout, in units of one pixel at 100% DPI.
 const CW: f32 = 1132.0;
@@ -734,6 +773,8 @@ fn inside(r: Rc, x: f32, y: f32) -> bool {
 enum Hit {
     Nothing,
     Entry(usize),
+    /// All of the places those buttons pick from.
+    All,
     Previous,
     Next,
     Add,
@@ -880,6 +921,9 @@ struct State {
     scale: f32,
     rows: Vec<Row>,
     selected: usize,
+    /// "All" is chosen instead of one of several places: `selected` (for the round knobs: `round_place`) is the one
+    /// whose values are shown, and every change goes to all of them.
+    all: bool,
     /// The section shown of the "Colours and lines" page.
     tab: usize,
     hover: Hit,
@@ -956,6 +1000,10 @@ pub unsafe fn redraw() {
     if window != 0 {
         let _ = InvalidateRect(hwnd(window), None, false);
     }
+}
+
+pub fn put_picked(path: String) {
+    *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
 }
 
 /// The path chosen last in this window.
@@ -1119,6 +1167,7 @@ pub unsafe fn open(owner: HWND, rows: &[Row]) {
             scale,
             rows: rows[..TOTAL].to_vec(),
             selected: BACKGROUND,
+            all: false,
             hover: Hit::Nothing,
             pressed: Hit::Nothing,
             drag: None,
@@ -1236,6 +1285,48 @@ unsafe fn read_small(g: &Gfx, path: &str, most: u32) -> Result<ID2D1Bitmap> {
 }
 
 impl State {
+    /// The place whose picture is worked on: the page's, or the one of its picture box.
+    fn worked(&self) -> usize {
+        if self.selected == LOOK { boxed(self.tab).unwrap_or(LOOK) } else { self.selected }
+    }
+
+    /// The first place, and how many, of those that a change goes to together now.
+    fn together(&self) -> Option<(usize, usize)> {
+        several(self.worked()).filter(|(first, _)| self.all && all_chip(*first).is_some())
+    }
+
+    /// `place` as it goes to the owner: with `ALL`, when a change of it is for all.
+    fn spread(&self, place: usize) -> usize {
+        match self.together() {
+            Some((first, n)) if (first..first + n).contains(&place) => place | ALL,
+            _ => place,
+        }
+    }
+
+    /// With "All" chosen: the first place that has a picture is the one shown.
+    fn lead(&mut self) {
+        let Some((first, n)) = self.together() else { return };
+        let lead = (first..first + n).find(|i| self.rows[*i].count > 0).unwrap_or(first);
+        pick_round(lead.checked_sub(ROUND).filter(|_| first == ROUND));
+        if self.selected != LOOK {
+            self.selected = lead;
+        }
+    }
+
+    /// What to say while "All" is chosen: what the change reaches, and whose values are shown when they differ.
+    fn all_note(&self) -> Option<(&'static str, Option<String>)> {
+        let (first, n) = self.together()?;
+        let what = match first {
+            0 => "All: every change here goes to all five INTELLIPAN panels.",
+            ROUND => "All: every round knob - Stereo Inputs 1-5, Virtual Inputs, FX RET. and Ext. FX (Hardware Out).",
+            _ => "All: every change here goes to all five Stereo Inputs.",
+        };
+        let shown = |i: usize| (self.rows[i].count > 0).then(|| (&self.rows[i].path, self.rows[i].fit));
+        let lead = self.worked();
+        let differ = (first..first + n).any(|i| shown(i) != shown(lead));
+        Some((what, differ.then(|| format!("They differ now. Shown here: {}.", chip_name(first, lead - first)))))
+    }
+
     fn row(&self) -> &Row {
         &self.rows[self.selected]
     }
@@ -1417,6 +1508,9 @@ impl State {
                     return Hit::Entry(first + k);
                 }
             }
+            if all_chip(first).is_some_and(|rect| inside(rect, x, y)) {
+                return Hit::All;
+            }
         }
         if let Some(k) = self.slider_row(x, y) {
             if x >= TRACK_X - 12.0 && x < TRACK_X + TRACK_W + 12.0 {
@@ -1428,6 +1522,9 @@ impl State {
             if self.tab == ROUNDS {
                 if let Some(k) = (0..crate::theme::ROUNDS).find(|k| inside(round_chip(*k, BOX_Y - 3.0, 24.0), x, y)) {
                     return Hit::Entry(ROUND + k);
+                }
+                if inside(round_all(BOX_Y - 3.0, 24.0), x, y) {
+                    return Hit::All;
                 }
             }
             if listed(self.tab) == CASSETTE {
@@ -1484,7 +1581,7 @@ impl State {
         if let Some(hit) = self.pick_hit(x, y) {
             return hit;
         }
-        if matches!(self.selected, HANDLES | KNOBS | POPUPS | 0..=4 | ROUND..=ROUND_LAST) && inside(jump_rect(self.selected), x, y) {
+        if matches!(self.selected, HANDLES | KNOBS | POPUPS | 0..=4 | ROUND..=EFFECT_LAST) && inside(jump_rect(self.selected), x, y) {
             return Hit::Jump;
         }
         if self.selected == BACKGROUND {
@@ -1587,6 +1684,7 @@ impl State {
         if place == LOOK {
             self.tab = tab.min(TABS.len() - 1);
         }
+        self.all = false;
         self.free = place == BACKGROUND && tab == 1;
         self.crop = None;
         self.found = spot;
@@ -1599,7 +1697,12 @@ impl State {
         let page = (self.selected, if self.selected == LOOK { self.tab } else { self.free as usize });
         let entry = |name: &str, page: (usize, usize)| Some(aim::Aim { name: name.to_string(), areas: aim::of_page(w, page.0, page.1), page, ..Default::default() });
         let here = |name: &str, areas: Vec<aim::Area>| Some(aim::Aim { name: name.to_string(), areas, page, ..Default::default() });
-        let whole = || entry(self.heading(), page);
+        // Several places together: the areas of all of them.
+        let every = |name: &str, (first, n): (usize, usize)| here(name, (first..first + n).flat_map(|p| aim::of_page(w, p, 0)).collect());
+        let whole = || match self.together() {
+            Some(all) if self.selected != LOOK => every(self.heading(), all),
+            _ => entry(self.heading(), page),
+        };
         match self.hover {
             Hit::List(n) => {
                 let (place, tab) = LIST[n];
@@ -1611,6 +1714,7 @@ impl State {
                 }
             }
             Hit::Entry(i) => entry(LABELS[i.min(COUNT - 1)], (i, 0)),
+            Hit::All => several(self.worked()).and_then(|all| every(short(all.0), all)),
             Hit::Row(n) | Hit::Change(n) | Hit::Dropper(n) | Hit::ResetOne(n) => Some(aim::Aim { name: look_name(n).0.to_string(), areas: aim::colour(w, n), page, spot: Some(n), ..Default::default() }),
             Hit::PadLines => here("Lines inside INTELLIPAN", aim::colour(w, 149)),
             Hit::MeterEdge => here("Edge around the bars", aim::colour(w, 150)),
@@ -1648,11 +1752,21 @@ impl State {
         match hit {
             // In the section "Round knobs": another one's picture is shown.
             Hit::Entry(i) if self.selected == LOOK => {
+                self.all = false;
                 pick_round(i.checked_sub(ROUND));
                 Act::Nothing
             }
-            Hit::Entry(i) => self.select(i),
             Hit::Part(k) => self.turn_to(LOOK, PARTS[k].0, None),
+            Hit::Entry(i) => {
+                self.all = false;
+                self.select(i)
+            }
+            // Only from now on: choosing it changes nothing.
+            Hit::All => {
+                self.all = true;
+                self.lead();
+                Act::Nothing
+            }
             Hit::List(n) => self.go(n),
             // On the small picture: the page of what is there.
             Hit::View => match aim::get() {
@@ -1740,6 +1854,7 @@ impl State {
                 self.tab = match place {
                     KNOBS => FADERS_TAB,
                     POPUPS => DETAILS,
+                    EFFECT..=EFFECT_LAST => EFFECTS,
                     ROUND..=ROUND_LAST => {
                         pick_round(Some(place - ROUND));
                         ROUNDS
@@ -1989,12 +2104,21 @@ impl State {
         self.button(g, colour_reset(BASE_Y), "Reset", Hit::BaseReset, base >= 0);
     }
 
-    /// One of the buttons that pick one of several places. A dot under its name: it has pictures.
-    fn chip(&self, g: &Gfx, (x, y, w, h): Rc, name: &str, place: usize, now: usize) {
-        let (on, over) = (now == place, self.hover == Hit::Entry(place));
+    /// The button "All" beside them.
+    fn chip_all(&self, g: &Gfx, rect: Rc) {
+        self.chip_box(g, rect, "All", self.all, self.hover == Hit::All);
+    }
+
+    fn chip_box(&self, g: &Gfx, (x, y, w, h): Rc, name: &str, on: bool, over: bool) {
         g.rr(x, y, w, h, 7.0, if on { 0x1F3A2E } else if over { HOVER } else { CARD }, 1.0);
         g.rr_o(x, y, w, h, 7.0, if on { 1.4 } else { 1.0 }, if on { GREEN } else if over { HOVER_LINE } else { RING }, 1.0);
         g.text(name, x, y - 1.0, w, h, if name.len() > 1 { 12.0 } else { 14.0 }, BOLD, if on { 0xFFFFFF } else { TEXT }, CENTER);
+    }
+
+    /// One of the buttons that pick one of several places. A dot under its name: it has pictures.
+    fn chip(&self, g: &Gfx, rect: Rc, name: &str, place: usize, now: usize) {
+        self.chip_box(g, rect, name, now == place && self.together().is_none(), self.hover == Hit::Entry(place));
+        let (x, y, w, h) = rect;
         if self.rows[place].count > 0 {
             g.circ(x + w / 2.0, y + h - 4.0, 1.8, if self.rows[place].opacity == 0 { WARN } else { GREEN }, 1.0);
         }
@@ -2008,6 +2132,9 @@ impl State {
         if let Some((first, n)) = several(self.selected) {
             for k in 0..n {
                 self.chip(g, chip_rect(first, k), &chip_name(first, k), first + k, self.selected);
+            }
+            if let Some(rect) = all_chip(first) {
+                self.chip_all(g, rect);
             }
         }
         if self.selected == LOOK {
@@ -2027,7 +2154,7 @@ impl State {
         if picture && row.opacity == 0 {
             g.text("Hidden: opacity is 0 %", RX, state_y, RW, 28.0, 12.0, 0, WARN, RIGHT);
         } else if self.outside() {
-            g.text("Not visible: moved out of its place", RX, state_y, RW, 28.0, 12.0, 0, WARN, RIGHT);
+            g.text("Not visible: moved away", RX, state_y, RW, 28.0, 12.0, 0, WARN, RIGHT);
         } else if picture && !background && !round {
             g.text(&format!("{} picture{}", row.count, if row.count == 1 { "" } else { "s" }), RX, 14.0, RW, 28.0, 12.0, 0, DIM, RIGHT);
         }
@@ -2101,9 +2228,22 @@ impl State {
             g.text("Shown in the panel that a right click on Comp., Gate or Denoiser opens.", RX, 572.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             self.button(g, JUMP_BTN, "Colours and background of these panels...", Hit::Jump, true);
         }
-        if round {
+        let all = self.all_note();
+        if let Some((what, differ)) = &all {
+            g.text(what, RX, if round { 572.0 } else { 570.0 }, RW, 16.0, 11.0, 0, TEXT, LEFT);
+            if let Some(differ) = differ {
+                g.text(differ, RX, if round { 640.0 } else { 570.0 }, RW, 16.0, 11.0, 0, WARN, if round { LEFT } else { RIGHT });
+            }
+        }
+        if round && all.is_none() {
             g.text(&format!("{}: the same picture inside each, always cut to the circle.", LABELS[self.selected]), RX, 572.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+        }
+        if round {
             self.button(g, JUMP_BTN, "Colours and lines of the round knobs...", Hit::Jump, true);
+        }
+        if self.selected >= EFFECT && self.selected <= EFFECT_LAST {
+            g.text("The picture is cut to the shape of the button, under its name and ON / OFF.", RX, 572.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+            self.button(g, JUMP_BTN, "Colours and lines of these buttons...", Hit::Jump, true);
         }
         if self.selected < 5 {
             self.button(g, PANEL_JUMP, "Lines inside the panels, handles...", Hit::Jump, true);
@@ -2226,6 +2366,7 @@ impl State {
             for k in 0..crate::theme::ROUNDS {
                 self.chip(g, round_chip(k, BOX_Y - 3.0, 24.0), &chip_name(ROUND, k), ROUND + k, place);
             }
+            self.chip_all(g, round_all(BOX_Y - 3.0, 24.0));
         }
         g.text(if round { "Picture inside, of" } else if knobs { "Picture inside the knob" } else if popups { "Picture in these panels" } else { "Picture in place of the square" }, RX, BOX_Y, RW, 18.0, 12.0, BOLD, TITLE, LEFT);
         let (px, py, pw, ph) = BOX_PREVIEW;
@@ -2268,7 +2409,11 @@ impl State {
         self.button(g, BOX_MORE, if knobs || popups { "Size, place, opacity, background..." } else { "More: opacity, remove background..." }, Hit::Jump, true);
         let note = self.preview_why.map_or(row.note, Trouble::note);
         let noted = row.count > 0 && !note.is_empty();
-        let hint = if noted { note } else if round { LABELS[place] } else if knobs { "Always cut to the shape: nothing of it shows outside." } else if popups { "Background \"off\" = none, as the mixer around it." } else { "The picture's size follows \"Panel handle size\" above." };
+        let all = self.all_note();
+        if let Some(differ) = all.as_ref().and_then(|(_, differ)| differ.as_ref()) {
+            g.text(differ, RX + 186.0, BOX_Y + 141.0, 340.0, 16.0, 11.0, 0, WARN, LEFT);
+        }
+        let hint = if noted { note } else if all.is_some() { "Every round knob: inputs 1-5, Virtual Inputs, Hardware Out" } else if round { LABELS[place] } else if knobs { "Always cut to the shape: nothing of it shows outside." } else if popups { "Background \"off\" = none, as the mixer around it." } else { "The picture's size follows \"Panel handle size\" above." };
         g.text(hint, RX + 186.0, BOX_Y + 126.0, 340.0, 16.0, 11.0, 0, if noted { WARN } else { SOFT }, LEFT);
     }
 }
@@ -2304,9 +2449,12 @@ unsafe fn say(window: HWND, text: &str) {
 /// Does what a click led to. The window's state is not held here: the owner calls back into it.
 unsafe fn run(window: HWND, act: Act) {
     let owner = hwnd(OWNER.load(Ordering::Relaxed));
+    // With "All" chosen, what is changed is changed everywhere.
+    let spread = |place: usize| with(|state| state.spread(place)).unwrap_or(place);
     match act {
         Act::Nothing => {}
         Act::Send(place, action, value) => {
+            let place = if action == SELECT { place } else { spread(place) };
             SendMessageW(owner, WM_PANEL, WPARAM(place | action << 8), LPARAM(value));
         }
         Act::AddDialog(_) | Act::LayerDialog => {
@@ -2317,7 +2465,7 @@ unsafe fn run(window: HWND, act: Act) {
             let pictures = std::env::var("USERPROFILE").map(|home| format!(r"{home}\Pictures")).unwrap_or_default();
             if let Some(path) = crate::menu::file_dialog(window, &format!("Picture for: {what}"), crate::pictures::FILTER, &pictures, None) {
                 *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
-                SendMessageW(owner, WM_PANEL, WPARAM(place | action << 8), LPARAM(0));
+                SendMessageW(owner, WM_PANEL, WPARAM(spread(place) | action << 8), LPARAM(0));
             }
         }
         Act::ShareTheme => {
@@ -2346,6 +2494,8 @@ unsafe fn run(window: HWND, act: Act) {
             let mut at = POINT::default();
             let _ = ClientToScreen(window, &mut at);
             let px = |v: f32| (v * scale).round() as i32;
+            let place = spread(place);
+            let back = if place & ALL != 0 { (PUT_BACK, 0) } else { back };
             let row = RECT { left: at.x + px(x), top: at.y + px(y), right: at.x + px(x + w), bottom: at.y + px(y + h) };
             crate::colours::open(window, scale, crate::colours::Ask { deck: owner, place, action, name, start, back, row });
         }
@@ -2356,6 +2506,7 @@ unsafe fn run(window: HWND, act: Act) {
             }
         }
     }
+    with(|state| state.lead());
     redraw();
 }
 
@@ -2562,4 +2713,33 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         _ => return DefWindowProcW(window, msg, wparam, lparam),
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_buttons_of_several_places_stand_side_by_side() {
+        for first in [0, 8, ROUND, EFFECT] {
+            let (at, n) = several(first).unwrap();
+            assert_eq!(at, first);
+            assert_eq!(members(first + n - 1), first..first + n);
+            let mut chips: Vec<Rc> = (0..n).map(|k| chip_rect(first, k)).chain(all_chip(first)).collect();
+            chips.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert!(chips.windows(2).all(|c| c[0].0 + c[0].2 < c[1].0), "{first}");
+            assert!(chips.last().is_some_and(|c| c.0 + c.2 <= RX + RW), "{first}");
+        }
+        // "All" comes after the 5.
+        assert!([0, 8, ROUND].iter().all(|first| all_chip(*first).is_some_and(|all| all.0 > chip_rect(*first, 4).0)));
+        assert_eq!(members(KNOBS), KNOBS..KNOBS + 1);
+    }
+
+    #[test]
+    fn a_place_and_all_of_them_go_into_one_number() {
+        const { assert!(TOTAL <= ALL && ALL < 0x100) };
+        for place in 0..COUNT {
+            assert!(LIST.iter().any(|(p, _)| *p == entry_of(place)), "{place}");
+        }
+    }
 }

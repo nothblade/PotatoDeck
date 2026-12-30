@@ -127,6 +127,8 @@ struct Pictured {
     /// The background or a section has one, or the deck has a colour of the user's.
     any: bool,
     pads: [bool; 5],
+    /// The Reverb and the Delay button.
+    effects: [bool; theme::EFFECTS],
 }
 
 struct App {
@@ -553,7 +555,7 @@ impl App {
                 Kind::Fader { .. } => look("Fader", FADERS, 2),
                 Kind::Limit { .. } => found("Level meter", area, (LOOK, METERS), None),
                 Kind::Toggle { label, style: Tog::Bus, .. } => look(&format!("{label} button"), ROUTING, 108),
-                Kind::Toggle { label, style: Tog::Box, .. } => look(label, EFFECTS, 111),
+                Kind::Toggle { label, style: Tog::Box, .. } => found(label, area, (theme::EFFECT + effect_of(wd).unwrap_or(0), 0), None),
                 Kind::Toggle { label, color, .. } => {
                     let spot = match *color {
                         _ if *label == "EQ" && wd.h < 20.0 => 151,
@@ -1276,11 +1278,18 @@ impl App {
         }
         // The free pictures lie over these, from the lowest to the topmost.
         let free = self.theme.draw_layers(g);
-        let mut found = Pictured { any: pictured || sectioned || free || self.theme.base.is_some(), pads: [false; 5] };
+        let mut found = Pictured { any: pictured || sectioned || free || self.theme.base.is_some(), pads: [false; 5], effects: [false; theme::EFFECTS] };
         // Each INTELLIPAN panel's own picture lies under the panel's drawing.
         for wd in &self.widgets {
             if let Kind::Pad { strip, .. } = &wd.kind {
                 found.pads[*strip] = !self.hidden(wd) && self.theme.draw_panel(g, *strip, wd.x, wd.y, wd.w, wd.h, 8.0);
+            }
+            // So does the picture of the Reverb and of the Delay button: inside the middle of its outline, over
+            // the colour the user gave the inside.
+            if let Some(k) = effect_of(wd).filter(|k| self.theme.pictured(theme::EFFECT + k)) {
+                let (x, y, w, h) = (wd.x + 1.0, wd.y + 1.0, wd.w - 2.0, wd.h - 2.0);
+                g.inside(knobs::Inside::Effect, |hex| g.rr(x, y, w, h, 9.0, hex, 1.0));
+                found.effects[k] = self.theme.draw_panel(g, theme::EFFECT + k, x, y, w, h, 9.0);
             }
         }
         // Inside a host whose client area is taller than the deck's shape: the rest takes the background colour.
@@ -1539,6 +1548,16 @@ impl App {
                 Kind::Fader { zero_y, px_db, r, half } => fader(g, wd, v, *zero_y, *px_db, *r, *half, self.fader_name(wd.param), part, |o| self.theme.draw_knob(g, o)),
                 Kind::Toggle { style: Tog::Bus, color, .. } if self.route_values && self.layer_of.contains_key(&wd.param) => {
                     route_value(g, wd, v, self.val(self.layer_of[&wd.param]), *color)
+                }
+                Kind::Toggle { label, style, color, .. } if effect_of(wd).is_some_and(|k| pictured.effects[k]) => {
+                    // Its inside is drawn already, under the picture.
+                    let (look, was) = (g.knob_look(), g.see_through(true));
+                    let mut bare = look;
+                    bare.fills[knobs::Inside::Effect as usize] = None;
+                    g.set_knob_look(bare);
+                    toggle(g, wd, v, label, *style, *color);
+                    g.set_knob_look(look);
+                    g.see_through(was);
                 }
                 Kind::Toggle { label, style, color, .. } => toggle(g, wd, v, label, *style, *color),
                 Kind::Pad { strip, px, py } => {
@@ -2345,6 +2364,75 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
     }
 }
 
+/// Does `action` of the settings window in every place that belongs together with `lead`, the one whose values
+/// the window shows.
+unsafe fn change_all(hwnd: HWND, cell: &RefCell<App>, lead: usize, action: usize, lparam: LPARAM) {
+    thread_local!(static BEFORE: RefCell<Vec<(usize, String, theme::FitOf)>> = const { RefCell::new(Vec::new()) });
+    let places = panelwin::members(lead);
+    let one = |place: usize| {
+        SendMessageW(hwnd, panelwin::WM_PANEL, WPARAM(place | action << 8), lparam);
+    };
+    // A colour that is only tried in the colour window: each place's own can come back.
+    let trying = crate::colours::trying();
+    if let (true, Ok(app)) = (trying, cell.try_borrow()) {
+        BEFORE.with(|before| {
+            let mut before = before.borrow_mut();
+            if before.is_empty() {
+                before.extend(places.clone().filter_map(|i| Some((i, app.theme.shown(i)?.clone(), app.theme.fit(i)))));
+            }
+        });
+    }
+    let before = if trying { Vec::new() } else { BEFORE.with(|before| before.take()) };
+    match action {
+        panelwin::CHOSEN => {
+            let Some(path) = panelwin::take_picked() else { return };
+            for place in places.clone() {
+                panelwin::put_picked(path.clone());
+                one(place);
+            }
+        }
+        // The picture shown goes, from every place that has it.
+        panelwin::REMOVE => {
+            let Ok(mut app) = cell.try_borrow_mut() else { return };
+            let Some(path) = app.theme.shown(lead).cloned() else { return };
+            for place in places.clone() {
+                app.theme.remove_path(place, &path);
+                if place < 5 {
+                    let view = app.panel[place];
+                    app.theme.show_view(place, view);
+                }
+            }
+        }
+        // The others follow to the picture shown now, where they have it.
+        panelwin::PREVIOUS | panelwin::NEXT => {
+            one(lead);
+            let Ok(mut app) = cell.try_borrow_mut() else { return };
+            let Some(path) = app.theme.shown(lead).cloned() else { return };
+            for place in places.clone() {
+                app.theme.show_path(place, &path);
+                if let (true, Some(view)) = (place < 5, app.theme.view_of(place)) {
+                    app.panel[place] = view;
+                }
+            }
+        }
+        panelwin::PUT_BACK => {
+            let Ok(mut app) = cell.try_borrow_mut() else { return };
+            for (place, path, fit) in before {
+                if app.theme.shown(place) == Some(&path) {
+                    app.theme.change_fit(place, |now| *now = fit);
+                }
+            }
+        }
+        _ => places.clone().for_each(one),
+    }
+    if let Ok(app) = cell.try_borrow() {
+        for place in places {
+            panelwin::set_row(place, panelwin::Row::of(&app.theme, place));
+        }
+    }
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
 /// Inside a host: gives the host's window a new width with the deck covering it at every moment.
 /// The deck is made as large as the new client area before the host grows, and is drawn at once after
 /// it, so the host's own interface never shows through in the part that was just added.
@@ -2739,6 +2827,15 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
             }
         }
         // The Panel Images window changed something.
+        // "All" of several places: each of them is changed as if it were the one chosen.
+        panelwin::WM_PANEL if wparam.0 & panelwin::ALL != 0 => {
+            let hold = theme::Hold::new();
+            change_all(hwnd, cell, wparam.0 & 0xFF & !panelwin::ALL, wparam.0 >> 8, lparam);
+            drop(hold);
+            if let Ok(app) = cell.try_borrow() {
+                app.theme.save();
+            }
+        }
         panelwin::WM_PANEL => {
             let (panel, action) = (wparam.0 & 0xFF, wparam.0 >> 8);
             // The two entries that are not picture places: the main background, and colours and lines.

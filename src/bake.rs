@@ -135,6 +135,20 @@ fn sign_of(recipe: &Recipe) -> u64 {
 }
 
 impl Bake {
+    /// They are those of this picture made after this recipe (or are being made).
+    pub fn is_for(&self, path: &str, frames: &Arc<Frames>, recipe: &Recipe) -> bool {
+        self.from.borrow().as_ref().is_some_and(|(from, how)| how == recipe && from.as_ptr() == Arc::as_ptr(frames)) && self.of(path)
+    }
+
+    pub fn of(&self, path: &str) -> bool {
+        *self.path.borrow() == path
+    }
+
+    /// New ones, which show what these showed last until they have something of their own.
+    pub fn after(&self) -> Bake {
+        Bake { path: self.path.clone(), last: self.last.clone(), ..Default::default() }
+    }
+
     /// Frame `shown` of the picture `path`, made after the recipe; or the frame that was there last, while
     /// this one is being made. None: nothing to show (yet).
     pub fn get(&self, g: &Gfx, path: &str, frames: &Arc<Frames>, shown: usize, recipe: Recipe) -> Option<Shown> {

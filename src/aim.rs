@@ -302,6 +302,7 @@ pub fn of_page(widgets: &[Widget], place: usize, tab: usize) -> Vec<Area> {
         n if n == crate::theme::HANDLES => pads(widgets),
         n if n == crate::theme::KNOBS => faders(widgets),
         n if n == crate::theme::POPUPS => popups(),
+        n if n >= crate::theme::EFFECT => those(widgets, |w| crate::layout::effect_of(w).is_some_and(|k| crate::theme::EFFECT + k == n)),
         n if n >= crate::theme::ROUND => those(widgets, |w| crate::layout::round_of(w).is_some_and(|k| crate::theme::ROUND + k == n)),
         _ => Vec::new(),
     }

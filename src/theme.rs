@@ -8,6 +8,7 @@
 //! process when memory is short.
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use windows::core::Result;
@@ -41,7 +42,10 @@ pub const POPUPS: usize = 15;
 /// The first of the places inside the round knobs, in the order of `layout::round_of`, and how many they are.
 pub const ROUND: usize = 16;
 pub const ROUNDS: usize = 8;
-pub const PLACES: usize = ROUND + ROUNDS;
+/// The first of the places inside the Reverb and the Delay button, in the order of `layout::effect_of`.
+pub const EFFECT: usize = ROUND + ROUNDS;
+pub const EFFECTS: usize = 2;
+pub const PLACES: usize = EFFECT + EFFECTS;
 const KNOB_KEY: &str = "knob_picture";
 pub const SECTIONS: [(f32, f32, f32, f32); 8] = [
     (1133.0, 0.0, 512.0, 770.0),
@@ -209,6 +213,25 @@ impl Drop for Frames {
 static USED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The settings file could not be read although it is there: it is never written over in this run.
 static KEEP_FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Several places are being changed at once: the file is written once, at the end.
+static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// While it lives, nothing is written to the settings file.
+pub struct Hold;
+
+impl Hold {
+    pub fn new() -> Hold {
+        HOLD.store(true, std::sync::atomic::Ordering::Relaxed);
+        Hold
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        HOLD.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// One picture is decoded at a time on the helper threads.
 static DECODING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -370,7 +393,8 @@ pub struct PanelImage {
     pub fits: Vec<FitOf>,
     pub current: usize,
     /// The bitmaps of the shown picture.
-    bake: Bake,
+    /// Shared by places that show the same (see `Theme::bake_of`).
+    bake: RefCell<Rc<Bake>>,
     /// The knobs' picture only, which has frames of its own, no larger than a knob needs: the shown picture, while a
     /// helper thread reads it (embedded edition), and the size in which it could not be had. The other
     /// places take their pictures from `Theme::store`.
@@ -386,7 +410,7 @@ pub struct PanelImage {
 pub struct Theme {
     /// The pictures of the places listed in panelwin::LABELS: 0..5 the INTELLIPAN panels, then the sections of SECTIONS.
     /// Then the panels' handles (HANDLES), the faders' knobs (KNOBS), the panels of detail.rs (POPUPS) and the
-    /// round knobs (from ROUND).
+    /// round knobs (from ROUND), and the Reverb and the Delay button (from EFFECT).
     pub panels: [PanelImage; PLACES],
     /// The faders' knobs and the small arrows.
     pub knob: knobs::Look,
@@ -509,7 +533,7 @@ fn read_config() -> String {
 
 impl Theme {
     pub fn load() -> Theme {
-        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, bake: Bake::default(), pixels: RefCell::new(None), pending: RefCell::new(None), refused: Cell::new(0), failed: Cell::new(false), trouble: Cell::new(None), shape: Cell::new(0.0) }), knob: knobs::Look::default(), lines: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, images: Vec::new(), image_fits: Vec::new(), back: Bake::default(), base: None, image_at: 0, layers: Layers::default(), store: Store::default(), width: W as i32, width_saved: false };
+        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, bake: RefCell::default(), pixels: RefCell::new(None), pending: RefCell::new(None), refused: Cell::new(0), failed: Cell::new(false), trouble: Cell::new(None), shape: Cell::new(0.0) }), knob: knobs::Look::default(), lines: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, images: Vec::new(), image_fits: Vec::new(), back: Bake::default(), base: None, image_at: 0, layers: Layers::default(), store: Store::default(), width: W as i32, width_saved: false };
         let mut image = "";
         // How the pictures lie: read when the older settings for all of them together are known.
         let (mut bright, mut opacity) = (100u8, 100u8);
@@ -678,7 +702,7 @@ impl Theme {
 
     pub fn save(&self) {
         // A colour that is only being tried in the colour window is not written.
-        if crate::colours::trying() {
+        if crate::colours::trying() || HOLD.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         if KEEP_FILE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -829,14 +853,14 @@ impl Theme {
             bake.clear();
         }
         for panel in &self.panels {
-            panel.bake.clear();
+            panel.bake.replace(Rc::default());
             panel.failed.set(false);
         }
     }
 
     fn changed(&mut self, i: usize) {
         let panel = &mut self.panels[i];
-        panel.bake.clear();
+        panel.bake.replace(Rc::default());
         *panel.pixels.borrow_mut() = None;
         *panel.pending.borrow_mut() = None;
         panel.refused.set(0);
@@ -868,6 +892,34 @@ impl Theme {
             panel.current = panel.current.saturating_sub(1);
         }
         self.changed(i);
+    }
+
+    /// The file of the picture shown in place `i`.
+    pub fn shown(&self, i: usize) -> Option<&String> {
+        self.panels[i].paths.get(self.panels[i].current)
+    }
+
+    /// Shows the picture `path` in place `i`, if it is one of its pictures.
+    pub fn show_path(&mut self, i: usize, path: &str) {
+        if let Some(at) = self.panels[i].paths.iter().position(|p| p == path).filter(|at| *at != self.panels[i].current) {
+            self.panels[i].current = at;
+            self.changed(i);
+        }
+    }
+
+    /// Takes the picture `path` off the list of place `i`; the one shown stays, if it is another.
+    pub fn remove_path(&mut self, i: usize, path: &str) {
+        let panel = &mut self.panels[i];
+        let Some(at) = panel.paths.iter().position(|p| p == path) else { return };
+        if at == panel.current {
+            return self.remove_picture(i);
+        }
+        panel.paths.remove(at);
+        panel.fits.remove(at);
+        if at < panel.current {
+            panel.current -= 1;
+        }
+        self.pictures_changed();
     }
 
     /// An INTELLIPAN panel (place 0..4) with two or more pictures shows one per view: picture 1 with the
@@ -910,10 +962,14 @@ impl Theme {
     /// Sets x (0), y (1), size (2), background cut (3), background colour (4), brightness (5), opacity (6)
     /// or one of the numbers of treat.rs (7..) of the picture shown in place `i`; `None` puts position and size back.
     pub fn set_fit(&mut self, i: usize, which: Option<usize>, value: i32) {
+        self.change_fit(i, |fit| set_in(fit, which, value));
+    }
+
+    pub fn change_fit(&mut self, i: usize, change: impl FnOnce(&mut FitOf)) {
         let panel = &mut self.panels[i];
         let current = panel.current;
         if let Some(fit) = panel.fits.get_mut(current) {
-            set_in(fit, which, value);
+            change(fit);
             self.save();
         }
     }
@@ -975,6 +1031,11 @@ impl Theme {
         self.draw_place(g, ROUND + k, o.cx - o.hw, o.cy - o.hh, o.hw * 2.0, o.hh * 2.0, 0.0, false, Some(o))
     }
 
+    /// Place `i` has a picture that can be seen.
+    pub fn pictured(&self, i: usize) -> bool {
+        !self.panels[i].paths.is_empty() && !self.panels[i].failed.get() && self.fit(i)[6] > 0
+    }
+
     /// The knobs' picture is a moving GIF: the knobs are then drawn on every frame.
     pub fn knob_moves(&self) -> bool {
         self.moves(KNOBS)
@@ -1005,17 +1066,36 @@ impl Theme {
         if has > 0 && (fits || panel.refused.get() == need) {
             return;
         }
-        match fetch(path, &panel.pending, Some((px, size))) {
+        // The same picture is in other knobs: it is read once for all of them.
+        let same = || self.panels.iter().enumerate().filter(|(k, other)| *k != i && in_knob(*k) && other.paths.get(other.current).is_some_and(|p| p == path));
+        let there = same().find_map(|(_, other)| other.pixels.borrow().as_ref().filter(|f| f.less == smaller(f.full.0, f.full.1, px, px, size)).cloned());
+        if let Some(there) = there {
+            panel.trouble.set(there.cut);
+            *panel.pending.borrow_mut() = None;
+            *panel.pixels.borrow_mut() = Some(there);
+            return tell_news();
+        }
+        let reading = same().find(|(k, other)| largest(*k) == largest(i) && self.fit(*k)[2] == size && other.pending.borrow().is_some());
+        // One more frame, for those that waited for the same reading.
+        let again = || {
+            if same().next().is_some() && crate::embed::loaded() {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(crate::embed::deck(), None, false);
+            }
+        };
+        let pending = if panel.pending.borrow().is_some() { &panel.pending } else { reading.map_or(&panel.pending, |(_, other)| &other.pending) };
+        match fetch(path, pending, Some((px, size))) {
             // No room for all of its frames in the new size: the old ones are better.
             Got::Ready(new) if has > 0 && new.cut.is_some() => panel.refused.set(need),
             Got::Ready(new) => {
                 panel.trouble.set(new.cut);
                 *panel.pixels.borrow_mut() = Some(Arc::new(new));
                 tell_news();
+                again();
             }
             Got::Wait => {}
             Got::Failed(_) if has > 0 => panel.refused.set(need),
             Got::Failed(why) => {
+                again();
                 panel.failed.set(true);
                 panel.trouble.set(Some(why));
                 tell_news();
@@ -1059,20 +1139,9 @@ impl Theme {
                 frames
             };
             let Some(frames) = frames else { return false };
-            let mut recipe = Recipe { treat: treat_of(&fit).working(), halved: 0, less: 1, bright: 100 };
-            if cut.is_some() {
-                // A knob is small: its bitmaps are made close to the size of the largest knob on the screen, so
-                // that a large picture is drawn smoothly and a GIF stays cheap.
-                let (hw, hh) = if i == KNOBS {
-                    let most = self.knob.outline(0.0, 0.0, knobs::STRIP_R, 0.0);
-                    (most.hw, most.hh)
-                } else {
-                    (largest(i), largest(i))
-                };
-                recipe.less = smaller(frames.w, frames.h, hw * 2.0 * g.scale(), hh * 2.0 * g.scale(), fit[2]);
-                recipe.bright = bright;
-            }
-            let Some((bitmap, id)) = panel.bake.get(g, path, &frames, frames.at(now_ms()), recipe) else { return false };
+            let recipe = self.recipe_of(g, i, &frames);
+            let bake = self.bake_of(g, i, path, &frames, &recipe);
+            let Some((bitmap, id)) = bake.get(g, path, &frames, frames.at(now_ms()), recipe) else { return false };
             let size = bitmap.GetSize();
             if size.width < 1.0 || size.height < 1.0 {
                 return false;
@@ -1099,6 +1168,51 @@ impl Theme {
             }
         }
         true
+    }
+
+    /// What place `i` makes of the pixels of its picture.
+    fn recipe_of(&self, g: &Gfx, i: usize, frames: &Frames) -> Recipe {
+        let fit = self.fit(i);
+        let mut recipe = Recipe { treat: treat_of(&fit).working(), halved: 0, less: 1, bright: 100 };
+        if in_knob(i) {
+            // A knob is small: its bitmaps are made close to the size of the largest knob on the screen, so
+            // that a large picture is drawn smoothly and a GIF stays cheap.
+            let (hw, hh) = if i == KNOBS {
+                let most = self.knob.outline(0.0, 0.0, knobs::STRIP_R, 0.0);
+                (most.hw, most.hh)
+            } else {
+                (largest(i), largest(i))
+            };
+            recipe.less = smaller(frames.w, frames.h, hw * 2.0 * g.scale(), hh * 2.0 * g.scale(), fit[2]);
+            recipe.bright = fit[5];
+        }
+        recipe
+    }
+
+    /// The bitmaps of the picture in place `i`. Places that show the same picture with the same settings share
+    /// them, so that it is worked on once and kept once.
+    fn bake_of(&self, g: &Gfx, i: usize, path: &str, frames: &Arc<Frames>, recipe: &Recipe) -> Rc<Bake> {
+        let mine = self.panels[i].bake.borrow().clone();
+        if mine.is_for(path, frames, recipe) {
+            return mine;
+        }
+        let mut others = self.panels.iter().enumerate().filter(|(k, _)| *k != i);
+        let found = others.clone().map(|(_, other)| other.bake.borrow().clone()).find(|bake| bake.is_for(path, frames, recipe));
+        // Another place still shows what these are for: from here on each has its own.
+        let mut needed = || {
+            others.any(|(k, other)| {
+                let Some(path) = other.paths.get(other.current).filter(|path| Rc::ptr_eq(&other.bake.borrow(), &mine) && mine.of(path)) else { return false };
+                let frames = if in_knob(k) { other.pixels.borrow().clone() } else { self.store.get(path).frames() };
+                frames.is_some_and(|frames| mine.is_for(path, &frames, &self.recipe_of(g, k, &frames)))
+            })
+        };
+        let new = match found {
+            Some(found) => found,
+            None if needed() => Rc::new(mine.after()),
+            None => return mine,
+        };
+        *self.panels[i].bake.borrow_mut() = new.clone();
+        new
     }
 
     /// Draws the free pictures. False when none is seen.
@@ -1146,7 +1260,7 @@ fn set_in(fit: &mut FitOf, which: Option<usize>, value: i32) {
 
 /// Place `i` is inside knobs: its picture is read in a small size, for itself.
 fn in_knob(i: usize) -> bool {
-    i == KNOBS || i >= ROUND
+    i == KNOBS || (ROUND..EFFECT).contains(&i)
 }
 
 /// The radius of the largest knob of such a place.
