@@ -207,6 +207,14 @@ pub fn round_of(wd: &Widget) -> Option<usize> {
     }
 }
 
+/// Which of the pictures of the effect buttons the control has: 0 Reverb, 1 Delay.
+pub fn effect_of(wd: &Widget) -> Option<usize> {
+    match wd.kind {
+        Kind::Toggle { style: Tog::Box, label, .. } => Some((label == "Delay") as usize),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub struct Widget {
     pub x: f32,

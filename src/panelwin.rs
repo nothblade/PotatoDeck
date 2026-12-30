@@ -191,10 +191,15 @@ pub const LABELS: [&str; crate::theme::PLACES] = [
     "Round knobs of the Virtual Inputs",
     "FX RET. knobs",
     "External FX Return knobs",
+    "Reverb button",
+    "Delay button",
 ];
 /// The first and the last place inside the round knobs.
 const ROUND: usize = crate::theme::ROUND;
-const ROUND_LAST: usize = COUNT - 1;
+const ROUND_LAST: usize = EFFECT - 1;
+/// The first and the last place inside the Reverb and Delay buttons.
+const EFFECT: usize = crate::theme::EFFECT;
+const EFFECT_LAST: usize = EFFECT + crate::theme::EFFECTS - 1;
 /// Which of these the "Round knobs" section shows: the one last pointed at.
 static ROUND_AT: AtomicUsize = AtomicUsize::new(0);
 /// The handles' place: listed with the INTELLIPAN panels.
@@ -213,17 +218,17 @@ pub const TOTAL: usize = COUNT + 2;
 /// The five panels are one entry of the list, and so are the five strips: which of the five is picked
 /// with the numbers beside the title.
 /// The list on the left, from top to bottom: the place an entry opens, and for "Colours and lines" its section.
-const LIST: [(usize, usize); 25] = [
+const LIST: [(usize, usize); 26] = [
     (BACKGROUND, 0), (BACKGROUND, 1), (LOOK, COMMON),
-    (0, 0), (5, 0), (6, 0), (7, 0), (8, 0), (HANDLES, 0), (KNOBS, 0), (ROUND, 0), (POPUPS, 0),
+    (0, 0), (5, 0), (6, 0), (7, 0), (8, 0), (HANDLES, 0), (KNOBS, 0), (ROUND, 0), (EFFECT, 0), (POPUPS, 0),
     (LOOK, ROUTING), (LOOK, BUTTONS), (LOOK, OUTPUTS), (LOOK, ROUNDS), (LOOK, DETAILS), (LOOK, FADERS), (LOOK, METERS), (LOOK, PANELS), (LOOK, SURROUND_TAB), (LOOK, EFFECTS), (LOOK, CASSETTE), (LOOK, APPS), (LOOK, HEADER),
 ];
 
 fn list_rect(n: usize) -> Rc {
     let (x, y, k, step) = match n {
-        0..=2 => (GROUPS[0].1, GROUPS[0].2, n, 23.0),
-        3..=11 => (GROUPS[1].1, GROUPS[1].2, n - 3, 23.0),
-        _ => (GROUPS[2].1, GROUPS[2].2, n - 12, 25.0),
+        0..=2 => (GROUPS[0].1, GROUPS[0].2, n, 21.5),
+        3..=12 => (GROUPS[1].1, GROUPS[1].2, n - 3, 21.5),
+        _ => (GROUPS[2].1, GROUPS[2].2, n - 13, 25.0),
     };
     (x, y + step * k as f32, LW / 2.0 - 14.0, step - 2.0)
 }
@@ -253,6 +258,7 @@ fn entry_of(i: usize) -> usize {
         0..=4 => 0,
         8..=12 => 8,
         ROUND..=ROUND_LAST => ROUND,
+        EFFECT..=EFFECT_LAST => EFFECT,
         _ => i,
     }
 }
@@ -263,13 +269,18 @@ fn several(i: usize) -> Option<(usize, usize)> {
         0..=4 => Some((0, 5)),
         8..=12 => Some((8, 5)),
         ROUND..=ROUND_LAST => Some((ROUND, crate::theme::ROUNDS)),
+        EFFECT..=EFFECT_LAST => Some((EFFECT, crate::theme::EFFECTS)),
         _ => None,
     }
 }
 
 /// The buttons beside the title that pick one of several: the numbers 1..5, and the other round knobs by name.
 fn chip_rect(first: usize, k: usize) -> Rc {
-    if first == ROUND { round_chip(k, 14.0, 26.0) } else { (RX + 196.0 + 32.0 * k as f32, 14.0, 28.0, 26.0) }
+    match first {
+        ROUND => round_chip(k, 14.0, 26.0),
+        EFFECT => (RX + 148.0 + 74.0 * k as f32, 14.0, 70.0, 26.0),
+        _ => (RX + 196.0 + 32.0 * k as f32, 14.0, 28.0, 26.0),
+    }
 }
 
 fn round_chip(k: usize, y: f32, h: f32) -> Rc {
@@ -281,6 +292,7 @@ fn round_chip(k: usize, y: f32, h: f32) -> Rc {
 
 fn chip_name(first: usize, k: usize) -> String {
     match k {
+        _ if first == EFFECT => ["Reverb", "Delay"][k.min(1)].to_string(),
         5.. if first == ROUND => ["Virtual", "FX RET.", "Ext. FX"][(k - 5).min(2)].to_string(),
         _ => (k + 1).to_string(),
     }
@@ -305,6 +317,7 @@ fn title(i: usize) -> &'static str {
         0..=4 => "INTELLIPAN panel",
         8..=12 => "Stereo Input strip",
         ROUND..=ROUND_LAST => "Round knobs",
+        EFFECT..=EFFECT_LAST => "Reverb, Delay",
         _ => LABELS[i],
     }
 }
@@ -316,6 +329,7 @@ fn short(i: usize) -> &'static str {
         0 => "INTELLIPAN panels (1-5)",
         8 => "Stereo Input strips (1-5)",
         ROUND => "Round knobs",
+        EFFECT => "Reverb, Delay buttons",
         _ => SHORT[i],
     }
 }
@@ -354,9 +368,11 @@ const SHORT: [&str; COUNT] = [
     "Round knobs, Virtual",
     "FX RET.",
     "External FX",
+    "Reverb",
+    "Delay",
 ];
 /// The groups of the list: heading, X and Y of its first entry.
-const GROUPS: [(&str, f32, f32); 3] = [("Whole mixer", LX + 8.0, 334.0), ("Pictures", LX + 8.0, 435.0), ("Parts of the mixer", LX + LW / 2.0 + 6.0, 334.0)];
+const GROUPS: [(&str, f32, f32); 3] = [("Whole mixer", LX + 8.0, 334.0), ("Pictures", LX + 8.0, 428.0), ("Parts of the mixer", LX + LW / 2.0 + 6.0, 334.0)];
 
 // The layout, in units of one pixel at 100% DPI.
 const CW: f32 = 1132.0;
@@ -1426,7 +1442,7 @@ impl State {
             }
             return Hit::Nothing;
         }
-        if matches!(self.selected, HANDLES | KNOBS | POPUPS | 0..=4 | ROUND..=ROUND_LAST) && inside(jump_rect(self.selected), x, y) {
+        if matches!(self.selected, HANDLES | KNOBS | POPUPS | 0..=4 | ROUND..=EFFECT_LAST) && inside(jump_rect(self.selected), x, y) {
             return Hit::Jump;
         }
         if self.selected == BACKGROUND {
@@ -1678,6 +1694,7 @@ impl State {
                 self.tab = match place {
                     KNOBS => FADERS_TAB,
                     POPUPS => DETAILS,
+                    EFFECT..=EFFECT_LAST => EFFECTS,
                     ROUND..=ROUND_LAST => {
                         pick_round(Some(place - ROUND));
                         ROUNDS
@@ -2052,6 +2069,10 @@ impl State {
         if round {
             g.text(&format!("{}: the same picture inside each, always cut to the circle.", LABELS[self.selected]), RX, 572.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
             self.button(g, JUMP_BTN, "Colours and lines of the round knobs...", Hit::Jump, true);
+        }
+        if self.selected >= EFFECT && self.selected <= EFFECT_LAST {
+            g.text("The picture is cut to the shape of the button, under its name and ON / OFF.", RX, 572.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+            self.button(g, JUMP_BTN, "Colours and lines of these buttons...", Hit::Jump, true);
         }
         if self.selected < 5 {
             self.button(g, PANEL_JUMP, "Lines inside the panels, handles...", Hit::Jump, true);

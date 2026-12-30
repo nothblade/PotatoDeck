@@ -127,6 +127,8 @@ struct Pictured {
     /// The background or a section has one, or the deck has a colour of the user's.
     any: bool,
     pads: [bool; 5],
+    /// The Reverb and the Delay button.
+    effects: [bool; theme::EFFECTS],
 }
 
 struct App {
@@ -553,7 +555,7 @@ impl App {
                 Kind::Fader { .. } => look("Fader", FADERS, 2),
                 Kind::Limit { .. } => found("Level meter", area, (LOOK, METERS), None),
                 Kind::Toggle { label, style: Tog::Bus, .. } => look(&format!("{label} button"), ROUTING, 108),
-                Kind::Toggle { label, style: Tog::Box, .. } => look(label, EFFECTS, 111),
+                Kind::Toggle { label, style: Tog::Box, .. } => found(label, area, (theme::EFFECT + effect_of(wd).unwrap_or(0), 0), None),
                 Kind::Toggle { label, color, .. } => {
                     let spot = match *color {
                         _ if *label == "EQ" && wd.h < 20.0 => 151,
@@ -1273,11 +1275,18 @@ impl App {
         }
         // The free pictures lie over these, from the lowest to the topmost.
         let free = self.theme.draw_layers(g);
-        let mut found = Pictured { any: pictured || sectioned || free || self.theme.base.is_some(), pads: [false; 5] };
+        let mut found = Pictured { any: pictured || sectioned || free || self.theme.base.is_some(), pads: [false; 5], effects: [false; theme::EFFECTS] };
         // Each INTELLIPAN panel's own picture lies under the panel's drawing.
         for wd in &self.widgets {
             if let Kind::Pad { strip, .. } = &wd.kind {
                 found.pads[*strip] = !self.hidden(wd) && self.theme.draw_panel(g, *strip, wd.x, wd.y, wd.w, wd.h, 8.0);
+            }
+            // So does the picture of the Reverb and of the Delay button: inside the middle of its outline, over
+            // the colour the user gave the inside.
+            if let Some(k) = effect_of(wd).filter(|k| self.theme.pictured(theme::EFFECT + k)) {
+                let (x, y, w, h) = (wd.x + 1.0, wd.y + 1.0, wd.w - 2.0, wd.h - 2.0);
+                g.inside(knobs::Inside::Effect, |hex| g.rr(x, y, w, h, 9.0, hex, 1.0));
+                found.effects[k] = self.theme.draw_panel(g, theme::EFFECT + k, x, y, w, h, 9.0);
             }
         }
         // Inside a host whose client area is taller than the deck's shape: the rest takes the background colour.
@@ -1536,6 +1545,16 @@ impl App {
                 Kind::Fader { zero_y, px_db, r, half } => fader(g, wd, v, *zero_y, *px_db, *r, *half, self.fader_name(wd.param), part, |o| self.theme.draw_knob(g, o)),
                 Kind::Toggle { style: Tog::Bus, color, .. } if self.route_values && self.layer_of.contains_key(&wd.param) => {
                     route_value(g, wd, v, self.val(self.layer_of[&wd.param]), *color)
+                }
+                Kind::Toggle { label, style, color, .. } if effect_of(wd).is_some_and(|k| pictured.effects[k]) => {
+                    // Its inside is drawn already, under the picture.
+                    let (look, was) = (g.knob_look(), g.see_through(true));
+                    let mut bare = look;
+                    bare.fills[knobs::Inside::Effect as usize] = None;
+                    g.set_knob_look(bare);
+                    toggle(g, wd, v, label, *style, *color);
+                    g.set_knob_look(look);
+                    g.see_through(was);
                 }
                 Kind::Toggle { label, style, color, .. } => toggle(g, wd, v, label, *style, *color),
                 Kind::Pad { strip, px, py } => {

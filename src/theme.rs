@@ -37,7 +37,10 @@ pub const POPUPS: usize = 15;
 /// The first of the places inside the round knobs, in the order of `layout::round_of`, and how many they are.
 pub const ROUND: usize = 16;
 pub const ROUNDS: usize = 8;
-pub const PLACES: usize = ROUND + ROUNDS;
+/// The first of the places inside the Reverb and the Delay button, in the order of `layout::effect_of`.
+pub const EFFECT: usize = ROUND + ROUNDS;
+pub const EFFECTS: usize = 2;
+pub const PLACES: usize = EFFECT + EFFECTS;
 const KNOB_KEY: &str = "knob_picture";
 pub const SECTIONS: [(f32, f32, f32, f32); 8] = [
     (1133.0, 0.0, 512.0, 770.0),
@@ -338,7 +341,7 @@ pub struct PanelImage {
 pub struct Theme {
     /// The pictures of the places listed in panelwin::LABELS: 0..5 the INTELLIPAN panels, then the sections of SECTIONS.
     /// Then the panels' handles (HANDLES), the faders' knobs (KNOBS), the panels of detail.rs (POPUPS) and the
-    /// round knobs (from ROUND).
+    /// round knobs (from ROUND), and the Reverb and the Delay button (from EFFECT).
     pub panels: [PanelImage; PLACES],
     /// The faders' knobs and the small arrows.
     pub knob: knobs::Look,
@@ -921,6 +924,11 @@ impl Theme {
         self.draw_place(g, ROUND + k, o.cx - o.hw, o.cy - o.hh, o.hw * 2.0, o.hh * 2.0, 0.0, false, Some(o))
     }
 
+    /// Place `i` has a picture that can be seen.
+    pub fn pictured(&self, i: usize) -> bool {
+        !self.panels[i].paths.is_empty() && !self.panels[i].failed.get() && self.fit(i)[6] > 0
+    }
+
     /// The knobs' picture is a moving GIF: the knobs are then drawn on every frame.
     pub fn knob_moves(&self) -> bool {
         self.moves(KNOBS)
@@ -1142,7 +1150,7 @@ fn brighten(px: &mut [u8], bright: i32) {
 
 /// Place `i` is inside knobs: its picture is read in a small size, for itself.
 fn in_knob(i: usize) -> bool {
-    i == KNOBS || i >= ROUND
+    i == KNOBS || (ROUND..EFFECT).contains(&i)
 }
 
 /// The radius of the largest knob of such a place.
