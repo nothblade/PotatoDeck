@@ -3,7 +3,7 @@
 What is new and what was fixed in each version, the newest first.
 To update, close Voicemeeter and run `update.bat`.
 
-## Next
+## 2.2 - 2026-12-30
 
 New
 - "Remove background" takes two colours out of a picture, each with its own strength, from the edges or
