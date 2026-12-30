@@ -81,8 +81,10 @@ Voicemeeter's own files are not changed: opened from its own shortcut, Voicemeet
   "All text, outlines, separators" is for what has none of its own.
 - **Comp., Gate, Denoiser panels** (opened with a right click): their page has their colours, how solid their
   background is (down to none) and a picture for them.
+- **Picture types**: PNG, JPG, GIF, WebP (moving ones too), BMP, TIFF and ICO always work. AVIF, HEIC and JPEG XL work
+  when Windows has the extension for them (Microsoft Store). The settings window says why a picture cannot be shown.
 - Pictures may take 64 MB each and 256 MB together inside Voicemeeter. A picture that does not fit is marked
-  in the settings window; a long GIF then loses its last frames.
+  in the settings window; a long GIF or WebP then loses its last frames.
 - **Share a theme**: "Share theme..." on the Background and themes page writes one `.potatotheme` file with all its
   pictures inside. Whoever gets it presses "Open shared..." there.
 - **Themes**: the Background and themes page of the settings window keeps up to five complete looks (Save 1-5, Load 1-5)
@@ -120,7 +122,8 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path launcher/Cargo.toml
 ```
 
-The only dependency is the `windows` crate.
+It uses the `windows` crate (MIT or Apache-2.0) and, for WebP pictures, `image-webp` (MIT or Apache-2.0) with its
+two helpers `byteorder-lite` (Unlicense or MIT) and `quick-error` (MIT or Apache-2.0).
 
 ## Limits
 

@@ -16,8 +16,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use windows::core::{s, w, Result, HSTRING};
-use windows::Win32::Foundation::{GENERIC_READ, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{s, w, Result};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
@@ -28,7 +28,6 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, InvalidateRect, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeMedianCut,
-    WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -39,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::draw::{Gfx, BOLD, CENTER, LEFT, RIGHT};
 use crate::{aim, bundle, knobs};
 use crate::layout::{GREEN, LIT};
-use crate::theme::{FitOf, Theme};
+use crate::theme::{FitOf, Theme, Trouble};
 pub use layerpage::{set_layers, LayerRows};
 
 pub const WM_PANEL: u32 = WM_APP + 0x61;
@@ -884,6 +883,8 @@ struct State {
     /// The preview: the path it was made for (None = not made yet) and the bitmap (None = no picture, or it cannot be read).
     preview_of: Option<Option<String>>,
     preview: Option<ID2D1Bitmap>,
+    /// Why there is none of a picture.
+    preview_why: Option<Trouble>,
     /// The General page shows the free pictures.
     free: bool,
     /// The controls of the deck, for where each setting works.
@@ -893,8 +894,8 @@ struct State {
     /// The colour that was pointed at to come here.
     found: Option<usize>,
     layers: LayerRows,
-    /// Their small previews by file (None = it cannot be read).
-    thumbs: HashMap<String, Option<ID2D1Bitmap>>,
+    /// Their small previews by file (an error = it cannot be read).
+    thumbs: HashMap<String, std::result::Result<ID2D1Bitmap, Trouble>>,
 }
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -1110,6 +1111,7 @@ pub unsafe fn open(owner: HWND, rows: &[Row]) {
             picking: None,
             preview_of: None,
             preview: None,
+            preview_why: None,
             free: false,
             widgets: crate::layout::build(&mut crate::layout::Params::new()),
             view: None,
@@ -1193,10 +1195,13 @@ fn shortened(text: &str, most: usize) -> String {
 }
 
 /// The picture as a bitmap for a preview, made smaller when it is larger than `most`.
-unsafe fn decode(g: &Gfx, path: &str, most: u32) -> Result<ID2D1Bitmap> {
+unsafe fn decode(g: &Gfx, path: &str, most: u32) -> std::result::Result<ID2D1Bitmap, Trouble> {
+    read_small(g, path, most).map_err(|error| crate::theme::trouble(path, error))
+}
+
+unsafe fn read_small(g: &Gfx, path: &str, most: u32) -> Result<ID2D1Bitmap> {
     let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-    let decoder = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
-    let frame = decoder.GetFrame(0)?;
+    let frame = crate::pictures::first(&wic, path, crate::theme::budget())?;
     let (mut w, mut h) = (0u32, 0u32);
     frame.GetSize(&mut w, &mut h)?;
     let converter = wic.CreateFormatConverter()?;
@@ -1799,9 +1804,9 @@ impl State {
             _ => self.row().path.clone(),
         };
         if self.preview_of.as_ref() != Some(&shown) {
-            self.preview = match (&shown, &self.gfx) {
-                (Some(path), Some(g)) => decode(g, path, 1200).ok(),
-                _ => None,
+            (self.preview, self.preview_why) = match (&shown, &self.gfx) {
+                (Some(path), Some(g)) => decode(g, path, 1200).map_or_else(|why| (None, Some(why)), |made| (Some(made), None)),
+                _ => (None, None),
             };
             self.preview_of = Some(shown);
         }
@@ -1983,7 +1988,7 @@ impl State {
                     g.t.DrawBitmap(bitmap, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 }
             }
-            None if picture => g.text("This picture cannot be shown (file missing or not a picture)", px, py, pw, ph, 13.0, 0, WARN, CENTER),
+            None if picture => g.text(self.preview_why.map_or("This picture cannot be shown.", Trouble::told), px, py, pw, ph, 13.0, 0, WARN, CENTER),
             None => {
                 g.text("No picture", px, py + ph / 2.0 - 24.0, pw, 26.0, 18.0, BOLD, DIM, CENTER);
                 let how = if background { "Press \"Add picture...\" to put one behind the whole deck" } else { "Press \"Add picture...\" to put one in this place" };
@@ -1995,7 +2000,8 @@ impl State {
         let prev = self.spot(PREV);
         self.arrow(g, prev, Hit::Previous, self.usable(Hit::Previous), false);
         self.arrow(g, self.spot(NEXT_BTN), Hit::Next, self.usable(Hit::Next), true);
-        let noted = picture && !row.note.is_empty();
+        // What is the matter with a picture without a preview stands in the preview's place.
+        let noted = picture && !row.note.is_empty() && self.preview.is_some();
         let caption = if noted { format!("{}  -  {}", shortened(&row.caption, 26), row.note) } else if picture { shortened(&row.caption, 58) } else { "-".to_string() };
         g.text(&caption, RX + 42.0, prev.1, RW - 84.0, prev.3, 13.0, 0, if noted { WARN } else if picture { SOFT } else { OFF_TEXT }, CENTER);
         self.button(g, self.spot(ADD), "Add picture...", Hit::Add, true);
@@ -2205,8 +2211,9 @@ impl State {
         self.arrow(g, BOX_PREV, Hit::BoxPrevious, self.usable(Hit::BoxPrevious), false);
         self.arrow(g, BOX_NEXT, Hit::BoxNext, self.usable(Hit::BoxNext), true);
         self.button(g, BOX_MORE, if knobs || popups { "Size, place, opacity, background..." } else { "More: opacity, remove background..." }, Hit::Jump, true);
-        let noted = row.count > 0 && !row.note.is_empty();
-        let hint = if noted { row.note } else if round { LABELS[place] } else if knobs { "Always cut to the shape: nothing of it shows outside." } else if popups { "Background \"off\" = none, as the mixer around it." } else { "The picture's size follows \"Panel handle size\" above." };
+        let note = self.preview_why.map_or(row.note, Trouble::note);
+        let noted = row.count > 0 && !note.is_empty();
+        let hint = if noted { note } else if round { LABELS[place] } else if knobs { "Always cut to the shape: nothing of it shows outside." } else if popups { "Background \"off\" = none, as the mixer around it." } else { "The picture's size follows \"Panel handle size\" above." };
         g.text(hint, RX + 186.0, BOX_Y + 126.0, 340.0, 16.0, 11.0, 0, if noted { WARN } else { SOFT }, LEFT);
     }
 }
@@ -2253,8 +2260,7 @@ unsafe fn run(window: HWND, act: Act) {
                 _ => (BACKGROUND, LAYER_ADD, "Free pictures"),
             };
             let pictures = std::env::var("USERPROFILE").map(|home| format!(r"{home}\Pictures")).unwrap_or_default();
-            let filter = "Pictures and GIFs (*.png;*.jpg;*.jpeg;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0All files (*.*)\0*.*\0";
-            if let Some(path) = crate::menu::file_dialog(window, &format!("Picture for: {what}"), filter, &pictures, None) {
+            if let Some(path) = crate::menu::file_dialog(window, &format!("Picture for: {what}"), crate::pictures::FILTER, &pictures, None) {
                 *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
                 SendMessageW(owner, WM_PANEL, WPARAM(place | action << 8), LPARAM(0));
             }

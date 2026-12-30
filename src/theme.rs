@@ -9,13 +9,12 @@
 
 use std::cell::{Cell, RefCell};
 
-use windows::core::{Result, HSTRING};
-use windows::Win32::Foundation::GENERIC_READ;
+use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_BITMAP_PROPERTIES};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
@@ -23,6 +22,7 @@ use crate::draw::Gfx;
 use crate::knobs;
 use crate::layers::{name_of, Layers, Store};
 use crate::layout::{H, W};
+use crate::pictures::{self, Reason, Webp};
 
 /// The larger picture places (x, y, w, h), which are `Theme::panels[5..]`: the right section from the dividing
 /// line, the virtual inputs, the five stereo inputs together, then each stereo input's strip.
@@ -105,8 +105,8 @@ pub struct Frames {
 /// Why a picture is not shown, or not whole.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Trouble {
-    /// The file is missing or no picture.
-    Unreadable,
+    /// The file is missing, no picture, damaged ...
+    Unreadable(Reason),
     /// It alone, or all pictures together, would take more memory than they may.
     TooLarge,
     NoRoom,
@@ -116,10 +116,10 @@ pub enum Trouble {
 }
 
 impl Trouble {
-    /// What the settings window says about it. (That a file cannot be read shows in its preview.)
+    /// What the settings window says about it. (See also `told`.)
     pub fn note(self) -> &'static str {
         match self {
-            Trouble::Unreadable => "",
+            Trouble::Unreadable(why) => why.note(),
             Trouble::TooLarge => "too large to be shown",
             Trouble::NoRoom => "not shown: no room beside the other pictures",
             Trouble::CutLarge => "too long: its last frames are left out",
@@ -130,10 +130,19 @@ impl Trouble {
     /// The same in two words, for the list of the free pictures.
     pub fn short(self) -> &'static str {
         match self {
-            Trouble::Unreadable => "cannot be read",
+            Trouble::Unreadable(why) => why.short(),
             Trouble::TooLarge => "too large",
             Trouble::NoRoom => "no room",
             Trouble::CutLarge | Trouble::CutRoom => "cut short",
+        }
+    }
+
+    /// The same in whole sentences, on lines of their own, in place of a preview.
+    pub fn told(self) -> &'static str {
+        match self {
+            Trouble::Unreadable(why) => why.told(),
+            Trouble::TooLarge => "This picture is too large to be shown.\nSave it with fewer pixels.",
+            _ => "There is no room for this picture beside the others.",
         }
     }
 }
@@ -173,21 +182,22 @@ pub enum Got {
 }
 
 /// No memory for a picture (an error of the kind `decode_frames` tells apart from an unreadable file).
-fn no_room() -> windows::core::Error {
+pub fn no_room() -> windows::core::Error {
     windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY)
 }
 
-fn too_large() -> windows::core::Error {
+pub fn too_large() -> windows::core::Error {
     windows::core::Error::from(windows::Win32::Foundation::E_BOUNDS)
 }
 
-fn trouble(error: windows::core::Error) -> Trouble {
+/// What to say when reading `path` failed with `error`.
+pub fn trouble(path: &str, error: windows::core::Error) -> Trouble {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
         Trouble::NoRoom
     } else if error.code() == windows::Win32::Foundation::E_BOUNDS {
         Trouble::TooLarge
     } else {
-        Trouble::Unreadable
+        Trouble::Unreadable(pictures::why(path, &error))
     }
 }
 
@@ -199,7 +209,7 @@ pub unsafe fn fetch(path: &str, pending: &RefCell<Option<Decoding>>, place: Opti
     if !crate::embed::loaded() {
         return match decode_frames(path, place) {
             Ok(frames) => Got::Ready(frames),
-            Err(error) => Got::Failed(trouble(error)),
+            Err(error) => Got::Failed(trouble(path, error)),
         };
     }
     let mut slot = pending.borrow_mut();
@@ -212,7 +222,7 @@ pub unsafe fn fetch(path: &str, pending: &RefCell<Option<Decoding>>, place: Opti
             Err(std::sync::mpsc::TryRecvError::Empty) => Got::Wait,
             other => {
                 *slot = None;
-                Got::Failed(other.ok().and_then(|made| made.err()).unwrap_or(Trouble::Unreadable))
+                Got::Failed(other.ok().and_then(|made| made.err()).unwrap_or(Trouble::Unreadable(Reason::Other)))
             }
         };
     }
@@ -222,13 +232,13 @@ pub unsafe fn fetch(path: &str, pending: &RefCell<Option<Decoding>>, place: Opti
         let frames = std::panic::catch_unwind(|| unsafe {
             let _one = DECODING.lock().unwrap_or_else(|e| e.into_inner());
             let com = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-            let frames = decode_frames(&path, place).map_err(trouble);
+            let frames = decode_frames(&path, place).map_err(|error| trouble(&path, error));
             if com.is_ok() {
                 windows::Win32::System::Com::CoUninitialize();
             }
             frames
         });
-        let _ = tx.send(frames.unwrap_or(Err(Trouble::Unreadable)));
+        let _ = tx.send(frames.unwrap_or(Err(Trouble::Unreadable(Reason::Damaged))));
         unsafe {
             let deck = windows::Win32::Foundation::HWND(deck as *mut core::ffi::c_void);
             if !deck.0.is_null() {
@@ -237,7 +247,7 @@ pub unsafe fn fetch(path: &str, pending: &RefCell<Option<Decoding>>, place: Opti
         }
     });
     if started.is_err() {
-        return Got::Failed(Trouble::Unreadable);
+        return Got::Failed(Trouble::Unreadable(Reason::Other));
     }
     *slot = Some(rx);
     Got::Wait
@@ -282,7 +292,7 @@ const FRAMES_BUDGET: usize = 384 << 20;
 const EMBED_BUDGET: usize = 64 << 20;
 const EMBED_TOTAL: usize = 256 << 20;
 
-fn budget() -> usize {
+pub fn budget() -> usize {
     if crate::embed::loaded() {
         EMBED_BUDGET
     } else {
@@ -1300,17 +1310,60 @@ unsafe fn wic_frame(wic: &IWICImagingFactory, decoder: &windows::Win32::Graphics
     Ok((w, h, pixels))
 }
 
+/// The same as `decode_frames` for a WebP file.
+fn webp_frames(webp: &mut Webp, place: Option<(f32, i32)>) -> Result<Frames> {
+    let (w, h) = (webp.w, webp.h);
+    let less = place.map_or(1, |(px, size)| smaller(w, h, px, px, size));
+    let mut out = Frames { w: w / less, h: h / less, frames: Vec::new(), delays: Vec::new(), total: 0, counted: 0, full: (w, h), less, cut: None };
+    let size = out.w as usize * out.h as usize * 4;
+    loop {
+        let next = match webp.next() {
+            Ok(Some(next)) => next,
+            Ok(None) => break,
+            // The frames before a damaged one are shown.
+            Err(error) if out.frames.is_empty() => return Err(error),
+            Err(error) => {
+                out.cut = (error.code() == windows::Win32::Foundation::E_OUTOFMEMORY).then_some(Trouble::CutRoom);
+                break;
+            }
+        };
+        if (out.frames.len() + 1) * size > budget() {
+            out.cut = Some(Trouble::CutLarge);
+            break;
+        }
+        let pixels = if less > 1 { shrink(&next.0, w as usize, h as usize, less as usize).ok() } else { Some(next.0) };
+        let Some(pixels) = pixels.filter(|_| take_room(&mut out, size)) else {
+            out.cut = Some(Trouble::CutRoom);
+            break;
+        };
+        out.frames.push(pixels);
+        out.delays.push(next.1);
+        out.total = out.total.saturating_add(next.1);
+    }
+    if out.frames.is_empty() {
+        return Err(if out.cut.is_some() { no_room() } else { windows::Win32::Foundation::E_FAIL.into() });
+    }
+    Ok(out)
+}
+
 /// Reads the picture; of a moving GIF, all its frames, each put together to a whole picture.
 /// `place`: how many pixels wide and high it is shown, and its size there in percent. The frames are then only kept
 /// as large as that needs. Without it they stay as they are in the file.
 unsafe fn decode_frames(path: &str, place: Option<(f32, i32)>) -> Result<Frames> {
+    if let Some(webp) = Webp::open(path, budget()) {
+        match webp.and_then(|mut webp| webp_frames(&mut webp, place)) {
+            // Windows may still know better.
+            Err(error) if error.code() == windows::Win32::Foundation::E_FAIL => {}
+            made => return made,
+        }
+    }
     let less_for = |w: u32, h: u32| place.map_or(1, |(px, size)| smaller(w, h, px, px, size));
     let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-    let decoder = wic.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+    let (decoder, best) = pictures::open(&wic, path)?;
     let count = decoder.GetFrameCount().unwrap_or(1) as usize;
     let gif = if count > 1 { std::fs::read(path).ok().and_then(|bytes| gif_layout(&bytes)) } else { None };
     let Some((w, h, parts)) = gif.filter(|(w, h, parts)| *w > 0 && *h > 0 && parts.len() == count) else {
-        let (w, h, pixels) = wic_frame(&wic, &decoder, 0)?;
+        let (w, h, pixels) = wic_frame(&wic, &decoder, best)?;
         let less = less_for(w, h);
         let pixels = if less > 1 { shrink(&pixels, w as usize, h as usize, less as usize)? } else { pixels };
         let mut out = Frames { w: w / less, h: h / less, frames: Vec::new(), delays: vec![0], total: 0, counted: 0, full: (w, h), less, cut: None };

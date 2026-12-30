@@ -47,6 +47,10 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
+# Reads WebP pictures (still and moving) on every PC. Plain Rust; MIT or Apache-2.0.
+[dependencies.image-webp]
+version = "0.2.5"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

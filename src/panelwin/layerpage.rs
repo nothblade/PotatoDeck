@@ -194,7 +194,7 @@ impl State {
         let mut missing = rows.iter().rev().filter(|row| !self.thumbs.contains_key(&row.path)).map(|row| row.path.clone());
         let Some(path) = missing.next() else { return false };
         let more = missing.any(|other| other != path);
-        let made = decode(g, &path, 128).ok();
+        let made = decode(g, &path, 128);
         self.thumbs.insert(path, made);
         more
     }
@@ -207,14 +207,18 @@ impl State {
             let (x, y, w, h) = MOVE;
             g.rr_o(x, y, w, h, 7.0, 1.6, GREEN, 1.0);
         }
-        g.text("Pictures over the background, under every control. The first is on top.", RX, 88.0, RW, 18.0, 11.0, 0, SOFT, LEFT);
+        // What is the matter with the chosen one, or what these pictures are.
+        match rows.get(*at).and_then(|row| Some((row, self.thumbs.get(&row.path)?.as_ref().err()?))) {
+            Some((row, why)) => g.text(&format!("{}: {}", shortened(&name_of(&row.path), 26), why.note()), RX, 88.0, RW, 18.0, 11.0, 0, WARN, LEFT),
+            None => g.text("Pictures over the background, under every control. The first is on top.", RX, 88.0, RW, 18.0, 11.0, 0, SOFT, LEFT),
+        }
         g.text(&format!("{} of {LIMIT}", rows.len()), RX, 88.0, RW, 18.0, 11.0, 0, SOFT, RIGHT);
         if rows.is_empty() {
             let (x, y, w, h) = (RX, LIST_Y, RW, PITCH * 3.0);
             g.rr(x, y, w, h, 9.0, WELL, 1.0);
             g.rr_o(x, y, w, h, 9.0, 1.0, RING, 1.0);
             g.text("No free pictures", x, y + 26.0, w, 26.0, 18.0, BOLD, DIM, CENTER);
-            g.text("Press \"Add picture...\". A PNG keeps its see-through parts, a GIF moves.", x, y + 54.0, w, 20.0, 12.0, 0, FAINT, CENTER);
+            g.text("Press \"Add picture...\". A PNG keeps its see-through parts, a GIF or WebP moves.", x, y + 54.0, w, 20.0, 12.0, 0, FAINT, CENTER);
         }
         for (n, row) in rows.iter().enumerate() {
             let line = self.line_of(n);
@@ -227,7 +231,7 @@ impl State {
             g.rr(px, py, pw, ph, 4.0, WELL, 1.0);
             let thumb = self.thumbs.get(&row.path);
             let faint = if row.shown { 1.0 } else { 0.35 };
-            if let Some(Some(bitmap)) = thumb {
+            if let Some(Ok(bitmap)) = thumb {
                 let size = bitmap.GetSize();
                 if size.width >= 1.0 && size.height >= 1.0 {
                     let k = (pw / size.width).min(ph / size.height);
@@ -237,8 +241,8 @@ impl State {
                     g.t.DrawBitmap(bitmap, Some(&dest), faint, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 }
             }
-            let (note, colour) = if matches!(thumb, Some(None)) {
-                ("cannot be read".to_string(), WARN)
+            let (note, colour) = if let Some(Err(why)) = thumb {
+                (why.short().to_string(), WARN)
             } else if !row.shown {
                 ("hidden".to_string(), WARN)
             } else if row.values[0] == 0 {
