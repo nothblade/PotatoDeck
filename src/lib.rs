@@ -26,6 +26,7 @@ mod mirror;
 mod pace;
 mod panelwin;
 mod picker;
+mod pictures;
 mod recorder;
 mod shared;
 mod theme;

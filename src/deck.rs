@@ -2248,8 +2248,7 @@ unsafe fn run_after(hwnd: HWND, cell: &RefCell<App>, after: After) {
                 }
                 menu::Done::PickImage => {
                     let pictures = std::env::var("USERPROFILE").map(|home| format!(r"{home}\Pictures")).unwrap_or_default();
-                    let filter = "Pictures (*.png;*.jpg;*.jpeg;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0All files (*.*)\0*.*\0";
-                    if let Some(path) = menu::file_dialog(hwnd, "Background picture", filter, &pictures, None) {
+                    if let Some(path) = menu::file_dialog(hwnd, "Background picture", crate::pictures::FILTER, &pictures, None) {
                         if let Ok(mut app) = cell.try_borrow_mut() {
                             app.theme.add_image(path);
                         }

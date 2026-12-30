@@ -18,8 +18,6 @@ const MAGIC: &[u8] = b"PotatoDeck theme 1\n";
 const TEXT_MOST: u64 = 1 << 20;
 const PICTURES_MOST: u32 = 300;
 const BYTES_MOST: u64 = 1 << 30;
-/// What a picture may be called; its content is recognised by itself.
-const KINDS: [&str; 11] = ["png", "jpg", "jpeg", "jfif", "bmp", "gif", "webp", "tif", "tiff", "ico", "heic"];
 
 /// Stands for a picture that is not in the file: its place stays, so that what follows keeps its settings.
 const MISSING: &str = "not in the theme file.png";
@@ -175,7 +173,7 @@ fn clean(name: &str, picture: bool) -> String {
     let name = name.rsplit(['/', '\\']).next().unwrap_or("");
     let name: String = name.chars().map(|c| if c.is_control() || "<>:\"|?*=#".contains(c) { '_' } else { c }).collect();
     let (stem, kind) = match name.rsplit_once('.') {
-        Some((stem, kind)) if picture && KINDS.iter().any(|k| kind.eq_ignore_ascii_case(k)) => (stem, format!(".{kind}")),
+        Some((stem, kind)) if picture && crate::pictures::ENDINGS.iter().any(|k| kind.eq_ignore_ascii_case(k)) => (stem, format!(".{kind}")),
         _ if picture => (name.as_str(), ".png".to_string()),
         _ => (name.as_str(), String::new()),
     };
