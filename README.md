@@ -79,6 +79,7 @@ Voicemeeter's own files are not changed: opened from its own shortcut, Voicemeet
 - **Colours**: "Change..." opens a colour window beside the row, the eyedropper takes a colour from anywhere
   on the screen, "Reset" puts one colour back. Every part has its own colours on its page;
   "All text, outlines, separators" is for what has none of its own.
+- **Cassette**: "Input, level" on its page has the colours of the "input" display and of the small level cells.
 - **Comp., Gate, Denoiser panels** (opened with a right click): their page has their colours, how solid their
   background is (down to none) and a picture for them.
 - Pictures may take 64 MB each and 256 MB together inside Voicemeeter. A picture that does not fit is marked

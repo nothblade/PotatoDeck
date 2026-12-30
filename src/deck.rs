@@ -574,6 +574,9 @@ impl App {
                 Kind::Insert { .. } | Kind::DeviceIn { .. } => look("Text", COMMON, 1),
             };
         }
+        if let Some((name, area, spot)) = recorder::Recorder::part(x, y) {
+            return found(name, Some(area), (LOOK, panelwin::CASSETTE_PARTS), Some(spot));
+        }
         // The cassette around its buttons.
         if (1156.0..1392.0).contains(&x) && (111.0..285.0).contains(&y) {
             return found("Cassette", Some((1156.0, 111.0, 236.0, 174.0)), (LOOK, CASSETTE), None);
@@ -2821,7 +2824,7 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                                 app.theme.surround[part] = !app.theme.surround[part];
                             }
                         }
-                        (panelwin::LOOK, n) if n == knobs::SIZE || (knobs::SHAPE..=knobs::OUT_ARROWS).contains(&n) || (knobs::ARROW_FIRST..=knobs::EDGE_BRIGHT).contains(&n) || (knobs::LINE_FIRST..knobs::LINE_FIRST + knobs::PLACES).contains(&n) => app.theme.knob.change(n, value),
+                        (panelwin::LOOK, n) if n == knobs::SIZE || (knobs::SHAPE..=knobs::OUT_ARROWS).contains(&n) || (knobs::ARROW_FIRST..=knobs::EDGE_BRIGHT).contains(&n) || (knobs::STATE_FIRST..=knobs::STATE_BACK).contains(&n) || (knobs::LINE_FIRST..knobs::LINE_FIRST + knobs::PLACES).contains(&n) => app.theme.knob.change(n, value),
                         (panelwin::LOOK, panelwin::MARKS) => app.theme.marks = Some(value as u32 & 0xFF_FFFF),
                         (panelwin::LOOK, panelwin::SEP_THICK) => app.theme.sep_thick = value.clamp(10, 400) as u16,
                         (_, panelwin::SLEEP_AFTER) => app.theme.sleep_after = value.clamp(0, 60) as u16,

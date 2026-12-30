@@ -3,6 +3,12 @@
 What is new and what was fixed in each version, the newest first.
 To update, close Voicemeeter and run `update.bat`.
 
+## Next
+
+New
+- The cassette's "input" display and the small cells of its level have their own colours, and the grey box
+  behind "input" can be hidden: "Input, level" on the Cassette page.
+
 ## 2.1 - 2026-12-28
 
 New
