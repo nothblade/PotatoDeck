@@ -91,10 +91,12 @@ impl Treat {
     }
 
     /// The same, set by the user: a colour is chosen to see it at work, so what it is for is switched on.
+    /// (A strength below 0: none of the colour is removed, and it is the automatic one again.)
     pub fn choose(&mut self, k: usize, value: i32) {
         self.set(k, value);
         match k {
             KEY1 | KEY2 if self.0[k - 1] == 0 => self.0[k - 1] = CUT_NEW,
+            CUT1 | CUT2 if value < 0 => self.0[k + 1] = usual(k + 1),
             TINT => self.0[FILTER] = TINTED,
             _ => {}
         }
@@ -594,6 +596,12 @@ mod tests {
         t.choose(CUT2, 70);
         t.choose(KEY2, -1);
         assert_eq!((t.get(CUT2), t.get(KEY2)), (70, -1));
+        t.choose(KEY2, 5);
+        t.choose(CUT2, 0);
+        assert_eq!((t.get(CUT2), t.get(KEY2)), (0, 5));
+        t.choose(CUT2, -1);
+        assert_eq!((t.get(CUT2), t.get(KEY2)), (0, -1));
+        t.choose(CUT2, 70);
         t.plain_tone();
         assert_eq!((t.get(FILTER), t.get(CONTRAST), t.get(TINT), t.get(CUT2)), (0, 0, 0xFF00FF, 70));
     }

@@ -192,7 +192,8 @@ impl State {
             return ("Tint".to_string(), back(if on { k } else { treat::FILTER }), row(self.tint_top()));
         }
         let n = (k == treat::KEY2) as usize;
-        (format!("Colour {} to remove", n + 1), back(if now.get(cut_of(n)) > 0 { k } else { cut_of(n) }), row(self.colour_top(n)))
+        let back = if now.get(cut_of(n)) > 0 { back(k) } else { (self.treat_action(cut_of(n)).1, -1) };
+        (format!("Colour {} to remove", n + 1), back, row(self.colour_top(n)))
     }
 
     /// The tabs, and what the one shown holds.
@@ -260,7 +261,7 @@ impl State {
         match self.pane {
             REMOVE => ["Automatic: colour 1 is the picture's corner, colour 2 the next most common colour of its edge.", "The eyedropper takes a colour from the preview above, or from anywhere on the screen."],
             FILTERS => ["A filter changes this picture in this place only. Its file stays as it is.", "The result shows on the mixer and in the small picture on the left."],
-            _ => ["Drag a slider, turn the mouse wheel over it, or double-click it to put it back. Size 100 % = fills the place.", ""],
+            _ => ["Drag a slider, turn the mouse wheel over it, or double-click it to put it back.", "Size 100 % = the picture just fills the place."],
         }
     }
 }
