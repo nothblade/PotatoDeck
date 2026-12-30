@@ -22,6 +22,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use crate::bake::Bake;
 use crate::draw::Gfx;
 use crate::knobs;
+use crate::crop::Crop;
 use crate::layers::{name_of, Layers, Store};
 use crate::layout::{H, W};
 use crate::pictures::{self, Reason, Webp};
@@ -61,7 +62,7 @@ pub const MAX_WIDTH: i32 = 3290;
 /// Then the rest of its `Treat`, whose first two numbers are the background's (see `slot_of`).
 pub type FitOf = [i32; 5 + treat::COUNT];
 pub const DEFAULT_FIT: FitOf = {
-    let mut fit = [0, 0, 100, 0, -1, 100, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut fit = [0, 0, 100, 0, -1, 100, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let mut k = 0;
     while k < treat::COUNT {
         fit[slot_of(k)] = treat::usual(k);
@@ -802,6 +803,11 @@ impl Theme {
         self.save();
     }
 
+    /// Which part of the chosen free picture is shown.
+    pub fn crop_layer(&mut self, crop: Crop) {
+        self.layers.crop(crop, &self.store);
+    }
+
     /// Call when pictures came or went: the others' decoded files are let go of.
     pub fn pictures_changed(&mut self) {
         let places = self.panels.iter().enumerate().filter(|(i, _)| !in_knob(*i)).filter_map(|(_, p)| p.paths.get(p.current));
@@ -1085,7 +1091,7 @@ impl Theme {
             if !rounded {
                 g.clip(x, y, w, h);
             }
-            g.picture_lit(&bitmap, id, &dest, alpha, bright);
+            g.picture_lit(&bitmap, id, &dest, alpha, bright, None);
             if rounded {
                 g.unclip_round();
             } else {
@@ -1117,7 +1123,7 @@ impl Theme {
         let (cx, cy) = (W / 2.0 + W * fit[0] as f32 / 100.0, H / 2.0 + H * fit[1] as f32 / 100.0);
         let dest = D2D_RECT_F { left: cx - w / 2.0, top: cy - h / 2.0, right: cx + w / 2.0, bottom: cy + h / 2.0 };
         g.clip(0.0, 0.0, W, H);
-        g.picture_lit(&bitmap, id, &dest, fit[6] as f32 / 100.0, fit[5]);
+        g.picture_lit(&bitmap, id, &dest, fit[6] as f32 / 100.0, fit[5], None);
         g.unclip();
         true
     }

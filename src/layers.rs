@@ -12,6 +12,7 @@ use std::sync::Arc;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use crate::bake::Bake;
+use crate::crop::Crop;
 use crate::draw::{Gfx, BOLD, CENTER, LEFT};
 use crate::layout::{GREEN, H, W};
 use crate::theme::{fetch, now_ms, tell_news, Decoding, Frames, Got, Trouble};
@@ -23,7 +24,10 @@ pub const LIMIT: usize = 10;
 pub const SIZE_MIN: i32 = 5;
 pub const SIZE_MAX: i32 = 300;
 pub const SIZE_NEW: i32 = 40;
-
+/// A small part cut out of a small picture may be smaller than what the slider gives.
+const SIZE_LEAST: f32 = 0.5;
+/// Marks the crop in a picture's entry of the settings file.
+const CROP_TAG: &str = "crop:";
 /// So much of a picture stays inside the window, so that it can always be taken hold of again.
 const REACH: f32 = 40.0;
 /// Half the side of a corner handle, and half of the area that takes hold of it.
@@ -173,7 +177,9 @@ pub struct Layer {
     pub bright: u8,
     pub shown: bool,
     pub treat: Treat,
-    /// Its bitmaps.
+    /// The part of it that is shown. Place and size are those of this part.
+    pub crop: Crop,
+    /// Its bitmaps, always of the whole picture.
     pub bake: Bake,
     /// The picture's own width and height, once known.
     shape: Cell<(f32, f32)>,
@@ -181,13 +187,32 @@ pub struct Layer {
 
 impl Layer {
     fn new(path: String) -> Layer {
-        Layer { path, x: W / 2.0, y: H / 2.0, size: SIZE_NEW as f32, opacity: 100, bright: 100, shown: true, treat: Treat::default(), bake: Bake::default(), shape: Cell::new((1.0, 1.0)) }
+        Layer { path, x: W / 2.0, y: H / 2.0, size: SIZE_NEW as f32, opacity: 100, bright: 100, shown: true, treat: Treat::default(), crop: Crop::WHOLE, bake: Bake::default(), shape: Cell::new((1.0, 1.0)) }
+    }
+
+    /// The scale at which the part shown just fits into the window.
+    fn fitting(&self) -> f32 {
+        let (_, _, w, h) = self.crop.of((0.0, 0.0, self.shape.get().0, self.shape.get().1));
+        (W / w).min(H / h)
+    }
+
+    /// Shows another part of the picture. What is seen stays where it is on the deck, as large as it is.
+    fn recrop(&mut self, new: Crop) {
+        let (x, y, w, h) = self.rect();
+        let old = std::mem::replace(&mut self.crop, new);
+        let ((ow, oh), (ox, oy), (nx, ny)) = (old.size(), old.middle(), new.middle());
+        // The scale stays, unless the size that takes is out of bounds.
+        let same = w / (self.shape.get().0 * ow) / self.fitting() * 100.0;
+        self.size = same.clamp(SIZE_LEAST, SIZE_MAX as f32);
+        let k = self.size / same;
+        self.x = x + w / 2.0 + (nx - ox) * w / ow * k;
+        self.y = y + h / 2.0 + (ny - oy) * h / oh * k;
     }
 
     /// Where it is drawn: never quite outside the window.
     fn rect(&self) -> Rc4 {
-        let (w, h) = self.shape.get();
-        let k = (W / w).min(H / h) * self.size / 100.0;
+        let (_, _, w, h) = self.crop.of((0.0, 0.0, self.shape.get().0, self.shape.get().1));
+        let k = self.fitting() * self.size / 100.0;
         let (w, h) = (w * k, h * k);
         let keep = |at: f32, size: f32, all: f32| {
             let most = size / 2.0 - REACH.min(size / 2.0);
@@ -219,8 +244,10 @@ impl Layer {
         let Some(shape) = picture.ready() else { return false };
         self.shape.set(shape);
         let (x, y, w, h) = self.rect();
-        let Some((bitmap, id)) = picture.bitmap(g, &self.bake, Some(w * g.scale()), &self.treat) else { return false };
-        g.picture_lit(&bitmap, id, &D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, self.opacity as f32 / 100.0, self.bright as i32);
+        let Some((bitmap, id)) = picture.bitmap(g, &self.bake, Some(w / self.crop.size().0 * g.scale()), &self.treat) else { return false };
+        let all = unsafe { bitmap.GetSize() };
+        let source = self.crop.source(all.width, all.height).map(|[left, top, right, bottom]| D2D_RECT_F { left, top, right, bottom });
+        g.picture_lit(&bitmap, id, &D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, self.opacity as f32 / 100.0, self.bright as i32, source.as_ref());
         true
     }
 }
@@ -269,19 +296,21 @@ pub struct Layers {
 
 impl Layers {
     /// From the settings file: path*x*y*size*opacity*shown*cut*colour*brightness, then the rest of the `Treat`,
-    /// separated by |.
+    /// separated by |. A cropped one also has *crop:left,top,right,bottom.
     pub fn parse(text: &str) -> Layers {
         let mut out = Layers::default();
         for entry in text.split('|').map(str::trim).filter(|s| !s.is_empty()).take(LIMIT) {
-            let mut parts = entry.split('*').map(str::trim);
+            let crop = entry.split('*').skip(1).find_map(|s| s.trim().strip_prefix(CROP_TAG));
+            let mut parts = entry.split('*').map(str::trim).filter(|s| !s.starts_with(CROP_TAG));
             let mut layer = Layer::new(parts.next().unwrap_or("").to_string());
+            layer.crop = crop.map_or(Crop::WHOLE, Crop::parse);
             if layer.path.is_empty() {
                 continue;
             }
             let mut number = |now: f32, low: f32, high: f32| parts.next().and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(now).clamp(low, high);
             layer.x = number(layer.x, -10_000.0, 10_000.0);
             layer.y = number(layer.y, -10_000.0, 10_000.0);
-            layer.size = number(layer.size, SIZE_MIN as f32, SIZE_MAX as f32);
+            layer.size = number(layer.size, if layer.crop.whole() { SIZE_MIN as f32 } else { SIZE_LEAST }, SIZE_MAX as f32);
             layer.opacity = number(100.0, 0.0, 100.0) as u8;
             layer.shown = number(1.0, 0.0, 1.0) > 0.5;
             for k in 0..2 {
@@ -302,7 +331,8 @@ impl Layers {
             let start = format!("{}*{:.1}*{:.1}*{:.2}*{}*{}*{}*{}*{}", l.path, l.x, l.y, l.size, l.opacity, l.shown as u8, l.treat.get(treat::CUT1), l.treat.get(treat::KEY1), l.bright);
             // The rest as far as something is set.
             let own = (2..treat::COUNT).rev().find(|k| l.treat.get(*k) != treat::usual(*k)).map_or(2, |k| k + 1);
-            (2..own).fold(start, |text, k| format!("{text}*{}", l.treat.get(k)))
+            let text = (2..own).fold(start, |text, k| format!("{text}*{}", l.treat.get(k)));
+            if l.crop.whole() { text } else { format!("{text}*{CROP_TAG}{}", l.crop.text()) }
         };
         self.list.iter().map(one).collect::<Vec<_>>().join("|")
     }
@@ -360,6 +390,18 @@ impl Layers {
         if let Some(layer) = self.chosen() {
             (layer.x, layer.y, layer.size) = (W / 2.0, H / 2.0, SIZE_NEW as f32);
             layer.shown = true;
+        }
+    }
+
+    /// Shows only this part of the chosen picture.
+    pub fn crop(&mut self, crop: Crop, store: &Store) {
+        self.grab = None;
+        if let Some(layer) = self.chosen() {
+            // A hidden one was perhaps never drawn.
+            if let Some(shape) = store.get(&layer.path).ready() {
+                layer.shape.set(shape);
+            }
+            layer.recrop(crop);
         }
     }
 
@@ -453,7 +495,7 @@ impl Layers {
         let (sx, sy) = (if corner % 2 == 1 { 1.0 } else { -1.0 }, if corner > 1 { 1.0 } else { -1.0 });
         let (ax, ay) = (l + w * (1.0 - sx) / 2.0, t + h * (1.0 - sy) / 2.0);
         let k = 1.0 + (dx * sx * w + dy * sy * h) / (w * w + h * h).max(1.0);
-        layer.size = (grab.size * k).clamp(SIZE_MIN as f32, SIZE_MAX as f32);
+        layer.size = (grab.size * k).clamp(grab.size.min(SIZE_MIN as f32), SIZE_MAX as f32);
         let k = layer.size / grab.size;
         (layer.x, layer.y) = (ax + sx * w * k / 2.0, ay + sy * h * k / 2.0);
     }
@@ -523,14 +565,15 @@ mod tests {
         all.list[1].bright = 45;
         all.list[1].set_offset(Some(-25), None);
         assert_eq!(all.list[1].offset().0, -25);
-        for (n, k, value) in [(0, treat::CUT1, 35), (0, treat::KEY1, 0xFF_FFFF), (1, treat::CUT1, 100), (1, treat::KEY2, 0xFF_FFFE), (1, treat::CONTRAST, -40), (1, treat::CROP, 77)] {
+        for (n, k, value) in [(0, treat::CUT1, 35), (0, treat::KEY1, 0xFF_FFFF), (1, treat::CUT1, 100), (1, treat::KEY2, 0xFF_FFFE), (1, treat::CONTRAST, -40), (1, treat::BLUR, 77)] {
             all.list[n].treat.set(k, value);
         }
+        all.list[1].crop = Crop::new(0.1, 0.2, 0.5, 0.75);
         let text = all.text();
         let again = Layers::parse(&text);
         assert_eq!(again.text(), text);
         assert!(!again.on && again.list.len() == 2 && !again.list[1].shown && again.list[1].opacity == 7);
-        assert!(again.list.iter().zip(&all.list).all(|(a, b)| a.treat == b.treat));
+        assert!(again.list.iter().zip(&all.list).all(|(a, b)| a.treat == b.treat && a.crop.text() == b.crop.text()));
         assert_eq!((again.list[0].bright, again.list[1].bright, again.list[1].offset().0), (100, 45, -25));
         // A file of an older version: nothing is cut.
         assert_eq!(Layers::parse(r"C:\a.png*800*400*40*100*1").list[0].treat, Treat::default());
@@ -545,6 +588,49 @@ mod tests {
         assert_eq!(all.list[1].size, SIZE_NEW as f32);
         assert_eq!(Layers::parse(&[r"C:\a.png"; 30].join("|")).list.len(), LIMIT);
         assert!(Layers::parse("").list.is_empty());
+    }
+
+    #[test]
+    fn cropping_does_not_move_what_is_seen() {
+        let mut all = two();
+        // Where a point of the picture is on the deck (as fractions of the whole picture).
+        let at = |l: &Layer, px: f32, py: f32| {
+            let ((x, y, w, h), (cw, ch), (mx, my)) = (l.rect(), l.crop.size(), l.crop.middle());
+            (x + w / 2.0 + (px - mx) * w / cw, y + h / 2.0 + (py - my) * h / ch)
+        };
+        let before = at(&all.list[1], 0.4, 0.3);
+        let whole = (all.list[1].rect(), all.list[1].size);
+        let store = Store::default();
+        for part in [Crop::new(0.25, 0.1, 0.5, 0.9), Crop::new(0.39, 0.29, 0.42, 0.32), Crop::new(0.3, 0.0, 1.0, 0.5), Crop::WHOLE] {
+            all.list[1].recrop(part);
+            let now = at(&all.list[1], 0.4, 0.3);
+            assert!((now.0 - before.0).abs() < 0.05 && (now.1 - before.1).abs() < 0.05, "{part:?}: {before:?} {now:?}");
+        }
+        let l = &all.list[1];
+        assert!((l.rect().2 - whole.0.2).abs() < 0.05 && (l.size - whole.1).abs() < 0.01);
+        // Too large then: as large as may be, and still about where the part was.
+        all.list[1].recrop(Crop::new(0.45, 0.45, 0.55, 0.55));
+        all.list[1].size = SIZE_MAX as f32;
+        all.list[1].recrop(Crop::WHOLE);
+        assert_eq!(all.list[1].size, SIZE_MAX as f32);
+        assert!((all.list[1].x - 800.0).abs() < 0.5 && (all.list[1].y - 400.0).abs() < 0.5);
+        // A file that is not there does no harm, nor does an empty list.
+        all.crop(Crop::new(0.1, 0.1, 0.9, 0.9), &store);
+        assert!(!all.list[1].crop.whole());
+        Layers::default().crop(Crop::WHOLE, &store);
+    }
+
+    #[test]
+    fn the_file_keeps_the_crop() {
+        let mut all = two();
+        assert!(!all.text().contains("crop"));
+        all.list[0].recrop(Crop::new(0.25, 0.25, 0.3, 0.3));
+        let text = all.text();
+        let again = Layers::parse(&text);
+        assert!(again.text() == text && again.list[1].crop.whole() && again.list[0].size < SIZE_MIN as f32);
+        // Wherever it is in the entry, and whatever is in it.
+        let odd = Layers::parse(r"C:\a.png*crop:0,0,0.5,0.5*800*400*40*70|C:\b.png*800*400*40*70*1*crop:x,1");
+        assert!(odd.list[0].opacity == 70 && odd.list[0].crop == Crop::new(0.0, 0.0, 0.5, 0.5) && odd.list[1].crop.whole());
     }
 
     #[test]

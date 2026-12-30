@@ -25,12 +25,7 @@ pub const TINT: usize = 7;
 pub const CONTRAST: usize = 8;
 pub const SATURATION: usize = 9;
 pub const BLUR: usize = 10;
-/// The part of the picture that is shown: its left, top, right and bottom edge in the whole picture, whose
-/// width and height are `WHOLE`.
-#[allow(dead_code)]
-pub const CROP: usize = 11;
-pub const COUNT: usize = 15;
-pub const WHOLE: i32 = 10_000;
+pub const COUNT: usize = 11;
 
 pub const FILTERS: [&str; 7] = ["None", "Black & White", "Sepia", "Invert", "Warm", "Cool", "Tint"];
 pub const TINTED: i32 = 6;
@@ -50,10 +45,6 @@ const RANGES: [(i32, i32, i32); COUNT] = [
     (-100, 100, 0),
     (-100, 100, 0),
     (0, 100, 0),
-    (0, WHOLE, 0),
-    (0, WHOLE, 0),
-    (0, WHOLE, WHOLE),
-    (0, WHOLE, WHOLE),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -155,7 +146,6 @@ pub fn make(source: &[u8], w: u32, h: u32, recipe: &Recipe) -> Result<(u32, u32,
     let treat = &recipe.treat;
     let (mut w, mut h) = (w as usize, h as usize);
     let mut own: Option<Vec<u8>> = None;
-    // (The part of the picture that is shown, from `CROP` on, would be taken here, before everything else.)
     for _ in 0..recipe.halved {
         own = Some(half(own.as_deref().unwrap_or(source), w, h)?);
         (w, h) = (w / 2, h / 2);

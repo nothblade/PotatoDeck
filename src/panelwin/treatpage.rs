@@ -141,6 +141,10 @@ impl State {
     }
 
     pub(super) fn pick_hit(&self, x: f32, y: f32) -> Option<Hit> {
+        // The crop frame has the page for itself.
+        if self.on_layers() && self.crop.is_some() {
+            return None;
+        }
         self.picks().into_iter().find(|(rect, pick, _)| inside(*rect, x, y) && self.pick_usable(*pick)).map(|(_, pick, _)| Hit::Pick(pick))
     }
 
