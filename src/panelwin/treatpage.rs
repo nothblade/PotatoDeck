@@ -146,7 +146,9 @@ impl State {
     fn pick_usable(&self, pick: Pick) -> bool {
         match pick {
             Pick::Pane(_) => true,
-            Pick::Off(n) => self.pictured() && self.treat().get(cut_of(n)) > 0,
+            Pick::Off(n) if self.on_layers() => self.treat().get(cut_of(n)) > 0,
+            // With "All" chosen: one of them has it removed.
+            Pick::Off(n) => self.reached().any(|row| row.count > 0 && treat_of(&row.fit).get(cut_of(n)) > 0),
             _ => self.pictured(),
         }
     }
@@ -198,18 +200,21 @@ impl State {
         }
     }
 
-    /// See `State::asked`: for colour number `k`. Where it was not at work before, putting it back turns off
-    /// what it was chosen for.
+    /// The picture shown and what was done to it, to put it back as it is now (see `PUT_BACK`).
+    pub(super) fn treated(&self) -> Option<(String, Treat)> {
+        let path = if self.on_layers() { self.layer_path() } else { self.row().path.clone() };
+        Some((path?, self.treat()))
+    }
+
+    /// See `State::asked`: for colour number `k`. A colour that is tried also switches on what it is for: all of it
+    /// is put back together.
     pub(super) fn treat_asked(&self, k: usize) -> (String, (usize, isize), Rc) {
-        let now = self.treat();
-        let back = |k: usize| (self.treat_action(k).1, now.get(k) as isize);
+        let back = (PUT_BACK, self.on_layers() as isize);
         let row = |y: f32| (RX, y, RW, 26.0);
         if k == treat::TINT {
-            let on = now.get(treat::FILTER) == treat::TINTED;
-            return ("Tint".to_string(), back(if on { k } else { treat::FILTER }), row(self.tint_top()));
+            return ("Tint".to_string(), back, row(self.tint_top()));
         }
         let n = (k == treat::KEY2) as usize;
-        let back = if now.get(cut_of(n)) > 0 { back(k) } else { (self.treat_action(cut_of(n)).1, -1) };
         (format!("Colour {} to remove", n + 1), back, row(self.colour_top(n)))
     }
 

@@ -617,6 +617,12 @@ impl App {
         (105.0..345.0).contains(&w.y) && virtual_input(w.x + w.w / 2.0).is_some_and(|k| self.apps.place[k] == apps::Place::Top)
     }
 
+    /// The controls that are hidden or lie under an open panel of Comp., Gate or Denoiser.
+    fn unseen(&self) -> Vec<aim::Area> {
+        let under = |w: &Widget| self.details.at(w.x + w.w / 2.0, w.y + w.h / 2.0).is_some();
+        self.widgets.iter().filter(|w| self.hidden(w) || under(w)).map(|w| (w.x, w.y, w.w, w.h)).collect()
+    }
+
     /// Remembers Ctrl and Shift from a mouse message.
     fn keys(&mut self, wparam: WPARAM) {
         self.shift = wparam.0 & 0x4 != 0;
@@ -1190,7 +1196,7 @@ impl App {
             g.line(W - 2.0, H - d, W - d, H - 2.0, 1.3, 0xAEBBC6, 0.8);
         }
         // For the settings window: a small picture of all this, then the marks of what is pointed at.
-        if aim::shoot(g) {
+        if aim::shoot(g) | (panelwin::is_open() && aim::unseen(self.unseen())) {
             panelwin::redraw();
         }
         aim::draw(g);
@@ -2883,6 +2889,11 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                         }
                         (panelwin::BACKGROUND, panelwin::LAYER_TREAT..=panelwin::LAYER_PLAIN_TONE) => app.theme.treat_layer(Some(action - panelwin::LAYER_TREAT).filter(|_| action < panelwin::LAYER_PLAIN_TONE), value as i32),
                         (panelwin::BACKGROUND, panelwin::PLAIN_TONE) => app.theme.plain_tone(None),
+                        (panelwin::BACKGROUND, panelwin::PUT_BACK) => match panelwin::take_before() {
+                            Some((path, treat)) if value == 1 => app.theme.put_layer_back(&path, &treat),
+                            Some((path, treat)) => app.theme.put_back(None, &path, &treat),
+                            None => {}
+                        },
                         (panelwin::BACKGROUND, panelwin::LAYER_CROP) => app.theme.crop_layer(crate::crop::Crop::unpack(value as i64)),
                         (panelwin::BACKGROUND, panelwin::LAYER_RESET) => app.theme.layers.reset(),
                         (panelwin::BACKGROUND, panelwin::LAYER_MOVE) => app.theme.layers.arrange(value != 0),
@@ -3019,6 +3030,11 @@ unsafe fn deck_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRE
                         panelwin::NEXT => app.theme.step_picture(panel, true),
                         panelwin::RESET => app.theme.set_fit(panel, None, 0),
                         panelwin::PLAIN_TONE => app.theme.plain_tone(Some(panel)),
+                        panelwin::PUT_BACK => {
+                            if let Some((path, treat)) = panelwin::take_before() {
+                                app.theme.put_back(Some(panel), &path, &treat);
+                            }
+                        }
                         _ => {
                             if let Some(which) = panelwin::fit_of(action) {
                                 app.theme.set_fit(panel, Some(which), lparam.0 as i32);

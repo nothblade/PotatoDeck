@@ -18,6 +18,8 @@ New
   its settings go to all of them at once.
 - WebP pictures, moving ones too, TIFF and ICO; AVIF, HEIC and JPEG XL where Windows has the extension for them.
   When a picture cannot be shown, the settings window says why.
+- Of an icon with several sizes the largest one is shown. Until now it was the first one in the file, so an
+  icon in an older theme can look sharper, or different, now.
 - The cassette's "input" display and the small cells of its level have their own colours, and the grey box
   behind "input" can be hidden: "Input, level" on the Cassette page.
 

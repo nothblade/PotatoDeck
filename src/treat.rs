@@ -196,6 +196,56 @@ pub fn make(source: &[u8], w: u32, h: u32, recipe: &Recipe) -> Result<(u32, u32,
     Ok((w as u32, h as u32, own))
 }
 
+/// So many frames of a moving picture at most are looked at for its second colour.
+const LOOKED_AT: usize = 12;
+
+/// The recipe for all frames of a moving picture: an automatic colour 2 is one and the same in them all. Found anew
+/// in each, it would be the subject's own colour whenever that covers much of the edge. (Colour 1 is looked up in
+/// each frame, as it always was.)
+pub fn settled(frames: &[Vec<u8>], w: u32, h: u32, recipe: &Recipe) -> Result<Recipe> {
+    let mut out = *recipe;
+    if frames.len() < 2 || recipe.treat.get(CUT2) == 0 || recipe.treat.get(KEY2) >= 0 {
+        return Ok(out);
+    }
+    out.treat.set(CUT2, 0);
+    let mut found = Edge::new();
+    let looked = frames.len().min(LOOKED_AT);
+    for k in 0..looked {
+        let source = &frames[k * frames.len() / looked];
+        let (mut w, mut h) = (w as usize, h as usize);
+        let mut own: Option<Vec<u8>> = None;
+        for _ in 0..recipe.halved {
+            own = Some(half(own.as_deref().unwrap_or(source), w, h)?);
+            (w, h) = (w / 2, h / 2);
+        }
+        let px = own.as_deref().unwrap_or(source);
+        if w == 0 || h == 0 || px.len() < w * h * 4 {
+            return Ok(out);
+        }
+        for (step, (count, sum)) in edge_colours(px, w, h, first_colour(px, &recipe.treat)) {
+            let (counts, all, sums) = found.entry(step).or_default();
+            counts[k] = count;
+            *all += count;
+            (0..3).for_each(|k| sums[k] += sum[k]);
+        }
+    }
+    // What is there in most of them is the background, however much a subject covers in some: the middle one counts.
+    let middle = |counts: &[i32; LOOKED_AT]| {
+        let mut counts = *counts;
+        counts[..looked].sort_unstable();
+        counts[(looked - 1) / 2]
+    };
+    if let Some((_, (_, count, sum))) = found.into_iter().max_by_key(|(step, (counts, count, _))| (middle(counts), *count, *step)) {
+        let [b, g, r] = sum.map(|v| v / count);
+        // Hardly any of it: the background is of one colour.
+        if count as usize * 50 >= 2 * ((w as usize + h as usize) >> recipe.halved) * looked {
+            out.treat.set(CUT2, recipe.treat.get(CUT2));
+            out.treat.set(KEY2, r << 16 | g << 8 | b);
+        }
+    }
+    Ok(out)
+}
+
 /// The colour of a pixel without its alpha (b, g, r), or None when it is fully see-through.
 fn colour(p: &[u8]) -> Option<[i32; 3]> {
     match p[3] {
@@ -217,15 +267,25 @@ fn limit_of(cut: i32) -> i32 {
 /// Colours this much beyond the limit fade out: the rim of the subject does not end in a hard step.
 const SOFT: i32 = 24;
 
+/// A colour that the user has set (b, g, r). None: the automatic one.
+fn given(treat: &Treat, k: usize) -> Option<[i32; 3]> {
+    Some(treat.get(k)).filter(|c| *c >= 0).map(|c| [c & 0xFF, c >> 8 & 0xFF, c >> 16 & 0xFF])
+}
+
+/// Colour 1 of these pixels, and how far from it another may be. None: it is not removed.
+fn first_colour(px: &[u8], treat: &Treat) -> Option<([i32; 3], i32)> {
+    let cut = treat.get(CUT1);
+    (cut > 0).then(|| given(treat, KEY1).or_else(|| colour(px))).flatten().map(|key| (key, limit_of(cut)))
+}
+
 /// Makes the two colours see-through. From the edges: only areas that reach the picture's edge, so the same
 /// colour inside the subject stays. Everywhere: wherever they are.
 fn cut_colours(px: &mut [u8], w: usize, h: usize, treat: &Treat) {
     if w == 0 || h == 0 || px.len() < w * h * 4 || w * h > u32::MAX as usize {
         return;
     }
-    let given = |k: usize| Some(treat.get(k)).filter(|c| *c >= 0).map(|c| [c & 0xFF, c >> 8 & 0xFF, c >> 16 & 0xFF]);
-    let first = (treat.get(CUT1) > 0).then(|| given(KEY1).or_else(|| colour(px))).flatten().map(|key| (key, limit_of(treat.get(CUT1))));
-    let second = (treat.get(CUT2) > 0).then(|| given(KEY2).or_else(|| edge_colour(px, w, h, first))).flatten().map(|key| (key, limit_of(treat.get(CUT2))));
+    let first = first_colour(px, treat);
+    let second = (treat.get(CUT2) > 0).then(|| given(treat, KEY2).or_else(|| edge_colour(px, w, h, first))).flatten().map(|key| (key, limit_of(treat.get(CUT2))));
     // Two of them at any time: a colour that is not removed is as good as the other one.
     let (Some(a), Some(b)) = (first.or(second), second.or(first)) else { return };
     // How far a pixel is beyond what is removed; 0 or less: it goes.
@@ -278,10 +338,12 @@ fn rim(w: usize, h: usize) -> impl Iterator<Item = usize> {
     (0..w).flat_map(move |x| [x, (h - 1) * w + x]).chain((0..h).flat_map(move |y| [y * w, y * w + w - 1]))
 }
 
-/// The most common colour on the picture's edge that `other` does not take: the second one of a background
-/// made of two, such as a painted chequerboard. None when there is hardly any.
-fn edge_colour(px: &[u8], w: usize, h: usize, other: Option<([i32; 3], i32)>) -> Option<[i32; 3]> {
-    // Near colours are counted together: 16 steps of each.
+/// The same over several frames: how many pixels in each, in all of them, and their sum.
+type Edge = std::collections::HashMap<[i32; 3], ([i32; LOOKED_AT], i32, [i32; 3])>;
+
+/// The colours on the picture's edge that `other` does not take, near ones together (16 steps of each part): how many
+/// pixels, and their sum.
+fn edge_colours(px: &[u8], w: usize, h: usize, other: Option<([i32; 3], i32)>) -> std::collections::HashMap<[i32; 3], (i32, [i32; 3])> {
     let mut found: std::collections::HashMap<[i32; 3], (i32, [i32; 3])> = std::collections::HashMap::new();
     for c in rim(w, h).filter_map(|i| colour(&px[i * 4..i * 4 + 4])) {
         if other.is_none_or(|(key, limit)| apart(c, key) > limit) {
@@ -290,8 +352,14 @@ fn edge_colour(px: &[u8], w: usize, h: usize, other: Option<([i32; 3], i32)>) ->
             (0..3).for_each(|k| sum[k] += c[k]);
         }
     }
+    found
+}
+
+/// The most common of them: the second colour of a background made of two, such as a painted chequerboard. None when
+/// there is hardly any.
+fn edge_colour(px: &[u8], w: usize, h: usize, other: Option<([i32; 3], i32)>) -> Option<[i32; 3]> {
     // Of two as common ones always the same.
-    let (_, (count, sum)) = found.into_iter().max_by_key(|(step, (count, _))| (*count, *step))?;
+    let (_, (count, sum)) = edge_colours(px, w, h, other).into_iter().max_by_key(|(step, (count, _))| (*count, *step))?;
     (count as usize * 50 >= 2 * (w + h)).then(|| sum.map(|v| v / count))
 }
 
@@ -535,6 +603,28 @@ mod tests {
         assert_eq!(solid(&made(&board(), 6, 6, &[(CUT1, 5), (CUT2, 5), (EVERYWHERE, 1)])), ring);
         // The second one alone works as well.
         assert_eq!(solid(&made(&board(), 6, 6, &[(CUT2, 5), (KEY2, 0), (EVERYWHERE, 1)])).len(), 28);
+    }
+
+    #[test]
+    fn the_second_colour_is_the_same_in_every_frame() {
+        // The first frame: some red on the edge already. The second: a red block over all of it but the top row.
+        let mut first = board();
+        first[30 * 4..32 * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[0, 0, 255, 255]));
+        let mut second = first.clone();
+        second[6 * 4..].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&[0, 0, 255, 255]));
+        let recipe = Recipe { treat: treat(&[(CUT1, 5), (CUT2, 5)]), halved: 0, less: 1, bright: 100 };
+        // By itself that frame loses the block.
+        assert!(solid(&make(&second, 6, 6, &recipe).unwrap().2.unwrap()).len() < 30);
+        for frames in [[first.clone(), second.clone()], [second.clone(), first.clone()]] {
+            let settled = settled(&frames, 6, 6, &recipe).unwrap();
+            assert_eq!((settled.treat.get(CUT2), settled.treat.get(KEY2)), (5, 0xC8C8C8));
+            assert_eq!(solid(&make(&second, 6, 6, &settled).unwrap().2.unwrap()), (6..36).collect::<Vec<_>>());
+        }
+        // A still picture, and a colour that was set, stay as they are; a plain background has no second colour.
+        assert_eq!(settled(&[first.clone()], 6, 6, &recipe).unwrap(), recipe);
+        let set = Recipe { treat: treat(&[(CUT2, 5), (KEY2, 7)]), ..recipe };
+        assert_eq!(settled(&[first, second], 6, 6, &set).unwrap(), set);
+        assert_eq!(settled(&[vec![255; 144], vec![255; 144]], 6, 6, &recipe).unwrap().treat.get(CUT2), 0);
     }
 
     #[test]

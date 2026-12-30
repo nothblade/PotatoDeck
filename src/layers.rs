@@ -6,7 +6,7 @@
 //! file is read once, however many of them show it.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -65,11 +65,13 @@ pub struct Shared {
     /// The file could not be read: do not try again on every frame.
     failed: Cell<bool>,
     trouble: Cell<Option<Trouble>>,
+    /// The bitmaps that the free pictures and the background have of it.
+    bakes: RefCell<Vec<Weak<Bake>>>,
 }
 
 impl Shared {
     fn new(path: &str) -> Shared {
-        Shared { path: path.to_string(), frames: RefCell::new(None), pending: RefCell::new(None), failed: Cell::new(false), trouble: Cell::new(None) }
+        Shared { path: path.to_string(), frames: RefCell::new(None), pending: RefCell::new(None), failed: Cell::new(false), trouble: Cell::new(None), bakes: RefCell::default() }
     }
 
     /// Width and height of the picture, once it is decoded.
@@ -109,10 +111,33 @@ impl Shared {
     /// The frame to show now, as a bitmap, and the number that tells its pixels from others (see
     /// `Gfx::picture`). `width`: the pixels it will take on the screen; a much larger picture is halved
     /// until it is near that, as drawing it so much smaller would leave pixels out. None = as it is.
-    pub fn bitmap(&self, g: &Gfx, bake: &Bake, width: Option<f32>, treat: &Treat) -> Option<crate::bake::Shown> {
+    pub fn bitmap(&self, g: &Gfx, bake: &RefCell<Rc<Bake>>, width: Option<f32>, treat: &Treat) -> Option<crate::bake::Shown> {
         let frames = self.frames()?;
         let halved = width.map_or(0, |width| halvings(frames.w, frames.h, width));
-        bake.get(g, &self.path, &frames, frames.at(now_ms()), Recipe { treat: treat.working(), halved, less: 1, bright: 100 })
+        let recipe = Recipe { treat: treat.working(), halved, less: 1, bright: 100 };
+        self.bake_of(bake, &frames, &recipe).get(g, &self.path, &frames, frames.at(now_ms()), recipe)
+    }
+
+    /// The bitmaps for the one that has `mine` now. Those that show the picture in the same way share them, so that
+    /// it is worked on once and kept once.
+    fn bake_of(&self, mine: &RefCell<Rc<Bake>>, frames: &Arc<Frames>, recipe: &Recipe) -> Rc<Bake> {
+        let now = mine.borrow().clone();
+        if now.is_for(&self.path, frames, recipe) {
+            return now;
+        }
+        let mut all = self.bakes.borrow_mut();
+        all.retain(|bake| bake.strong_count() > 0);
+        let new = match all.iter().filter_map(Weak::upgrade).find(|bake| bake.is_for(&self.path, frames, recipe)) {
+            Some(found) => found,
+            // (One is `mine`, one is `now`.) Another one still shows them: from here on each has its own.
+            None if Rc::strong_count(&now) > 2 => Rc::new(now.after()),
+            None => now,
+        };
+        if !all.iter().any(|bake| std::ptr::eq(bake.as_ptr(), Rc::as_ptr(&new))) {
+            all.push(Rc::downgrade(&new));
+        }
+        *mine.borrow_mut() = new.clone();
+        new
     }
 }
 
@@ -185,15 +210,15 @@ pub struct Layer {
     pub treat: Treat,
     /// The part of it that is shown. Place and size are those of this part.
     pub crop: Crop,
-    /// Its bitmaps, always of the whole picture.
-    pub bake: Bake,
+    /// Its bitmaps, always of the whole picture. Shared by those that show the same (see `Shared::bake_of`).
+    pub bake: RefCell<Rc<Bake>>,
     /// The picture's own width and height, once known.
     shape: Cell<(f32, f32)>,
 }
 
 impl Layer {
     fn new(path: String) -> Layer {
-        Layer { path, x: W / 2.0, y: H / 2.0, size: SIZE_NEW as f32, opacity: 100, bright: 100, shown: true, treat: Treat::default(), crop: Crop::WHOLE, bake: Bake::default(), shape: Cell::new((1.0, 1.0)) }
+        Layer { path, x: W / 2.0, y: H / 2.0, size: SIZE_NEW as f32, opacity: 100, bright: 100, shown: true, treat: Treat::default(), crop: Crop::WHOLE, bake: RefCell::default(), shape: Cell::new((1.0, 1.0)) }
     }
 
     fn turn(&self) -> Turn {
@@ -812,6 +837,32 @@ mod tests {
         all.remove(0);
         all.arrange(true);
         assert!(!all.on);
+    }
+
+    #[test]
+    fn pictures_shown_alike_share_their_bitmaps() {
+        let (shared, all) = (Shared::new(r"C:\a.gif"), two());
+        let frames = Arc::new(Frames::blank(200, 100));
+        let recipe = |cut: i32| {
+            let mut treat = Treat::default();
+            treat.set(treat::CUT1, cut);
+            Recipe { treat, halved: 0, less: 1, bright: 100 }
+        };
+        let (a, b) = (&all.list[0].bake, &all.list[1].bake);
+        let of = |mine: &RefCell<Rc<Bake>>, cut: i32| {
+            let bake = shared.bake_of(mine, &frames, &recipe(cut));
+            bake.pretend(&shared.path, &frames, recipe(cut));
+            bake
+        };
+        assert!(Rc::ptr_eq(&of(a, 0), &of(b, 0)));
+        // One of them is changed: the other keeps its own.
+        let (first, second) = (of(a, 20), of(b, 0));
+        assert!(!Rc::ptr_eq(&first, &second) && second.is_for(&shared.path, &frames, &recipe(0)));
+        drop((first, second));
+        // Changed again it goes on with those it has, and the other one can follow.
+        let before = Rc::as_ptr(&a.borrow());
+        assert!(Rc::as_ptr(&of(a, 30)) == before && Rc::ptr_eq(&of(b, 30), &a.borrow()));
+        assert_eq!(shared.bakes.borrow().iter().filter(|bake| bake.strong_count() > 0).count(), 1);
     }
 
     #[test]

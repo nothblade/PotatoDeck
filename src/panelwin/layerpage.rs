@@ -184,6 +184,10 @@ impl State {
         self.layers.rows.get(self.layers.at).map_or_else(Treat::default, |row| row.treat)
     }
 
+    pub(super) fn layer_path(&self) -> Option<String> {
+        self.layers.rows.get(self.layers.at).map(|row| row.path.clone())
+    }
+
     /// A button of the page was pressed.
     pub(super) fn layer_up(&mut self, part: Part) -> Act {
         let send = |action: usize, value: usize| Act::Send(BACKGROUND, action, value as isize);
@@ -216,20 +220,26 @@ impl State {
         }
     }
 
-    /// Makes one small preview that is missing. True when more are.
-    pub(super) unsafe fn make_thumb(&mut self) -> bool {
+    /// Sees to the small previews that are missing: they are read one after the other.
+    pub(super) unsafe fn make_thumb(&mut self, window: HWND) {
         if !self.on_layers() {
-            return false;
+            return;
         }
-        let Some(g) = &self.gfx else { return false };
+        let Some(g) = &self.gfx else { return };
         let rows = &self.layers.rows;
         self.thumbs.retain(|path, _| rows.iter().any(|row| row.path == *path));
-        let mut missing = rows.iter().rev().filter(|row| !self.thumbs.contains_key(&row.path)).map(|row| row.path.clone());
-        let Some(path) = missing.next() else { return false };
-        let more = missing.any(|other| other != path);
-        let made = decode(g, &path, 128);
-        self.thumbs.insert(path, made);
-        more
+        if let Some(coming) = &self.thumb_coming {
+            let Some(made) = coming.get(g) else { return };
+            self.thumbs.insert(coming.path.clone(), made);
+            self.thumb_coming = None;
+        }
+        while let Some(row) = rows.iter().rev().find(|row| !self.thumbs.contains_key(&row.path)) {
+            self.thumb_coming = Reading::start(window, &row.path, 128);
+            if self.thumb_coming.is_some() {
+                return;
+            }
+            self.thumbs.insert(row.path.clone(), Err(Trouble::NoRoom));
+        }
     }
 
     /// Where the whole picture is drawn while it is cropped. None: it cannot be shown, or not yet.
@@ -330,7 +340,10 @@ impl State {
                     g.rr(cx - 3.5, cy - 3.5, 7.0, 7.0, 1.0, 0xFFFFFF, 1.0);
                 }
             }
-            _ => g.text("This picture cannot be shown", x, y, w, h, 15.0, BOLD, WARN, CENTER),
+            _ => {
+                let (told, ink) = self.no_preview("This picture cannot be shown");
+                g.text(told, x, y, w, h, 15.0, BOLD, ink, CENTER);
+            }
         }
         self.button(g, CROP_APPLY, "Apply", Hit::Layer(Part::CropApply), self.crop_usable(Part::CropApply));
         self.button(g, CROP_CANCEL, "Cancel", Hit::Layer(Part::CropCancel), true);

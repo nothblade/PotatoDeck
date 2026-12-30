@@ -14,8 +14,8 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 use crate::draw::Gfx;
-use crate::theme::{bitmap_of, Frames};
-use crate::treat::{make, Recipe};
+use crate::theme::{bitmap_of, tell_news, Frames};
+use crate::treat::{make, settled, Recipe};
 
 /// The deck's window, which is painted again when a frame is there.
 static DECK: AtomicIsize = AtomicIsize::new(0);
@@ -86,6 +86,15 @@ impl Job {
                 // The sound goes before the picture.
                 let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
                 let n = all.frames.len();
+                // One colour for all frames, found before the first.
+                let found = std::panic::catch_unwind(|| {
+                    let _turn = Turn::wait();
+                    if stopped.load(Ordering::Relaxed) { None } else { settled(&all.frames, all.w, all.h, &recipe).ok() }
+                });
+                let Ok(Some(recipe)) = found else {
+                    drop((tx, all));
+                    return paint_again();
+                };
                 for i in (0..n).map(|i| (first + i) % n) {
                     let one = std::panic::catch_unwind(|| {
                         let _turn = Turn::wait();
@@ -144,6 +153,29 @@ impl Bake {
         *self.path.borrow() == path
     }
 
+    /// A bitmap could not be made: there is nothing new to show before something changes.
+    pub fn failed(&self) -> bool {
+        self.failed.get()
+    }
+
+    /// There may be room now for what had none.
+    pub fn try_again(&self) {
+        self.fail(false);
+    }
+
+    /// The settings window says so when it changes.
+    fn fail(&self, failed: bool) {
+        if self.failed.replace(failed) != failed {
+            tell_news();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn pretend(&self, path: &str, frames: &Arc<Frames>, recipe: Recipe) {
+        *self.path.borrow_mut() = path.to_string();
+        *self.from.borrow_mut() = Some((Arc::downgrade(frames), recipe));
+    }
+
     /// New ones, which show what these showed last until they have something of their own.
     pub fn after(&self) -> Bake {
         Bake { path: self.path.clone(), last: self.last.clone(), ..Default::default() }
@@ -163,7 +195,7 @@ impl Bake {
             made.resize(frames.frames.len(), None);
             *self.from.borrow_mut() = Some((Arc::downgrade(frames), recipe));
             self.sign.set(sign_of(&recipe));
-            self.failed.set(false);
+            self.fail(false);
         }
         if let Some(Some(bitmap)) = made.get(shown) {
             let new = (bitmap.clone(), self.id(frames, shown));
@@ -177,13 +209,13 @@ impl Bake {
         if made.get(shown)?.is_none() && !self.failed.get() {
             if recipe.quick() || DECK.load(Ordering::Relaxed) == 0 {
                 let source = &frames.frames[shown];
-                match make(source, frames.w, frames.h, &recipe).and_then(|(w, h, px)| unsafe { bitmap_of(g, w, h, px.as_deref().unwrap_or(source)) }) {
+                match settled(&frames.frames, frames.w, frames.h, &recipe).and_then(|recipe| make(source, frames.w, frames.h, &recipe)).and_then(|(w, h, px)| unsafe { bitmap_of(g, w, h, px.as_deref().unwrap_or(source)) }) {
                     Ok(bitmap) => made[shown] = Some(bitmap),
-                    Err(_) => self.failed.set(true),
+                    Err(_) => self.fail(true),
                 }
             } else if self.job.borrow().is_none() {
                 let job = Job::start(frames.clone(), shown, recipe);
-                self.failed.set(job.is_none());
+                self.fail(job.is_none());
                 *self.job.borrow_mut() = job;
             }
         }
@@ -209,7 +241,7 @@ impl Bake {
             Ok((i, w, h, px)) => {
                 let source = &job.frames.frames[i];
                 let bitmap = unsafe { bitmap_of(g, w, h, px.as_deref().unwrap_or(source)) }.ok();
-                self.failed.set(wanted && bitmap.is_none());
+                self.fail(wanted && bitmap.is_none());
                 if let Some(bitmap) = bitmap {
                     *self.last.borrow_mut() = Some((bitmap.clone(), [source.as_ptr() as u64, sign_of(&job.recipe)]));
                     if wanted {
@@ -223,7 +255,7 @@ impl Bake {
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
-                self.failed.set(wanted && made.iter().any(|one| one.is_none()));
+                self.fail(wanted && made.iter().any(|one| one.is_none()));
                 *slot = None;
             }
         }

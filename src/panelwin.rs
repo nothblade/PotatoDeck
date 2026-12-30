@@ -15,7 +15,8 @@ mod treatpage;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 
 use windows::core::{s, w, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -178,7 +179,8 @@ pub const OPEN_THEME: usize = 159;
 
 /// Added to a place in `WM_PANEL`: the action is for all the places that belong together with it (`members`).
 pub const ALL: usize = 0x80;
-/// With `ALL`: the pictures as they were before a colour was tried in the colour window.
+/// The picture as it was before a colour was tried in the colour window (`take_before`), or with `ALL` the pictures.
+/// lparam 1: the chosen free picture.
 pub const PUT_BACK: usize = 900;
 
 pub const SIZE_MIN: isize = 10;
@@ -947,6 +949,8 @@ struct State {
     preview: Option<ID2D1Bitmap>,
     /// Why there is none of a picture.
     preview_why: Option<Trouble>,
+    /// It is still being read.
+    preview_coming: Option<Reading>,
     /// The General page shows the free pictures.
     free: bool,
     /// Which tab of a picture's page is shown (`treatpage::PANES`).
@@ -962,6 +966,8 @@ struct State {
     crop: Option<layerpage::Cropping>,
     /// Their small previews by file (an error = it cannot be read).
     thumbs: HashMap<String, std::result::Result<ID2D1Bitmap, Trouble>>,
+    /// The next of them, while it is being read.
+    thumb_coming: Option<Reading>,
 }
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -1005,6 +1011,15 @@ pub unsafe fn redraw() {
     if window != 0 {
         let _ = InvalidateRect(hwnd(window), None, false);
     }
+}
+
+thread_local! {
+    /// The picture whose colour the colour window was opened for, and what was done to it then.
+    static BEFORE: RefCell<Option<(String, treat::Treat)>> = const { RefCell::new(None) };
+}
+
+pub fn take_before() -> Option<(String, treat::Treat)> {
+    BEFORE.with(|before| before.take())
 }
 
 pub fn put_picked(path: String) {
@@ -1183,6 +1198,7 @@ pub unsafe fn open(owner: HWND, rows: &[Row]) {
             preview_of: None,
             preview: None,
             preview_why: None,
+            preview_coming: None,
             free: false,
             pane: 0,
             widgets: crate::layout::build(&mut crate::layout::Params::new()),
@@ -1191,6 +1207,7 @@ pub unsafe fn open(owner: HWND, rows: &[Row]) {
             layers: LayerRows::default(),
             crop: None,
             thumbs: HashMap::new(),
+            thumb_coming: None,
         })
     });
     let Ok(window) = CreateWindowExW(
@@ -1269,12 +1286,51 @@ fn shortened(text: &str, most: usize) -> String {
     format!("{}...{}", chars[..head].iter().collect::<String>(), chars[chars.len() - tail..].iter().collect::<String>())
 }
 
-/// The picture as a bitmap for a preview, made smaller when it is larger than `most`.
-unsafe fn decode(g: &Gfx, path: &str, most: u32) -> std::result::Result<ID2D1Bitmap, Trouble> {
-    read_small(g, path, most).map_err(|error| crate::theme::trouble(path, error))
+/// The width, height and pixels of a small picture.
+type Small = (u32, u32, Vec<u8>);
+
+/// A picture that a helper thread reads for a preview: the deck and this window go on meanwhile.
+struct Reading {
+    path: String,
+    done: Receiver<std::result::Result<Small, Trouble>>,
+    /// The thread has the other half: without this one nobody waits for the picture any more.
+    _wanted: Arc<()>,
 }
 
-unsafe fn read_small(g: &Gfx, path: &str, most: u32) -> Result<ID2D1Bitmap> {
+impl Reading {
+    /// Reads `path`, made smaller when it is larger than `most`. `window` is painted again when that is done.
+    fn start(window: HWND, path: &str, most: u32) -> Option<Reading> {
+        let (tx, done) = channel();
+        let wanted = Arc::new(());
+        let (file, window, waiting) = (path.to_string(), window.0 as isize, Arc::downgrade(&wanted));
+        std::thread::Builder::new()
+            .name("deck preview".into())
+            .spawn(move || unsafe {
+                let made = std::panic::catch_unwind(|| {
+                    crate::theme::one_at_a_time(|| (waiting.strong_count() > 0).then(|| read_small(&file, most).map_err(|error| crate::theme::trouble(&file, error))))
+                });
+                // Nobody waits for it: nothing was read.
+                if let Ok(None) = made {
+                    return;
+                }
+                let _ = tx.send(made.ok().flatten().unwrap_or(Err(Trouble::Unreadable(crate::pictures::Reason::Damaged))));
+                let _ = InvalidateRect(hwnd(window), None, false);
+            })
+            .ok()?;
+        Some(Reading { path: path.to_string(), done, _wanted: wanted })
+    }
+
+    /// The bitmap, or why there is none. None: it is still being read.
+    unsafe fn get(&self, g: &Gfx) -> Option<std::result::Result<ID2D1Bitmap, Trouble>> {
+        match self.done.try_recv() {
+            Ok(made) => Some(made.and_then(|(w, h, px)| crate::theme::bitmap_of(g, w, h, &px).map_err(|_| Trouble::NoRoom))),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(Trouble::NoRoom)),
+        }
+    }
+}
+
+unsafe fn read_small(path: &str, most: u32) -> Result<Small> {
     let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
     let frame = crate::pictures::first(&wic, path, crate::theme::budget())?;
     let (mut w, mut h) = (0u32, 0u32);
@@ -1288,7 +1344,10 @@ unsafe fn read_small(g: &Gfx, path: &str, most: u32) -> Result<ID2D1Bitmap> {
     } else {
         converter.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)?;
     }
-    g.t.CreateBitmapFromWicBitmap(&converter, None)
+    converter.GetSize(&mut w, &mut h)?;
+    let mut pixels = crate::theme::zeroed(w as usize * h as usize * 4)?;
+    converter.CopyPixels(std::ptr::null(), w * 4, &mut pixels)?;
+    Ok((w, h, pixels))
 }
 
 impl State {
@@ -1308,6 +1367,18 @@ impl State {
             Some((first, n)) if (first..first + n).contains(&place) => place | ALL,
             _ => place,
         }
+    }
+
+    /// The pictures that a change on this page goes to.
+    fn reached(&self) -> impl Iterator<Item = &Row> {
+        let all = self.together().filter(|_| self.selected != LOOK);
+        let (first, n) = all.unwrap_or((self.selected, 1));
+        self.rows[first..first + n].iter().filter(move |row| all.is_none() || row.count > 0)
+    }
+
+    /// With "All" chosen: value `slot` is the same in all of them, so there is nothing to set when it is set to that.
+    fn alike(&self, slot: usize) -> bool {
+        self.reached().all(|row| row.fit[slot] == self.row().fit[slot])
     }
 
     /// With "All" chosen: the first place that has a picture is the one shown.
@@ -1629,7 +1700,7 @@ impl State {
     fn set_slider(&mut self, k: usize, value: i32) -> Act {
         let Some(slide) = self.slide(k) else { return Act::Nothing };
         let value = value.clamp(slide.low, slide.high);
-        if value == self.slider_value(k) {
+        if value == self.slider_value(k) && self.alike(self.slot(k)) {
             return Act::Nothing;
         }
         if self.on_layers() {
@@ -1965,7 +2036,12 @@ impl State {
         g.text(&slider_text(slide.style, value), RX + RW - 70.0, y, 70.0, step, 13.0, BOLD, if changed { GREEN } else { SOFT }, RIGHT);
     }
 
-    /// True when the render target was lost while drawing, or something is still missing: the window has to be painted once more.
+    /// What stands in place of a preview that is not there: `told` is what to say of a picture that has none.
+    fn no_preview(&self, told: &'static str) -> (&'static str, u32) {
+        if self.preview_coming.is_some() { ("Loading...", DIM) } else { (told, WARN) }
+    }
+
+    /// True when the render target was lost while drawing: the window has to be painted once more.
     unsafe fn paint(&mut self, window: HWND) -> Result<bool> {
         if self.gfx.is_none() {
             let mut rc = RECT::default();
@@ -1988,15 +2064,19 @@ impl State {
             _ => self.row().path.clone(),
         };
         if self.preview_of.as_ref() != Some(&shown) {
-            (self.preview, self.preview_why) = match (&shown, &self.gfx) {
-                (Some(path), Some(g)) => decode(g, path, 1200).map_or_else(|why| (None, Some(why)), |made| (Some(made), None)),
-                _ => (None, None),
-            };
+            (self.preview, self.preview_why) = (None, None);
+            self.preview_coming = shown.as_ref().and_then(|path| Reading::start(window, path, 1200));
+            if shown.is_some() && self.preview_coming.is_none() {
+                self.preview_why = Some(Trouble::NoRoom);
+            }
             self.preview_of = Some(shown);
         }
+        if let Some(made) = self.preview_coming.as_ref().zip(self.gfx.as_ref()).and_then(|(coming, g)| coming.get(g)) {
+            self.preview_coming = None;
+            (self.preview, self.preview_why) = made.map_or_else(|why| (None, Some(why)), |made| (Some(made), None));
+        }
         self.make_view();
-        // One small preview for each painting, so that the window opens at once.
-        let more = self.make_thumb();
+        self.make_thumb(window);
         let Some(g) = self.gfx.as_ref() else { return Ok(false) };
         g.t.BeginDraw();
         g.zoom(self.scale);
@@ -2013,7 +2093,7 @@ impl State {
             self.gfx = None;
             return Ok(true);
         }
-        Ok(more)
+        Ok(false)
     }
 
     /// The list of places on the left.
@@ -2184,7 +2264,10 @@ impl State {
                     g.t.DrawBitmap(bitmap, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 }
             }
-            None if picture => g.text(self.preview_why.map_or("This picture cannot be shown.", Trouble::told), px, py, pw, ph, 13.0, 0, WARN, CENTER),
+            None if picture => {
+                let (told, ink) = self.no_preview(self.preview_why.map_or("This picture cannot be shown.", Trouble::told));
+                g.text(told, px, py, pw, ph, 13.0, 0, ink, CENTER);
+            }
             None => {
                 g.text("No picture", px, py + ph / 2.0 - 24.0, pw, 26.0, 18.0, BOLD, DIM, CENTER);
                 let how = if background { "Press \"Add picture...\" to put one behind the whole deck" } else { "Press \"Add picture...\" to put one in this place" };
@@ -2408,7 +2491,10 @@ impl State {
                     g.t.DrawBitmap(bitmap, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 }
             },
-            _ if row.count > 0 => g.text("Cannot be shown", px, py, pw, ph, 12.0, 0, WARN, CENTER),
+            _ if row.count > 0 => {
+                let (told, ink) = self.no_preview("Cannot be shown");
+                g.text(told, px, py, pw, ph, 12.0, 0, ink, CENTER);
+            }
             _ => g.text("No picture", px, py, pw, ph, 15.0, BOLD, DIM, CENTER),
         }
         g.rr_o(px, py, pw, ph, 9.0, 1.0, RING, 1.0);
@@ -2507,7 +2593,7 @@ unsafe fn run(window: HWND, act: Act) {
             let _ = ClientToScreen(window, &mut at);
             let px = |v: f32| (v * scale).round() as i32;
             let place = spread(place);
-            let back = if place & ALL != 0 { (PUT_BACK, 0) } else { back };
+            with(|state| BEFORE.with(|before| before.replace(state.treated())));
             let row = RECT { left: at.x + px(x), top: at.y + px(y), right: at.x + px(x + w), bottom: at.y + px(y + h) };
             crate::colours::open(window, scale, crate::colours::Ask { deck: owner, place, action, name, start, back, row });
         }
@@ -2537,7 +2623,7 @@ unsafe fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             BeginPaint(window, &mut ps);
             let lost = with(|state| state.paint(window).unwrap_or(false)).unwrap_or(false);
             let _ = EndPaint(window, &ps);
-            // Only after a lost target or for one more small preview, not when a target cannot be made: that would paint without end.
+            // Only after a lost target, not when a target cannot be made: that would paint without end.
             if lost {
                 let _ = InvalidateRect(window, None, false);
             }

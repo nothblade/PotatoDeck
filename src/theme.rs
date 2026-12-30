@@ -237,6 +237,17 @@ impl Drop for Hold {
 /// One picture is decoded at a time on the helper threads.
 static DECODING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Runs `read` on a helper thread, when no other picture is being read.
+pub unsafe fn one_at_a_time<R>(read: impl FnOnce() -> R) -> R {
+    let _one = DECODING.lock().unwrap_or_else(|e| e.into_inner());
+    let com = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    let read = read();
+    if com.is_ok() {
+        windows::Win32::System::Com::CoUninitialize();
+    }
+    read
+}
+
 /// A picture being read on a helper thread (embedded edition): its result, when it is there.
 pub type Decoding = std::sync::mpsc::Receiver<std::result::Result<Frames, Trouble>>;
 
@@ -294,15 +305,7 @@ pub unsafe fn fetch(path: &str, pending: &RefCell<Option<Decoding>>, place: Opti
     let (tx, rx) = std::sync::mpsc::channel();
     let (path, deck) = (path.to_string(), crate::embed::deck().0 as isize);
     let started = std::thread::Builder::new().name("deck picture".into()).spawn(move || {
-        let frames = std::panic::catch_unwind(|| unsafe {
-            let _one = DECODING.lock().unwrap_or_else(|e| e.into_inner());
-            let com = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-            let frames = decode_frames(&path, place).map_err(|error| trouble(&path, error));
-            if com.is_ok() {
-                windows::Win32::System::Com::CoUninitialize();
-            }
-            frames
-        });
+        let frames = std::panic::catch_unwind(|| unsafe { one_at_a_time(|| decode_frames(&path, place).map_err(|error| trouble(&path, error))) });
         let _ = tx.send(frames.unwrap_or(Err(Trouble::Unreadable(Reason::Damaged))));
         unsafe {
             let deck = windows::Win32::Foundation::HWND(deck as *mut core::ffi::c_void);
@@ -335,6 +338,11 @@ pub fn copy_of(source: &[u8]) -> Result<Vec<u8>> {
 }
 
 impl Frames {
+    #[cfg(test)]
+    pub fn blank(w: u32, h: u32) -> Frames {
+        Frames { w, h, frames: vec![vec![0; (w * h * 4) as usize]], delays: vec![0], total: 0, counted: 0, full: (w, h), less: 1, cut: None }
+    }
+
     /// The frame to show now.
     pub fn at(&self, now: u32) -> usize {
         if self.frames.len() < 2 || self.total == 0 {
@@ -422,7 +430,7 @@ pub struct Theme {
     image_fits: Vec<FitOf>,
     image_at: usize,
     /// The bitmaps of the one shown.
-    back: Bake,
+    back: RefCell<Rc<Bake>>,
     /// The user's colour for the deck itself, under every picture. None = Voicemeeter's two.
     pub base: Option<u32>,
     /// The free pictures, over the background and under the controls.
@@ -535,7 +543,7 @@ fn read_config() -> String {
 
 impl Theme {
     pub fn load() -> Theme {
-        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, bake: RefCell::default(), pixels: RefCell::new(None), pending: RefCell::new(None), refused: Cell::new(0), failed: Cell::new(false), trouble: Cell::new(None), shape: Cell::new(0.0) }), knob: knobs::Look::default(), lines: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, images: Vec::new(), image_fits: Vec::new(), back: Bake::default(), base: None, image_at: 0, layers: Layers::default(), store: Store::default(), width: W as i32, width_saved: false };
+        let mut theme = Theme { panels: std::array::from_fn(|_| PanelImage { paths: Vec::new(), fits: Vec::new(), current: 0, bake: RefCell::default(), pixels: RefCell::new(None), pending: RefCell::new(None), refused: Cell::new(0), failed: Cell::new(false), trouble: Cell::new(None), shape: Cell::new(0.0) }), knob: knobs::Look::default(), lines: 100, fader: None, fader_line: None, meter: None, meter_back: None, fader_text: None, meter_frame: None, meter_bars: false, handle: None, lit: [None; 9], sep_thick: 100, sep_opacity: 100, surround: [true; 3], arrows: true, marks: None, meter_fall: 100, sleep_after: 10, sep: None, tape_edge: None, tape_btn: None, shown: [true; 4], handle_size: 100, brand: [true; 6], meter_mid: None, meter_top: None, meter_opacity: 100, meter_bright: 100, outlines: None, text: None, images: Vec::new(), image_fits: Vec::new(), back: RefCell::default(), base: None, image_at: 0, layers: Layers::default(), store: Store::default(), width: W as i32, width_saved: false };
         let mut image = "";
         // How the pictures lie: read when the older settings for all of them together are known.
         let (mut bright, mut opacity) = (100u8, 100u8);
@@ -778,7 +786,7 @@ impl Theme {
             self.image_fits.remove(self.image_at);
             self.image_at = self.image_at.saturating_sub(1);
         }
-        self.back.clear();
+        self.back.replace(Rc::default());
         self.pictures_changed();
     }
 
@@ -812,6 +820,27 @@ impl Theme {
         }
     }
 
+    /// Puts back what was done to the picture `path`, if it is still shown in place `i` (`None` = the background).
+    pub fn put_back(&mut self, i: Option<usize>, path: &str, treat: &Treat) {
+        match i {
+            Some(i) if self.shown(i).is_some_and(|shown| shown == path) => self.change_fit(i, |fit| put_treat(fit, treat)),
+            None if self.image().is_some_and(|shown| shown == path) => {
+                if let Some(fit) = self.image_fits.get_mut(self.image_at) {
+                    put_treat(fit, treat);
+                }
+                self.save();
+            }
+            _ => {}
+        }
+    }
+
+    /// The same for the chosen free picture.
+    pub fn put_layer_back(&mut self, path: &str, treat: &Treat) {
+        if let Some(layer) = self.layers.chosen().filter(|layer| layer.path == path) {
+            layer.treat = *treat;
+        }
+    }
+
     /// Takes the filters off the picture shown in place `i` (`None` = the background picture).
     pub fn plain_tone(&mut self, i: Option<usize>) {
         let fit = match i {
@@ -840,6 +869,9 @@ impl Theme {
         let used: Vec<&str> = self.image().into_iter().chain(self.layers.list.iter().map(|l| &l.path)).chain(places).map(|s| s.as_str()).collect();
         self.store.keep(&used);
         // There may be room now for what had none.
+        for bake in self.panels.iter().map(|p| &p.bake).chain(self.layers.list.iter().map(|l| &l.bake)).chain([&self.back]) {
+            bake.borrow().try_again();
+        }
         for panel in self.panels.iter().filter(|p| p.failed.get()) {
             panel.failed.set(false);
             panel.trouble.set(None);
@@ -852,7 +884,7 @@ impl Theme {
     pub fn new_target(&self) {
         self.store.new_target();
         for bake in self.layers.list.iter().map(|l| &l.bake).chain([&self.back]) {
-            bake.clear();
+            bake.replace(Rc::default());
         }
         for panel in &self.panels {
             panel.bake.replace(Rc::default());
@@ -972,6 +1004,12 @@ impl Theme {
         let current = panel.current;
         if let Some(fit) = panel.fits.get_mut(current) {
             change(fit);
+            // Made in another way there may be room for it.
+            if panel.failed.get() && panel.trouble.get() == Some(Trouble::NoRoom) {
+                panel.failed.set(false);
+                panel.trouble.set(None);
+                panel.bake.borrow().try_again();
+            }
             self.save();
         }
     }
@@ -985,12 +1023,13 @@ impl Theme {
 
     /// The same for the background picture.
     pub fn image_note(&self) -> &'static str {
-        self.image().and_then(|path| self.store.trouble(path)).map_or("", Trouble::note)
+        let unmade = || self.back.borrow().failed().then_some(Trouble::NoRoom);
+        self.image().and_then(|path| self.store.trouble(path).or_else(unmade)).map_or("", Trouble::note)
     }
 
     /// The same for free picture `n`.
     pub fn layer_note(&self, n: usize) -> &'static str {
-        self.layers.list.get(n).and_then(|l| self.store.trouble(&l.path)).map_or("", Trouble::short)
+        self.layers.list.get(n).and_then(|l| self.store.trouble(&l.path).or_else(|| l.bake.borrow().failed().then_some(Trouble::NoRoom))).map_or("", Trouble::short)
     }
 
     /// What the Panel Images window shows for place `i`: "2/3  name.jpg".
@@ -1143,7 +1182,14 @@ impl Theme {
             let Some(frames) = frames else { return false };
             let recipe = self.recipe_of(g, i, &frames);
             let bake = self.bake_of(g, i, path, &frames, &recipe);
-            let Some((bitmap, id)) = bake.get(g, path, &frames, frames.at(now_ms()), recipe) else { return false };
+            let Some((bitmap, id)) = bake.get(g, path, &frames, frames.at(now_ms()), recipe) else {
+                // The place is then as without a picture, and the settings window says why.
+                if bake.failed() {
+                    panel.failed.set(true);
+                    panel.trouble.set(Some(Trouble::NoRoom));
+                }
+                return false;
+            };
             let size = bitmap.GetSize();
             if size.width < 1.0 || size.height < 1.0 {
                 return false;
@@ -1327,14 +1373,19 @@ unsafe fn wic_frame(wic: &IWICImagingFactory, decoder: &windows::Win32::Graphics
 /// So many pixels at most a still picture may have to be read at all, and one of its sides when it is shown.
 const STILL_MOST: u64 = 400_000_000;
 const SIDE_MOST: u32 = 16384;
+/// A still picture that is too large as it is takes so many bytes at most (2896 x 2172 pixels): as many as the deck
+/// needs, and there is room for ten of them beside other pictures.
+const STILL_FIT: usize = 24 << 20;
 
-/// The width and height to read a still picture of `w` x `h` in, so that it takes `most` bytes at most. None: as it is.
+/// The width and height to read a still picture of `w` x `h` in: when it would take more than `most` bytes, so that it
+/// takes `STILL_FIT` at most. None: as it is.
 fn fitted(w: u32, h: u32, most: usize) -> Option<(u32, u32)> {
     let (area, side) = (w as f64 * h as f64 * 4.0, w.max(h));
     if area <= most as f64 && side <= SIDE_MOST {
         return None;
     }
-    let k = (most as f64 / area).sqrt().min(SIDE_MOST as f64 / side as f64).min(1.0);
+    let to = if area > most as f64 { most.min(STILL_FIT) as f64 } else { area };
+    let k = (to / area).sqrt().min(SIDE_MOST as f64 / side as f64).min(1.0);
     let part = |v: u32| ((v as f64 * k) as u32).max(1);
     let (w, h) = (part(w), part(h));
     // A line of one pixel cannot get thinner.
@@ -1437,6 +1488,10 @@ unsafe fn decode_frames(path: &str, place: Option<(f32, i32)>) -> Result<Frames>
     let mut out = Frames { w: w as u32 / less, h: h as u32 / less, frames: Vec::new(), delays: Vec::new(), total: 0, counted: 0, full: (w as u32, h as u32), less, cut: None };
     let size = out.w as usize * out.h as usize * 4;
     for (i, part) in parts.iter().enumerate() {
+        // No bitmap can be made of such a one.
+        if out.w.max(out.h) > SIDE_MOST {
+            return Err(too_large());
+        }
         if (out.frames.len() + 1) * size > budget() {
             out.cut = Some(Trouble::CutLarge);
             break;
@@ -1568,8 +1623,9 @@ mod tests {
             // The shape stays, so that a crop and a place mean the same.
             assert!(w.min(h) == 1 || ((nw as f64 / nh as f64) / (w as f64 / h as f64) - 1.0).abs() < 0.004, "{w} {h}: {nw} {nh}");
         }
-        // No smaller than it has to be.
-        assert!(fitted(8064, 6048, 64 << 20).unwrap().0 > 4700);
+        // One that is too large leaves room for others, and still fills the deck. One that is only too long keeps its pixels.
+        assert_eq!(fitted(8064, 6048, 64 << 20).unwrap(), (2896, 2172));
+        assert_eq!(fitted(20000, 400, 64 << 20).unwrap().0, SIDE_MOST);
     }
 
     #[test]

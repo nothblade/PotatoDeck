@@ -53,6 +53,8 @@ thread_local! {
     static SHOT: RefCell<Shot> = const { RefCell::new(Shot { number: 0, width: 0, height: 0, pixels: Vec::new() }) };
     /// The size wanted (0 = the settings window is closed), and when the last one was made.
     static WANTED: Cell<u32> = const { Cell::new(0) };
+    /// The controls that cannot be seen now: hidden, or under an open panel.
+    static UNSEEN: RefCell<Vec<Area>> = const { RefCell::new(Vec::new()) };
     static MADE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
@@ -69,6 +71,11 @@ pub fn set(aim: Option<Aim>) -> bool {
 
 pub fn get() -> Option<Aim> {
     AIM.with(|cell| cell.borrow().clone())
+}
+
+/// These controls are not marked now. True when they are others than before.
+pub fn unseen(areas: Vec<Area>) -> bool {
+    UNSEEN.with(|cell| cell.replace(areas.clone()) != areas)
 }
 
 /// The mouse has left the deck: what it pointed at there is over.
@@ -154,7 +161,7 @@ pub fn draw(g: &Gfx) {
 
 /// The areas' outlines, moved by (dx, dy) and scaled by k.
 pub fn outline(g: &Gfx, areas: &[Area], dx: f32, dy: f32, k: f32) {
-    for (x, y, w, h) in areas {
+    for (x, y, w, h) in UNSEEN.with(|cell| areas.iter().copied().filter(|area| !cell.borrow().contains(area)).collect::<Vec<_>>()) {
         g.rr_o(dx + (x - 2.0) * k, dy + (y - 2.0) * k, (w + 4.0) * k, (h + 4.0) * k, 5.0 * k.max(0.5), if k < 0.7 { 1.3 } else { 2.0 }, MARK, 1.0);
     }
 }
