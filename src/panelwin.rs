@@ -41,6 +41,7 @@ use crate::{aim, bundle, knobs};
 use crate::layout::{GREEN, LIT};
 use crate::theme::{slot_of, FitOf, Theme, Trouble, DEFAULT_FIT};
 use crate::treat;
+use crate::turn::Turn;
 pub use layerpage::{set_layers, LayerRows};
 
 pub const WM_PANEL: u32 = WM_APP + 0x61;
@@ -668,7 +669,8 @@ fn colour_reset(y: f32) -> Rc {
 }
 
 /// A slider: its name, the action sent to the owner, range, default, what one notch of the mouse wheel
-/// changes, and how its value is written (0 = percent, 1 = signed around a middle 0, 2 = "off" at 0).
+/// changes, and how its value is written (0 = percent, 1 = signed around a middle 0, 2 = "off" at 0,
+/// 5 = as 1, in degrees).
 struct Slide {
     name: &'static str,
     action: usize,
@@ -678,14 +680,17 @@ struct Slide {
     wheel: i32,
     style: u8,
 }
-const PLACE_SLIDES: [Slide; 5] = [
+const PLACE_SLIDES: [Slide; 6] = [
     Slide { name: "Opacity", action: 0, low: 0, high: 100, default: 100, wheel: 2, style: 0 },
     Slide { name: "Brightness", action: BRIGHT, low: 10, high: 150, default: 100, wheel: 5, style: 0 },
     Slide { name: "Left / right", action: MOVE_X, low: -100, high: 100, default: 0, wheel: 1, style: 1 },
     Slide { name: "Up / down", action: MOVE_Y, low: -100, high: 100, default: 0, wheel: 1, style: 1 },
     Slide { name: "Size", action: SIZE, low: SIZE_MIN as i32, high: SIZE_MAX as i32, default: 100, wheel: 5, style: 0 },
+    TURN_SLIDE,
 ];
-/// Which value of the picture's fit each of them sets.
+/// The same for every picture, the free ones too.
+const TURN_SLIDE: Slide = Slide { name: "Rotation", action: TREAT + treat::TURN, low: -180, high: 180, default: 0, wheel: 1, style: 5 };
+/// Which value of the picture's fit each of them sets (`treat_slot` knows the last one's).
 const FIT_SLIDES: [usize; 5] = [6, 5, 0, 1, 2];
 /// The one more of the General page, and the number it goes by.
 const SLEEP_SLIDE: Slide = Slide { name: "Sleep after", action: SLEEP_AFTER, low: 0, high: 60, default: 10, wheel: 1, style: 3 };
@@ -1246,6 +1251,8 @@ fn slider_text(style: u8, value: i32) -> String {
         3 => format!("{value} s"),
         1 if value == 0 => "0".to_string(),
         1 => format!("{value:+}"),
+        5 if value == 0 => "0°".to_string(),
+        5 => format!("{value:+}°"),
         _ if value == 0 => "off".to_string(),
         _ => format!("{value}"),
     }
@@ -1366,7 +1373,7 @@ impl State {
 
     /// Slider `k` sets this number of what is done to the picture (see treat.rs).
     fn treat_slot(&self, k: usize) -> Option<usize> {
-        if self.selected == LOOK || self.pane == treatpage::PLACE { None } else { self.slides().get(k).map(|slide| slide.action - TREAT) }
+        if self.selected == LOOK { None } else { self.slides().get(k)?.action.checked_sub(TREAT) }
     }
 
     /// Which value of the row's fit a slider sets.
@@ -1385,15 +1392,17 @@ impl State {
 
     /// The height of a slider's row.
     fn step(&self) -> f32 {
-        if self.on_layers() {
-            layerpage::STEP
+        // "Place and look" has one more of them than the other tabs have room for in the same step.
+        let (place, other) = if self.on_layers() {
+            layerpage::STEPS
         } else if self.selected == BACKGROUND {
-            25.0
+            (21.5, 25.0)
         } else if self.selected == LOOK {
-            SLIDER_STEP
+            (SLIDER_STEP, SLIDER_STEP)
         } else {
-            28.0
-        }
+            (23.4, 28.0)
+        };
+        if self.pane == treatpage::PLACE { place } else { other }
     }
 
     /// Where a part of the pictures' pages stands on the page shown.
@@ -1467,7 +1476,10 @@ impl State {
         let (w, h) = (row.shape, 1.0f32);
         let k = (w / size.width).max(h / size.height) * row.fit[2] as f32 / 100.0;
         let (dw, dh) = (size.width * k, size.height * k);
-        (w * row.fit[0] as f32 / 100.0).abs() >= (w + dw) / 2.0 || (h * row.fit[1] as f32 / 100.0).abs() >= (h + dh) / 2.0
+        let turn = Turn::of(&crate::theme::treat_of(&row.fit));
+        let (wide, high) = turn.reach(dw, dh);
+        let (x, y) = (w * row.fit[0] as f32 / 100.0, h * row.fit[1] as f32 / 100.0);
+        x.abs() >= (w + wide) / 2.0 || y.abs() >= (h + high) / 2.0 || turn.apart((x, y), (dw, dh), (w, h)) != (0.0, 0.0)
     }
 
     /// Top of slider k's row on the page shown, if it is there.
@@ -1935,7 +1947,7 @@ impl State {
             return;
         }
         let (low, high) = (slide.low, slide.high);
-        let centred = slide.style == 1;
+        let centred = matches!(slide.style, 1 | 5);
         let knob = TRACK_X + TRACK_W * (value - low) as f32 / (high - low) as f32;
         // Filled from the left end; the two position sliders from the middle, where 0 is.
         let from = if centred { TRACK_X + TRACK_W / 2.0 } else { TRACK_X };
@@ -2382,7 +2394,7 @@ impl State {
                     let (dw, dh) = (size.width * k, size.height * k);
                     let (cx, cy) = (o.cx + o.hw * 2.0 * row.fit[0] as f32 / 100.0, o.cy + o.hh * 2.0 * row.fit[1] as f32 / 100.0);
                     let dest = D2D_RECT_F { left: cx - dw / 2.0, top: cy - dh / 2.0, right: cx + dw / 2.0, bottom: cy + dh / 2.0 };
-                    g.picture_in(&o, bitmap, [0; 2], &dest, row.opacity as f32 / 100.0);
+                    g.picture_in(&o, bitmap, [0; 2], &dest, row.opacity as f32 / 100.0, &Turn::of(&crate::theme::treat_of(&row.fit)));
                 }
                 g.shape_o(&o, 2.0, TEXT, 1.0);
             },

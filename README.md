@@ -72,6 +72,8 @@ Voicemeeter's own files are not changed: opened from its own shortcut, Voicemeet
   background" on the Background and themes page is the colour under all of them.
 - **Remove background** takes up to two colours out of a picture, each with its own strength: from the edges, which
   keeps the same colour inside the subject, or everywhere. "Automatic" finds the colours by itself.
+- **Rotation and flip**: "Rotation" turns a picture about its middle, "Turn 90°" by a quarter at a click, and the two
+  flip buttons mirror it. Turned free pictures are moved and resized with the mouse as before.
 - **Filters**: Black & White, Sepia, Invert, Warm, Cool or a tint of your own, with strength, contrast, saturation
   and blur. They work on moving pictures too.
 - **Round knobs** can have a picture inside: each stereo input its own, the virtual inputs, FX RET. and External FX
@@ -92,7 +94,8 @@ Voicemeeter's own files are not changed: opened from its own shortcut, Voicemeet
   background is (down to none) and a picture for them.
 - **Picture types**: PNG, JPG, GIF, WebP (moving ones too), BMP, TIFF and ICO always work. AVIF, HEIC and JPEG XL work
   when Windows has the extension for them (Microsoft Store). The settings window says why a picture cannot be shown.
-- Pictures may take 64 MB each and 256 MB together inside Voicemeeter. A picture that does not fit is marked
+- Pictures may take 64 MB each and 256 MB together inside Voicemeeter. A larger photo is read with fewer pixels, so
+  that it fits. A picture that does not fit is marked
   in the settings window; a long GIF or WebP then loses its last frames.
 - **Share a theme**: "Share theme..." on the Background and themes page writes one `.potatotheme` file with all its
   pictures inside. Whoever gets it presses "Open shared..." there.

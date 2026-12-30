@@ -11,6 +11,8 @@ New
 - Filters for every picture: Black & White, Sepia, Invert, Warm, Cool and a tint of your own, with strength,
   contrast, saturation and blur. GIFs too.
 - Free pictures can be cropped: "Crop..." shows the whole picture with a frame to drag.
+- Every picture can be turned ("Rotation", or "Turn 90°" a click) and flipped, left to right and top to bottom.
+- Large photos, such as those of 48 megapixels, are shown: they are read with fewer pixels, so that they fit.
 - A picture inside the Reverb and the Delay button. A middle click on the button opens its page.
 - "All" after the numbers 1-5 of the INTELLIPAN panels, the stereo input strips and the round knobs: a picture and
   its settings go to all of them at once.

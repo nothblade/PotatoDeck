@@ -7,7 +7,7 @@ use windows::core::{w, Interface, Result};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1BitmapRenderTarget, ID2D1Brush, ID2D1Factory, ID2D1PathGeometry, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BRUSH_PROPERTIES, D2D1_EXTEND_MODE_CLAMP, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1Layer, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    ID2D1Bitmap, ID2D1BitmapRenderTarget, ID2D1Brush, ID2D1Factory, ID2D1PathGeometry, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BRUSH_PROPERTIES, D2D1_COMBINE_MODE_INTERSECT, D2D1_EXTEND_MODE_CLAMP, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1Layer, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
     D2D1_TEXT_ANTIALIAS_MODE_ALIASED, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
@@ -21,6 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use crate::knobs::{self, Inside};
 use crate::layout::*;
+use crate::turn::{self, Turn};
 
 pub const BOLD: u8 = 1;
 pub const ITALIC: u8 = 2;
@@ -229,7 +230,10 @@ impl Gfx {
     /// Sets a transform on top of the window's zoom.
     fn xf(&self, m: Matrix3x2) {
         let s = self.base.get();
-        let m = Matrix3x2 { M11: m.M11 * s, M12: m.M12 * s, M21: m.M21 * s, M22: m.M22 * s, M31: m.M31 * s, M32: m.M32 * s };
+        self.put(Matrix3x2 { M11: m.M11 * s, M12: m.M12 * s, M21: m.M21 * s, M22: m.M22 * s, M31: m.M31 * s, M32: m.M32 * s });
+    }
+
+    fn put(&self, m: Matrix3x2) {
         self.now.set(m);
         if !self.noted(1, &[m.M11, m.M12, m.M21, m.M22, m.M31, m.M32]) {
             unsafe { self.t.SetTransform(&m) };
@@ -714,6 +718,24 @@ impl Gfx {
         }
     }
 
+    /// The same for a picture that is turned or flipped about the middle of `dest`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn picture_turned(&self, bitmap: &ID2D1Bitmap, id: [u64; 2], dest: &D2D_RECT_F, alpha: f32, bright: i32, source: Option<&D2D_RECT_F>, turn: &Turn) {
+        if turn.none() {
+            return self.picture_lit(bitmap, id, dest, alpha, bright, source);
+        }
+        let was = self.now.get();
+        self.put(turn::after(&turn.about((dest.left + dest.right) / 2.0, (dest.top + dest.bottom) / 2.0), &was));
+        // The veil has hard edges, which would be jagged on a slant: a pixel more all round, and then both are cut.
+        let cut = bright != 100 && !turn.level() && self.clip_round(dest.left, dest.top, dest.right - dest.left, dest.bottom - dest.top, 0.0);
+        let more = if cut { 1.0 / self.scale().max(0.01) } else { 0.0 };
+        self.picture_lit(bitmap, id, &D2D_RECT_F { left: dest.left - more, top: dest.top - more, right: dest.right + more, bottom: dest.bottom + more }, alpha, bright, source);
+        if cut {
+            self.unclip_round();
+        }
+        self.put(was);
+    }
+
     /// The edge around the bars of the level meters: its colour (`plain` = when the user set none) in its
     /// own brightness, and how solid it is (0 = hidden).
     fn meter_edge(&self, plain: u32) -> (u32, f32) {
@@ -765,7 +787,12 @@ impl Gfx {
 
     /// A picture placed at `dest`, but only what of it lies inside the shape. The shape is painted with the
     /// picture as its brush: that costs no layer, however many knobs show it.
-    pub fn picture_in(&self, o: &knobs::Outline, bitmap: &ID2D1Bitmap, id: [u64; 2], dest: &D2D_RECT_F, alpha: f32) {
+    pub fn picture_in(&self, o: &knobs::Outline, bitmap: &ID2D1Bitmap, id: [u64; 2], dest: &D2D_RECT_F, alpha: f32, turn: &Turn) {
+        let (mx, my) = ((dest.left + dest.right) / 2.0, (dest.top + dest.bottom) / 2.0);
+        let about = turn.about(mx, my);
+        if self.noting.get() && !turn.none() {
+            self.noted(23, &[about.M11, about.M12, about.M21, about.M22]);
+        }
         if self.noted(21, &[o.shape as usize as f32, o.cx, o.cy, o.hw, o.hh, o.round, dest.left, dest.top, dest.right, dest.bottom, alpha]) {
             for n in [bitmap.as_raw() as u64, id[0], id[1]] {
                 self.mix(n);
@@ -775,11 +802,24 @@ impl Gfx {
         unsafe {
             let size = bitmap.GetSize();
             let place = Matrix3x2 { M11: (dest.right - dest.left) / size.width, M12: 0.0, M21: 0.0, M22: (dest.bottom - dest.top) / size.height, M31: dest.left, M32: dest.top };
+            let place = if turn.none() { place } else { turn::after(&place, &about) };
             let how = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
             let Ok(brush) = self.t.CreateBitmapBrush(bitmap, Some(&how), Some(&D2D1_BRUSH_PROPERTIES { opacity: alpha, transform: place })) else { return };
             let Ok(brush) = brush.cast::<ID2D1Brush>() else { return };
             // Beyond the picture's own edges the brush would repeat them.
-            let whole = dest.left <= o.cx - o.hw && dest.right >= o.cx + o.hw && dest.top <= o.cy - o.hh && dest.bottom >= o.cy + o.hh;
+            if !turn.none() {
+                let covers = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].into_iter().all(|(sx, sy)| {
+                    let (x, y) = turn.unspin(o.cx + sx * o.hw - mx, o.cy + sy * o.hh - my);
+                    x.abs() <= mx - dest.left && y.abs() <= my - dest.top
+                });
+                if !covers {
+                    if let Some(part) = self.part_of(o, dest, &about) {
+                        self.t.FillGeometry(&part, &brush, None);
+                    }
+                    return;
+                }
+            }
+            let whole = !turn.none() || dest.left <= o.cx - o.hw && dest.right >= o.cx + o.hw && dest.top <= o.cy - o.hh && dest.bottom >= o.cy + o.hh;
             if !whole {
                 self.clip(dest.left, dest.top, dest.right - dest.left, dest.bottom - dest.top);
             }
@@ -796,6 +836,22 @@ impl Gfx {
                 self.unclip();
             }
         }
+    }
+
+    /// What of the shape lies inside `dest` as `m` places it.
+    unsafe fn part_of(&self, o: &knobs::Outline, dest: &D2D_RECT_F, m: &Matrix3x2) -> Option<ID2D1PathGeometry> {
+        let factory = self.factory.as_ref()?;
+        let shape: ID2D1Geometry = match (o.shape, o.corners()) {
+            (_, Some(corners)) => self.path(&corners)?.cast().ok()?,
+            (knobs::Shape::Circle, _) => factory.CreateEllipseGeometry(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: o.cx, y: o.cy }, radiusX: o.hw, radiusY: o.hh }).ok()?.cast().ok()?,
+            _ => factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: rect(o.cx - o.hw, o.cy - o.hh, o.hw * 2.0, o.hh * 2.0), radiusX: o.round, radiusY: o.round }).ok()?.cast().ok()?,
+        };
+        let picture = factory.CreateRectangleGeometry(dest).ok()?;
+        let part = factory.CreatePathGeometry().ok()?;
+        let sink = part.Open().ok()?;
+        shape.CombineWithGeometry(&picture, D2D1_COMBINE_MODE_INTERSECT, Some(m), 0.05, &sink).ok()?;
+        sink.Close().ok()?;
+        Some(part)
     }
 
     /// Copies a sheet over the whole target, pixel for pixel.

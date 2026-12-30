@@ -32,6 +32,7 @@ mod recorder;
 mod shared;
 mod theme;
 mod treat;
+mod turn;
 mod valedit;
 mod vm;
 

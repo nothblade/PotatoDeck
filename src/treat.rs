@@ -25,7 +25,12 @@ pub const TINT: usize = 7;
 pub const CONTRAST: usize = 8;
 pub const SATURATION: usize = 9;
 pub const BLUR: usize = 10;
-pub const COUNT: usize = 11;
+/// Only the way it is drawn, not its pixels (see turn.rs): degrees clockwise, and 1 = flipped left to right,
+/// top to bottom.
+pub const TURN: usize = 11;
+pub const MIRROR: usize = 12;
+pub const UPEND: usize = 13;
+pub const COUNT: usize = 14;
 
 pub const FILTERS: [&str; 7] = ["None", "Black & White", "Sepia", "Invert", "Warm", "Cool", "Tint"];
 pub const TINTED: i32 = 6;
@@ -45,6 +50,9 @@ const RANGES: [(i32, i32, i32); COUNT] = [
     (-100, 100, 0),
     (-100, 100, 0),
     (0, 100, 0),
+    (-180, 180, 0),
+    (0, 1, 0),
+    (0, 1, 0),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -108,6 +116,9 @@ impl Treat {
         }
         if self.0[FILTER] != TINTED {
             self.0[TINT] = usual(TINT);
+        }
+        for k in [TURN, MIRROR, UPEND] {
+            self.0[k] = usual(k);
         }
         self
     }
@@ -570,7 +581,8 @@ mod tests {
 
     #[test]
     fn what_does_nothing_is_left_out() {
-        assert_eq!(treat(&[(KEY1, 5), (KEY2, 5), (EVERYWHERE, 1), (TINT, 9), (FILTER, 2), (STRENGTH, 0)]).working(), Treat::default());
+        // (A turned or flipped picture has the same pixels.)
+        assert_eq!(treat(&[(KEY1, 5), (KEY2, 5), (EVERYWHERE, 1), (TINT, 9), (FILTER, 2), (STRENGTH, 0), (TURN, 30), (MIRROR, 1), (UPEND, 1)]).working(), Treat::default());
         let t = treat(&[(CUT2, 5), (KEY2, 5), (EVERYWHERE, 1), (FILTER, 6), (TINT, 9)]);
         assert_eq!(t.working(), t);
         assert!(make(&[1, 2, 3, 4], 1, 1, &Recipe { treat: Treat::default(), halved: 0, less: 1, bright: 100 }).unwrap().2.is_none());

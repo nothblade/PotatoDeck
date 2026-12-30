@@ -1,10 +1,11 @@
 //! The part of a picture's page below its buttons: a row of tabs, and for each what it holds. "Place and
-//! look" are the sliders of panelwin.rs; here are "Remove background" and "Filters", which are the same for
+//! look" are the sliders of panelwin.rs, and here its buttons to turn and flip; here are also "Remove background" and "Filters", which are the same for
 //! every picture, wherever it is (see treat.rs).
 
 use super::*;
 use crate::theme::treat_of;
 use crate::treat::{self, Treat};
+use crate::turn::quarter;
 
 /// The tabs, from left to right (`State::pane`).
 pub(super) const PANES: [&str; 3] = ["Place and look", "Remove background", "Filters"];
@@ -36,6 +37,10 @@ pub(super) enum Pick {
     Tint,
     TintDropper,
     Plain,
+    /// A quarter further.
+    Quarter,
+    /// Flipped or not: number `MIRROR` or `UPEND`.
+    Flip(usize),
 }
 
 /// The numbers of colour `n` (0 or 1): how much of it goes, and the colour.
@@ -127,7 +132,13 @@ impl State {
                 out.push(((RX + 242.0, y, 30.0, 26.0), Pick::TintDropper, ""));
                 out.push(((RX + 402.0, y, 124.0, 26.0), Pick::Plain, "Reset all of these"));
             }
-            _ => {}
+            _ => {
+                // Beside "Reset position and size".
+                let (_, y, _, h) = if self.on_layers() { layerpage::RESET } else { self.spot(RESET_BTN) };
+                out.push(((RX + 170.0, y, 92.0, h), Pick::Quarter, "Turn 90°"));
+                out.push(((RX + 268.0, y, 126.0, h), Pick::Flip(treat::MIRROR), "Flip horizontal"));
+                out.push(((RX + 400.0, y, 126.0, h), Pick::Flip(treat::UPEND), "Flip vertical"));
+            }
         }
         out
     }
@@ -182,6 +193,8 @@ impl State {
             Pick::Tint => dialog(treat::TINT),
             Pick::TintDropper => dropper(treat::TINT),
             Pick::Plain => send(treat::COUNT, 0),
+            Pick::Quarter => send(treat::TURN, quarter(now.get(treat::TURN))),
+            Pick::Flip(k) => send(k, 1 - now.get(k)),
         }
     }
 
@@ -217,6 +230,7 @@ impl State {
                 Pick::Filter(n) => usable && now.get(treat::FILTER) == n as i32,
                 Pick::Colour(n) => removed(n) && now.get(key_of(n)) >= 0,
                 Pick::Auto(n) => removed(n) && now.get(key_of(n)) < 0,
+                Pick::Flip(k) => usable && now.get(k) == 1,
                 Pick::Tint => usable && now.get(treat::FILTER) == treat::TINTED,
                 _ => false,
             };

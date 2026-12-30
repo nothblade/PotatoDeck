@@ -187,6 +187,11 @@ pub fn why(path: &str, error: &Error) -> Reason {
     }
 }
 
+/// The file is a WebP that says it moves.
+pub fn moving_webp(path: &str) -> bool {
+    head(path).is_ok_and(|b| kind(&b) == Kind::Webp && b.get(12..16) == Some(b"VP8X") && b.get(20).is_some_and(|flags| flags & 2 != 0))
+}
+
 /// The error says that Windows has nothing to read such a file with. (The container of an AVIF or HEIC may be
 /// known while the video format inside it is not: that comes from Media Foundation.)
 fn no_decoder(code: HRESULT) -> bool {
@@ -225,15 +230,22 @@ fn largest_icon(b: &[u8]) -> u32 {
 
 /// The picture (of a moving one the first frame) for a preview, to be made smaller. `most`: the bytes it may take.
 pub unsafe fn first(wic: &IWICImagingFactory, path: &str, most: usize) -> Result<IWICBitmapSource> {
+    let mut large = None;
     if let Some(webp) = Webp::open(path, most) {
         match webp.and_then(|mut webp| Ok((webp.w, webp.h, webp.next()?))) {
             Ok((w, h, Some((pixels, _)))) => return wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, &pixels)?.cast(),
+            // (A still one that is too large: Windows may be able to read it smaller.)
+            Err(error) if error.code() == too_large().code() && !moving_webp(path) => large = Some(error),
             Err(error) if error.code() != E_FAIL => return Err(error),
             _ => {}
         }
     }
-    let (decoder, best) = open(wic, path)?;
-    let frame: IWICBitmapFrameDecode = decoder.GetFrame(best)?;
+    let (decoder, best) = open(wic, path).map_err(|error| large.take().unwrap_or(error))?;
+    to_shrink(wic, path, decoder.GetFrame(best)?)
+}
+
+/// What the picture of a file is made smaller from.
+pub unsafe fn to_shrink(wic: &IWICImagingFactory, path: &str, frame: IWICBitmapFrameDecode) -> Result<IWICBitmapSource> {
     if head(path).is_ok_and(|bytes| kind(&bytes) == Kind::Jpeg) {
         // Nothing is see-through in it, and Windows makes it smaller while it reads it.
         return frame.cast();
@@ -452,7 +464,7 @@ mod tests {
         // Its name says something else.
         let path = file("moving.png", &moving());
         let mut webp = Webp::open(&path, 1 << 20).unwrap().unwrap();
-        assert_eq!((webp.w, webp.h, webp.moving), (4, 2, true));
+        assert_eq!((webp.w, webp.h, webp.moving, moving_webp(&path)), (4, 2, true, true));
         let (red, green) = ([0, 0, 255, 255], [0, 255, 0, 255]);
         assert_eq!(webp.next().unwrap(), Some((red.repeat(8), 100)));
         assert_eq!(webp.next().unwrap(), Some(([red, red, green, green].concat().repeat(2), 70)));

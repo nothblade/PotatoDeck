@@ -17,6 +17,7 @@ use crate::draw::{Gfx, BOLD, CENTER, LEFT};
 use crate::layout::{GREEN, H, W};
 use crate::theme::{fetch, now_ms, tell_news, Decoding, Frames, Got, Trouble};
 use crate::treat::{self, Recipe, Treat};
+use crate::turn::Turn;
 
 /// So many free pictures at most.
 pub const LIMIT: usize = 10;
@@ -43,6 +44,11 @@ type Rc4 = (f32, f32, f32, f32);
 
 fn inside(r: Rc4, x: f32, y: f32) -> bool {
     x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+/// On which side of the middle corner `n` is: -1 = left / top.
+fn side_of(n: usize) -> (f32, f32) {
+    (if n % 2 == 1 { 1.0 } else { -1.0 }, if n > 1 { 1.0 } else { -1.0 })
 }
 
 /// The file name of a path.
@@ -190,6 +196,10 @@ impl Layer {
         Layer { path, x: W / 2.0, y: H / 2.0, size: SIZE_NEW as f32, opacity: 100, bright: 100, shown: true, treat: Treat::default(), crop: Crop::WHOLE, bake: Bake::default(), shape: Cell::new((1.0, 1.0)) }
     }
 
+    fn turn(&self) -> Turn {
+        Turn::of(&self.treat)
+    }
+
     /// The scale at which the part shown just fits into the window.
     fn fitting(&self) -> f32 {
         let (_, _, w, h) = self.crop.of((0.0, 0.0, self.shape.get().0, self.shape.get().1));
@@ -205,11 +215,11 @@ impl Layer {
         let same = w / (self.shape.get().0 * ow) / self.fitting() * 100.0;
         self.size = same.clamp(SIZE_LEAST, SIZE_MAX as f32);
         let k = self.size / same;
-        self.x = x + w / 2.0 + (nx - ox) * w / ow * k;
-        self.y = y + h / 2.0 + (ny - oy) * h / oh * k;
+        let (dx, dy) = self.turn().carry((nx - ox) * w / ow * k, (ny - oy) * h / oh * k);
+        (self.x, self.y) = (x + w / 2.0 + dx, y + h / 2.0 + dy);
     }
 
-    /// Where it is drawn: never quite outside the window.
+    /// Where it is drawn before it is turned about the middle of that: never quite outside the window.
     fn rect(&self) -> Rc4 {
         let (_, _, w, h) = self.crop.of((0.0, 0.0, self.shape.get().0, self.shape.get().1));
         let k = self.fitting() * self.size / 100.0;
@@ -218,7 +228,33 @@ impl Layer {
             let most = size / 2.0 - REACH.min(size / 2.0);
             at.clamp(-most, all + most)
         };
-        (keep(self.x, w, W) - w / 2.0, keep(self.y, h, H) - h / 2.0, w, h)
+        let turn = self.turn();
+        let (wide, high) = turn.reach(w, h);
+        let (mut x, mut y) = (keep(self.x, wide, W), keep(self.y, high, H));
+        if !turn.level() {
+            // Near a corner of the window only the empty corner of its area may be left inside.
+            let inner = REACH.min(w.min(h) / 2.0) * 2.0;
+            let (dx, dy) = turn.apart((x - W / 2.0, y - H / 2.0), (w, h), (W - inner, H - inner));
+            (x, y) = (x + dx, y + dy);
+        }
+        (x - w / 2.0, y - h / 2.0, w, h)
+    }
+
+    /// The point is on the picture, however it is turned.
+    fn holds(&self, x: f32, y: f32) -> bool {
+        let (l, t, w, h) = self.rect();
+        let (x, y) = self.turn().unspin(x - l - w / 2.0, y - t - h / 2.0);
+        inside((-w / 2.0, -h / 2.0, w, h), x, y)
+    }
+
+    /// Its corners as it is drawn: those that were top left, top right, bottom left and bottom right.
+    fn corners(&self) -> [(f32, f32); 4] {
+        let ((x, y, w, h), turn) = (self.rect(), self.turn());
+        std::array::from_fn(|n| {
+            let (sx, sy) = side_of(n);
+            let (dx, dy) = turn.spin(sx * w / 2.0, sy * h / 2.0);
+            (x + w / 2.0 + dx, y + h / 2.0 + dy)
+        })
     }
 
     /// How far its middle is from the deck's, in percent of the deck's width and height.
@@ -247,7 +283,7 @@ impl Layer {
         let Some((bitmap, id)) = picture.bitmap(g, &self.bake, Some(w / self.crop.size().0 * g.scale()), &self.treat) else { return false };
         let all = unsafe { bitmap.GetSize() };
         let source = self.crop.source(all.width, all.height).map(|[left, top, right, bottom]| D2D_RECT_F { left, top, right, bottom });
-        g.picture_lit(&bitmap, id, &D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, self.opacity as f32 / 100.0, self.bright as i32, source.as_ref());
+        g.picture_turned(&bitmap, id, &D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, self.opacity as f32 / 100.0, self.bright as i32, source.as_ref(), &self.turn());
         true
     }
 }
@@ -279,7 +315,7 @@ pub enum Press {
 pub enum Under {
     Nothing,
     Picture,
-    /// A corner of the chosen picture; true: the top left or bottom right one.
+    /// A corner of the chosen picture; true: at its top left or bottom right.
     Corner(bool),
 }
 
@@ -318,7 +354,7 @@ impl Layers {
             }
             layer.bright = number(100.0, 10.0, 150.0) as u8;
             for k in 2..treat::COUNT {
-                layer.treat.set(k, number(treat::usual(k) as f32, -100.0, 0xFF_FFFF as f32) as i32);
+                layer.treat.set(k, number(treat::usual(k) as f32, -180.0, 0xFF_FFFF as f32) as i32);
             }
             out.list.push(layer);
         }
@@ -415,16 +451,21 @@ impl Layers {
         self.list.iter().fold(false, |any, layer| layer.draw(g, store) | any)
     }
 
-    /// The part of the chosen picture inside the window: its frame and corner handles are there.
-    fn frame(&self) -> Option<Rc4> {
-        let (x, y, w, h) = self.list.get(self.at).filter(|l| l.visible())?.rect();
-        let m = CORNER + 2.0;
-        let (l, t) = (x.max(m), y.max(m));
-        Some((l, t, (x + w).min(W - m) - l, (y + h).min(H - m) - t))
-    }
-
+    /// The chosen picture's corner handles: all of them inside the window.
     fn corners(&self) -> Option<[(f32, f32); 4]> {
-        self.frame().map(|(x, y, w, h)| [(x, y), (x + w, y), (x, y + h), (x + w, y + h)])
+        let layer = self.list.get(self.at).filter(|l| l.visible())?;
+        let ((x, y, w, h), level) = (layer.rect(), layer.turn().level());
+        let (cx, cy, m) = (x + w / 2.0, y + h / 2.0, CORNER + 2.0);
+        let within = |v: f32, all: f32| (m..=all - m).contains(&v);
+        Some(layer.corners().map(|(x, y)| {
+            if level || !within(cx, W) || !within(cy, H) {
+                return (x.clamp(m, W - m), y.clamp(m, H - m));
+            }
+            // On a slant: from the middle towards the corner, as far as the window goes.
+            let part = |from: f32, to: f32, all: f32| if within(to, all) { 1.0 } else { (to.clamp(m, all - m) - from) / (to - from) };
+            let k = part(cx, x, W).min(part(cy, y, H));
+            (cx + (x - cx) * k, cy + (y - cy) * k)
+        }))
     }
 
     /// The nearest corner handle at the point.
@@ -435,7 +476,7 @@ impl Layers {
     }
 
     fn holds(&self, n: usize, x: f32, y: f32) -> bool {
-        self.list.get(n).is_some_and(|l| l.visible() && inside(l.rect(), x, y))
+        self.list.get(n).is_some_and(|l| l.visible() && l.holds(x, y))
     }
 
     /// The pictures at the point, the topmost first.
@@ -447,7 +488,9 @@ impl Layers {
         if inside(DONE, x, y) {
             Under::Nothing
         } else if let Some(n) = self.corner(x, y) {
-            Under::Corner(n == 0 || n == 3)
+            let (sx, sy) = side_of(n);
+            let (dx, dy) = self.list.get(self.at).map_or((sx, sy), |l| l.turn().spin(sx * l.rect().2, sy * l.rect().3));
+            Under::Corner(dx * dy > 0.0)
         } else if self.stack(x, y).is_empty() {
             Under::Nothing
         } else {
@@ -492,12 +535,14 @@ impl Layers {
             return;
         };
         // The corner across stays where it is; the mouse counts along the diagonal, so the shape stays.
-        let (sx, sy) = (if corner % 2 == 1 { 1.0 } else { -1.0 }, if corner > 1 { 1.0 } else { -1.0 });
-        let (ax, ay) = (l + w * (1.0 - sx) / 2.0, t + h * (1.0 - sy) / 2.0);
+        // (All of it as if the picture were not turned.)
+        let ((sx, sy), turn) = (side_of(corner), layer.turn());
+        let (dx, dy) = turn.unspin(dx, dy);
         let k = 1.0 + (dx * sx * w + dy * sy * h) / (w * w + h * h).max(1.0);
         layer.size = (grab.size * k).clamp(grab.size.min(SIZE_MIN as f32), SIZE_MAX as f32);
         let k = layer.size / grab.size;
-        (layer.x, layer.y) = (ax + sx * w * k / 2.0, ay + sy * h * k / 2.0);
+        let (dx, dy) = turn.spin(sx * w * (k - 1.0) / 2.0, sy * h * (k - 1.0) / 2.0);
+        (layer.x, layer.y) = (l + w / 2.0 + dx, t + h / 2.0 + dy);
     }
 
     /// The mouse button is up. True when a drag or a click ended.
@@ -518,10 +563,19 @@ impl Layers {
         if !self.on {
             return;
         }
-        if let (Some((x, y, w, h)), Some(corners)) = (self.frame(), self.corners()) {
+        if let (Some(layer), Some(corners)) = (self.list.get(self.at), self.corners()) {
             // Light on dark, so that it stands out on every picture.
-            g.rr_o(x - 2.0, y - 2.0, w + 4.0, h + 4.0, 0.0, 4.0, 0x101010, 0.85);
-            g.rr_o(x - 1.0, y - 1.0, w + 2.0, h + 2.0, 0.0, 2.0, 0x30FFA0, 1.0);
+            if layer.turn().level() {
+                let ends = |of: fn(&(f32, f32)) -> f32| (corners.iter().map(of).fold(f32::MAX, f32::min), corners.iter().map(of).fold(f32::MIN, f32::max));
+                let ((l, r), (t, b)) = (ends(|c| c.0), ends(|c| c.1));
+                let (x, y, w, h) = (l, t, r - l, b - t);
+                g.rr_o(x - 2.0, y - 2.0, w + 4.0, h + 4.0, 0.0, 4.0, 0x101010, 0.85);
+                g.rr_o(x - 1.0, y - 1.0, w + 2.0, h + 2.0, 0.0, 2.0, 0x30FFA0, 1.0);
+            } else {
+                let [a, b, d, c] = layer.corners();
+                g.poly_o(&[a, b, c, d], 4.0, 0x101010, 0.85);
+                g.poly_o(&[a, b, c, d], 2.0, 0x30FFA0, 1.0);
+            }
             for (cx, cy) in corners {
                 g.rr(cx - CORNER, cy - CORNER, CORNER * 2.0, CORNER * 2.0, 2.0, 0x101010, 1.0);
                 g.rr(cx - CORNER + 2.0, cy - CORNER + 2.0, CORNER * 2.0 - 4.0, CORNER * 2.0 - 4.0, 1.0, 0xFFFFFF, 1.0);
@@ -543,7 +597,7 @@ impl Layers {
 mod tests {
     use super::*;
 
-    /// Two pictures of 200x100, each 658 x 329 on the deck.
+    /// Two pictures of 200x100, each 616 x 308 on the deck.
     fn two() -> Layers {
         let mut all = Layers::default();
         assert!(all.add(r"C:\a.png".into()) && all.add(r"C:\b.png".into()));
@@ -565,7 +619,7 @@ mod tests {
         all.list[1].bright = 45;
         all.list[1].set_offset(Some(-25), None);
         assert_eq!(all.list[1].offset().0, -25);
-        for (n, k, value) in [(0, treat::CUT1, 35), (0, treat::KEY1, 0xFF_FFFF), (1, treat::CUT1, 100), (1, treat::KEY2, 0xFF_FFFE), (1, treat::CONTRAST, -40), (1, treat::BLUR, 77)] {
+        for (n, k, value) in [(0, treat::CUT1, 35), (0, treat::KEY1, 0xFF_FFFF), (1, treat::CUT1, 100), (1, treat::KEY2, 0xFF_FFFE), (1, treat::CONTRAST, -40), (1, treat::BLUR, 77), (0, treat::TURN, -180), (0, treat::UPEND, 1), (1, treat::TURN, 33)] {
             all.list[n].treat.set(k, value);
         }
         all.list[1].crop = Crop::new(0.1, 0.2, 0.5, 0.75);
@@ -596,8 +650,21 @@ mod tests {
         // Where a point of the picture is on the deck (as fractions of the whole picture).
         let at = |l: &Layer, px: f32, py: f32| {
             let ((x, y, w, h), (cw, ch), (mx, my)) = (l.rect(), l.crop.size(), l.crop.middle());
-            (x + w / 2.0 + (px - mx) * w / cw, y + h / 2.0 + (py - my) * h / ch)
+            let (dx, dy) = l.turn().carry((px - mx) * w / cw, (py - my) * h / ch);
+            (x + w / 2.0 + dx, y + h / 2.0 + dy)
         };
+        // Nor when it is turned and flipped.
+        for (degrees, mirror) in [(90, 0), (0, 1), (-40, 1), (150, 0)] {
+            let l = &mut two().list[0];
+            l.treat.set(treat::TURN, degrees);
+            l.treat.set(treat::MIRROR, mirror);
+            let before = at(l, 0.4, 0.3);
+            for part in [Crop::new(0.25, 0.1, 0.5, 0.9), Crop::new(0.39, 0.29, 0.42, 0.32), Crop::WHOLE] {
+                l.recrop(part);
+                let now = at(l, 0.4, 0.3);
+                assert!((now.0 - before.0).abs() < 0.05 && (now.1 - before.1).abs() < 0.05, "{degrees} {part:?}: {before:?} {now:?}");
+            }
+        }
         let before = at(&all.list[1], 0.4, 0.3);
         let whole = (all.list[1].rect(), all.list[1].size);
         let store = Store::default();
@@ -660,6 +727,57 @@ mod tests {
             assert!((after.2 / after.3 - 2.0).abs() < 0.001 && after.2 > before.2 + 50.0, "{corner}: {after:?}");
             let (a, b) = (across(before), across(after));
             assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01, "{corner}: {a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_turned_picture_is_held_where_it_is_seen() {
+        let mut all = two();
+        all.list[0].shown = false;
+        all.list[1].treat.set(treat::TURN, 90);
+        // Upright now: 308 wide and 616 high.
+        assert!(all.under(800.0, 700.0) == Under::Picture && all.under(1000.0, 400.0) == Under::Nothing);
+        // The corner that was top left is top right.
+        assert_eq!((all.under(954.0, 92.0), all.under(646.0, 92.0)), (Under::Corner(false), Under::Corner(true)));
+        all.list[1].treat.set(treat::TURN, 30);
+        let (cx, cy) = all.list[1].corners()[1];
+        assert!((cx - 1143.7).abs() < 1.0 && (cy - 420.6).abs() < 1.0, "{cx} {cy}");
+        // Inside its level frame, but beside the picture.
+        assert_eq!(all.under(1080.0, 330.0), Under::Nothing);
+    }
+
+    #[test]
+    fn a_turned_corner_follows_the_mouse() {
+        for degrees in [90, 30, -120] {
+            for corner in 0..4 {
+                let mut all = two();
+                all.list[1].size = 20.0;
+                all.list[1].treat.set(treat::TURN, degrees);
+                let (before, mid) = (all.list[1].corners(), (800.0, 400.0));
+                let (cx, cy) = before[corner];
+                assert_eq!(all.down(cx, cy), Press::Grabbed);
+                // Straight away from the middle: the corner stays under the mouse.
+                let to = (cx + (cx - mid.0) * 0.5, cy + (cy - mid.1) * 0.5);
+                all.moved(to.0, to.1);
+                let now = all.list[1].corners();
+                for (a, b) in [(now[corner], to), (now[3 - corner], before[3 - corner])] {
+                    assert!((a.0 - b.0).abs() < 0.05 && (a.1 - b.1).abs() < 0.05, "{degrees} {corner}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_turned_picture_stays_in_reach() {
+        for degrees in (-180..=180).step_by(15) {
+            let mut all = two();
+            all.list[1].treat.set(treat::TURN, degrees);
+            for (x, y) in [(9000.0, 9000.0), (-9000.0, 9000.0), (9000.0, -9000.0), (9000.0, 300.0)] {
+                (all.list[1].x, all.list[1].y) = (x, y);
+                let seen = (0..W as i32).step_by(4).any(|x| (0..H as i32).step_by(4).any(|y| all.list[1].holds(x as f32, y as f32)));
+                assert!(seen, "{degrees} {x} {y}");
+                assert!(all.corners().unwrap().iter().all(|c| (0.0..=W).contains(&c.0) && (0.0..=H).contains(&c.1)));
+            }
         }
     }
 

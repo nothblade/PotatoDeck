@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, 
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_BITMAP_PROPERTIES};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeMedianCut,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
@@ -28,6 +28,7 @@ use crate::layers::{name_of, Layers, Store};
 use crate::layout::{H, W};
 use crate::pictures::{self, Reason, Webp};
 use crate::treat::{self, shrink, Recipe, Treat};
+use crate::turn::Turn;
 
 /// The larger picture places (x, y, w, h), which are `Theme::panels[5..]`: the right section from the dividing
 /// line, the virtual inputs, the five stereo inputs together, then each stereo input's strip.
@@ -66,7 +67,8 @@ pub const MAX_WIDTH: i32 = 3290;
 /// Then the rest of its `Treat`, whose first two numbers are the background's (see `slot_of`).
 pub type FitOf = [i32; 5 + treat::COUNT];
 pub const DEFAULT_FIT: FitOf = {
-    let mut fit = [0, 0, 100, 0, -1, 100, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut fit = [0; 5 + treat::COUNT];
+    (fit[2], fit[5], fit[6]) = (100, 100, 100);
     let mut k = 0;
     while k < treat::COUNT {
         fit[slot_of(k)] = treat::usual(k);
@@ -1152,15 +1154,16 @@ impl Theme {
             let (dw, dh) = (size.width * k, size.height * k);
             let (cx, cy) = (x + w / 2.0 + w * fit[0] as f32 / 100.0, y + h / 2.0 + h * fit[1] as f32 / 100.0);
             let dest = D2D_RECT_F { left: cx - dw / 2.0, top: cy - dh / 2.0, right: cx + dw / 2.0, bottom: cy + dh / 2.0 };
+            let turn = Turn::of(&treat_of(&fit));
             if let Some(outline) = cut {
-                g.picture_in(outline, &bitmap, id, &dest, alpha);
+                g.picture_in(outline, &bitmap, id, &dest, alpha, &turn);
                 return true;
             }
             let rounded = round > 0.0 && g.clip_round(x, y, w, h, round);
             if !rounded {
                 g.clip(x, y, w, h);
             }
-            g.picture_lit(&bitmap, id, &dest, alpha, bright, None);
+            g.picture_turned(&bitmap, id, &dest, alpha, bright, None, &turn);
             if rounded {
                 g.unclip_round();
             } else {
@@ -1233,11 +1236,12 @@ impl Theme {
         let k = (W / pw).max(H / ph) * fit[2] as f32 / 100.0;
         let (w, h) = (pw * k, ph * k);
         // A moving GIF shows the frame whose time it is.
-        let Some((bitmap, id)) = picture.bitmap(g, &self.back, (fit[2] < 100).then(|| w * g.scale()), &treat_of(&fit)) else { return false };
+        let treat = treat_of(&fit);
+        let Some((bitmap, id)) = picture.bitmap(g, &self.back, (fit[2] < 100).then(|| w * g.scale()), &treat) else { return false };
         let (cx, cy) = (W / 2.0 + W * fit[0] as f32 / 100.0, H / 2.0 + H * fit[1] as f32 / 100.0);
         let dest = D2D_RECT_F { left: cx - w / 2.0, top: cy - h / 2.0, right: cx + w / 2.0, bottom: cy + h / 2.0 };
         g.clip(0.0, 0.0, W, H);
-        g.picture_lit(&bitmap, id, &dest, fit[6] as f32 / 100.0, fit[5], None);
+        g.picture_turned(&bitmap, id, &dest, fit[6] as f32 / 100.0, fit[5], None, &Turn::of(&treat));
         g.unclip();
         true
     }
@@ -1320,6 +1324,43 @@ unsafe fn wic_frame(wic: &IWICImagingFactory, decoder: &windows::Win32::Graphics
     Ok((w, h, pixels))
 }
 
+/// So many pixels at most a still picture may have to be read at all, and one of its sides when it is shown.
+const STILL_MOST: u64 = 400_000_000;
+const SIDE_MOST: u32 = 16384;
+
+/// The width and height to read a still picture of `w` x `h` in, so that it takes `most` bytes at most. None: as it is.
+fn fitted(w: u32, h: u32, most: usize) -> Option<(u32, u32)> {
+    let (area, side) = (w as f64 * h as f64 * 4.0, w.max(h));
+    if area <= most as f64 && side <= SIDE_MOST {
+        return None;
+    }
+    let k = (most as f64 / area).sqrt().min(SIDE_MOST as f64 / side as f64).min(1.0);
+    let part = |v: u32| ((v as f64 * k) as u32).max(1);
+    let (w, h) = (part(w), part(h));
+    // A line of one pixel cannot get thinner.
+    let line = (most as u64 / 4).min(SIDE_MOST as u64) as u32;
+    Some(if w == 1 || h == 1 { (w.min(line), h.min(line)) } else { (w, h) })
+}
+
+/// A still picture. One that would take more than `most` bytes is made smaller while it is read, a few
+/// lines at a time where its format allows that.
+unsafe fn still(wic: &IWICImagingFactory, path: &str, decoder: &windows::Win32::Graphics::Imaging::IWICBitmapDecoder, i: u32, most: usize) -> Result<(u32, u32, Vec<u8>)> {
+    let frame = decoder.GetFrame(i)?;
+    let (mut w, mut h) = (0u32, 0u32);
+    frame.GetSize(&mut w, &mut h)?;
+    let Some((nw, nh)) = fitted(w, h, most) else { return wic_frame(wic, decoder, i) };
+    if w as u64 * h as u64 > STILL_MOST {
+        return Err(too_large());
+    }
+    let mut pixels = zeroed(nw as usize * nh as usize * 4)?;
+    let scaler = wic.CreateBitmapScaler()?;
+    scaler.Initialize(&pictures::to_shrink(wic, path, frame)?, nw, nh, WICBitmapInterpolationModeFant)?;
+    let converter = wic.CreateFormatConverter()?;
+    converter.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)?;
+    converter.CopyPixels(std::ptr::null(), nw * 4, &mut pixels)?;
+    Ok((nw, nh, pixels))
+}
+
 /// The same as `decode_frames` for a WebP file.
 fn webp_frames(webp: &mut Webp, place: Option<(f32, i32)>) -> Result<Frames> {
     let (w, h) = (webp.w, webp.h);
@@ -1360,8 +1401,11 @@ fn webp_frames(webp: &mut Webp, place: Option<(f32, i32)>) -> Result<Frames> {
 /// `place`: how many pixels wide and high it is shown, and its size there in percent. The frames are then only kept
 /// as large as that needs. Without it they stay as they are in the file.
 unsafe fn decode_frames(path: &str, place: Option<(f32, i32)>) -> Result<Frames> {
+    let mut large = None;
     if let Some(webp) = Webp::open(path, budget()) {
         match webp.and_then(|mut webp| webp_frames(&mut webp, place)) {
+            // Windows, where it can read it, makes a still one smaller meanwhile.
+            Err(error) if error.code() == too_large().code() && !pictures::moving_webp(path) => large = Some(error),
             // Windows may still know better.
             Err(error) if error.code() == windows::Win32::Foundation::E_FAIL => {}
             made => return made,
@@ -1369,11 +1413,11 @@ unsafe fn decode_frames(path: &str, place: Option<(f32, i32)>) -> Result<Frames>
     }
     let less_for = |w: u32, h: u32| place.map_or(1, |(px, size)| smaller(w, h, px, px, size));
     let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-    let (decoder, best) = pictures::open(&wic, path)?;
+    let (decoder, best) = pictures::open(&wic, path).map_err(|error| large.take().unwrap_or(error))?;
     let count = decoder.GetFrameCount().unwrap_or(1) as usize;
     let gif = if count > 1 { std::fs::read(path).ok().and_then(|bytes| gif_layout(&bytes)) } else { None };
     let Some((w, h, parts)) = gif.filter(|(w, h, parts)| *w > 0 && *h > 0 && parts.len() == count) else {
-        let (w, h, pixels) = wic_frame(&wic, &decoder, best)?;
+        let (w, h, pixels) = still(&wic, path, &decoder, best, budget()).map_err(|error| large.take().unwrap_or(error))?;
         let less = less_for(w, h);
         let pixels = if less > 1 { shrink(&pixels, w as usize, h as usize, less as usize)? } else { pixels };
         let mut out = Frames { w: w / less, h: h / less, frames: Vec::new(), delays: vec![0], total: 0, counted: 0, full: (w, h), less, cut: None };
@@ -1516,6 +1560,46 @@ mod tests {
     }
 
     #[test]
+    fn a_large_photo_is_made_to_fit() {
+        assert_eq!(fitted(4096, 4096, 64 << 20), None);
+        for (w, h) in [(8064, 6048), (6048, 8064), (20000, 400), (30000, 1), (60000, 60000), (1, 70000)] {
+            let (nw, nh) = fitted(w, h, 64 << 20).unwrap();
+            assert!(nw >= 1 && nh >= 1 && nw.max(nh) <= SIDE_MOST && nw as u64 * nh as u64 * 4 <= 64 << 20, "{w} {h}: {nw} {nh}");
+            // The shape stays, so that a crop and a place mean the same.
+            assert!(w.min(h) == 1 || ((nw as f64 / nh as f64) / (w as f64 / h as f64) - 1.0).abs() < 0.004, "{w} {h}: {nw} {nh}");
+        }
+        // No smaller than it has to be.
+        assert!(fitted(8064, 6048, 64 << 20).unwrap().0 > 4700);
+    }
+
+    #[test]
+    fn a_still_picture_is_read_smaller() {
+        // 40 x 20: red on the left, blue on the right (a bitmap file, its lowest line first).
+        let mut file = b"BM".to_vec();
+        for n in [54 + 40 * 20 * 3, 0, 54, 40, 40, 20, 1 | 24 << 16, 0, 0, 0, 0, 0, 0u32] {
+            file.extend(n.to_le_bytes());
+        }
+        (0..800).for_each(|i| file.extend(if i % 40 < 20 { [0, 0, 255] } else { [255, 0, 0] }));
+        let path = std::env::temp_dir().join(format!("potatodeck-{}-still.png", std::process::id()));
+        std::fs::write(&path, file).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            let (decoder, best) = pictures::open(&wic, &path).unwrap();
+            for (most, want) in [(3200, (40, 20)), (800, (20, 10)), (4, (1, 1))] {
+                let (w, h, px) = still(&wic, &path, &decoder, best, most).unwrap();
+                assert_eq!((w, h, px.len()), (want.0, want.1, (want.0 * want.1 * 4) as usize));
+                if w > 1 {
+                    let end = px.len() - 4;
+                    assert_eq!((&px[..4], &px[end..]), (&[0, 0, 255, 255][..], &[255, 0, 0, 255][..]));
+                }
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn a_pictures_numbers_come_back() {
         let old = |seven: [i32; 7]| {
             let mut fit = DEFAULT_FIT;
@@ -1526,10 +1610,11 @@ mod tests {
         // Nothing new is set: the file is as it was.
         assert_eq!(fit_text(&fit), "-30*12*250*40*16777215*55*80");
         let mut more = fit;
-        for (k, value) in [(treat::KEY2, 0x102030), (treat::FILTER, 2), (treat::BLUR, 400)] {
+        for (k, value) in [(treat::KEY2, 0x102030), (treat::FILTER, 2), (treat::BLUR, 400), (treat::TURN, -500), (treat::MIRROR, 1)] {
             set_in(&mut more, Some(slot_of(k)), value);
         }
         assert_eq!((more[slot_of(treat::CUT2)], more[slot_of(treat::BLUR)]), (treat::CUT_NEW, 100));
+        assert!(fit_text(&more).ends_with("*100*-180*1"));
         assert_eq!(read_fit(fit_text(&more).split('*'), 100, 100), more);
         assert_eq!(read_fit(fit_text(&fit).split('*'), 100, 100), fit);
         // An older file ends after the colour: brightness and opacity were set for all together.

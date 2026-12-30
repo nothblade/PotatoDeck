@@ -73,16 +73,17 @@ pub(super) enum Part {
     Remove(usize),
 }
 
-pub(super) const LAYER_SLIDES: [Slide; 5] = [
+pub(super) const LAYER_SLIDES: [Slide; 6] = [
     Slide { name: "Opacity", action: LAYER_OPACITY, low: 0, high: 100, default: 100, wheel: 2, style: 0 },
     Slide { name: "Brightness", action: LAYER_BRIGHT, low: 10, high: 150, default: 100, wheel: 5, style: 0 },
     Slide { name: "Left / right", action: LAYER_X, low: -100, high: 100, default: 0, wheel: 1, style: 1 },
     Slide { name: "Up / down", action: LAYER_Y, low: -100, high: 100, default: 0, wheel: 1, style: 1 },
     Slide { name: "Size", action: LAYER_SIZE, low: SIZE_MIN, high: SIZE_MAX, default: SIZE_NEW, wheel: 2, style: 0 },
+    TURN_SLIDE,
 ];
 
-/// The height of a slider's row here.
-pub(super) const STEP: f32 = 24.0;
+/// The height of a slider's row here: on the first tab, and on the others.
+pub(super) const STEPS: (f32, f32) = (21.8, 24.0);
 
 const ADD: Rc = (RX, 50.0, 145.0, 30.0);
 const CROP: Rc = (RX + 153.0, 50.0, 106.0, 30.0);
@@ -93,10 +94,10 @@ const CROP_CANCEL: Rc = (RX + 178.0, 602.0, 170.0, 30.0);
 const CROP_RESET: Rc = (RX + 356.0, 602.0, 170.0, 30.0);
 const MOVE: Rc = (RX + 267.0, 50.0, 259.0, 30.0);
 const LIST_Y: f32 = 112.0;
-const PITCH: f32 = 34.0;
-const RESET: Rc = (RX, 622.0, 158.0, 28.0);
+const PITCH: f32 = 33.0;
+pub(super) const RESET: Rc = (RX, 623.0, 158.0, 28.0);
 /// The tabs of the chosen picture.
-pub(super) const PANES_Y: f32 = 463.0;
+pub(super) const PANES_Y: f32 = 455.0;
 
 /// The row on line `line` of the list, and its buttons.
 fn row_rect(line: usize) -> Rc {
@@ -335,7 +336,8 @@ impl State {
         self.button(g, CROP_CANCEL, "Cancel", Hit::Layer(Part::CropCancel), true);
         self.button(g, CROP_RESET, "Reset: whole picture", Hit::Layer(Part::CropReset), self.crop_usable(Part::CropReset));
         g.text("Drag the edges and corners, or the frame itself. Enter applies, Esc cancels.", RX, 640.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
-        g.text("The file is not changed: the crop can be set again at any time.", RX, 656.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
+        let plain = Turn::of(&self.layer_treat()).none();
+        g.text(if plain { "The file is not changed: the crop can be set again at any time." } else { "Shown as in the file. On the mixer the part you keep is flipped and turned as before." }, RX, 656.0, RW, 16.0, 11.0, 0, SOFT, LEFT);
     }
 
     pub(super) unsafe fn draw_layers(&self, g: &Gfx) {
@@ -383,11 +385,13 @@ impl State {
                 if size.width >= 1.0 && size.height >= 1.0 {
                     let source = row.crop.source(size.width, size.height).map(|[left, top, right, bottom]| D2D_RECT_F { left, top, right, bottom });
                     let (_, _, w, h) = row.crop.of((0.0, 0.0, size.width, size.height));
-                    let k = (pw / w).min(ph / h);
+                    let turn = Turn::of(&row.treat);
+                    let (wide, high) = turn.reach(w, h);
+                    let k = (pw / wide).min(ph / high);
                     let (dw, dh) = (w * k, h * k);
                     let (cx, cy) = (px + pw / 2.0, py + ph / 2.0);
                     let dest = D2D_RECT_F { left: cx - dw / 2.0, top: cy - dh / 2.0, right: cx + dw / 2.0, bottom: cy + dh / 2.0 };
-                    g.t.DrawBitmap(bitmap, Some(&dest), faint, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, source.as_ref().map(|r| r as *const _));
+                    g.picture_turned(bitmap, [0; 2], &dest, faint, 100, source.as_ref(), &turn);
                 }
             }
             let (note, colour) = if let Some(Err(why)) = thumb {
@@ -425,7 +429,7 @@ impl State {
                 }
             }
         }
-        g.fill(RX, 456.0, RW, 1.0, RING, 1.0);
+        g.fill(RX, 448.5, RW, 1.0, RING, 1.0);
         self.slider_numbers().for_each(|k| self.slider(g, k));
         self.draw_panes(g);
         if self.pane == treatpage::PLACE {
