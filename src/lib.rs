@@ -28,6 +28,7 @@ mod picker;
 mod recorder;
 mod shared;
 mod theme;
+mod treat;
 mod valedit;
 mod vm;
 

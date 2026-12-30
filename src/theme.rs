@@ -23,6 +23,7 @@ use crate::draw::Gfx;
 use crate::knobs;
 use crate::layers::{name_of, Layers, Store};
 use crate::layout::{H, W};
+use crate::treat::{self, Treat};
 
 /// The larger picture places (x, y, w, h), which are `Theme::panels[5..]`: the right section from the dividing
 /// line, the virtual inputs, the five stereo inputs together, then each stereo input's strip.
@@ -55,8 +56,38 @@ pub const MAX_WIDTH: i32 = 3290;
 /// Of a picture in its place: x, y, size, how much background is cut away (0 = none .. 100), and the
 /// background's colour (0xRRGGBB, or -1 = the colour of the picture's top left corner).
 /// Then its brightness (10 to 150 percent) and its opacity (0 = invisible, 100 = solid).
-pub type FitOf = [i32; 7];
-const DEFAULT_FIT: FitOf = [0, 0, 100, 0, -1, 100, 100];
+/// Then the rest of its `Treat`, whose first two numbers are the background's (see `slot_of`).
+pub type FitOf = [i32; 5 + treat::COUNT];
+pub const DEFAULT_FIT: FitOf = {
+    let mut fit = [0, 0, 100, 0, -1, 100, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut k = 0;
+    while k < treat::COUNT {
+        fit[slot_of(k)] = treat::usual(k);
+        k += 1;
+    }
+    fit
+};
+
+/// Where a picture's fit holds number `k` of its `Treat`.
+pub const fn slot_of(k: usize) -> usize {
+    if k < 2 { 3 + k } else { 5 + k }
+}
+
+/// Which number of the `Treat` place `slot` of a fit holds.
+fn number_at(slot: usize) -> Option<usize> {
+    match slot {
+        3 | 4 => Some(slot - 3),
+        7.. => Some(slot - 5),
+        _ => None,
+    }
+}
+
+/// What was done to the picture's pixels.
+pub fn treat_of(fit: &FitOf) -> Treat {
+    let mut out = Treat::default();
+    (0..treat::COUNT).for_each(|k| out.set(k, fit[slot_of(k)]));
+    out
+}
 
 /// What follows a picture's path in the settings file: numbers separated by *. Older files end after the
 /// colour: those pictures get `bright` and `opacity`.
@@ -75,14 +106,16 @@ fn within(k: usize, value: i32) -> i32 {
     match k {
         0 | 1 => value.clamp(-100, 100),
         2 => value.clamp(10, 400),
-        3 | 6 => value.clamp(0, 100),
         5 => value.clamp(10, 150),
-        _ => value.clamp(-1, 0xFF_FFFF),
+        6 => value.clamp(0, 100),
+        _ => number_at(k).map_or(value, |k| treat::within(k, value)),
     }
 }
 
+/// The numbers of a fit, without the last ones as long as they are the usual ones.
 fn fit_text(fit: &FitOf) -> String {
-    fit.map(|n| n.to_string()).join("*")
+    let own = (7..fit.len()).rev().find(|k| fit[*k] != DEFAULT_FIT[*k]).map_or(7, |k| k + 1);
+    fit[..own].iter().map(|n| n.to_string()).collect::<Vec<_>>().join("*")
 }
 
 /// A decoded picture: its size and its frames as premultiplied BGRA pixels (one frame, or all the

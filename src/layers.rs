@@ -22,8 +22,7 @@ pub const LIMIT: usize = 10;
 pub const SIZE_MIN: i32 = 5;
 pub const SIZE_MAX: i32 = 300;
 pub const SIZE_NEW: i32 = 40;
-/// How much "Remove background" cuts when a background colour is chosen while it is off.
-pub const CUT_NEW: i32 = 20;
+
 /// So much of a picture stays inside the window, so that it can always be taken hold of again.
 const REACH: f32 = 40.0;
 /// Half the side of a corner handle, and half of the area that takes hold of it.
@@ -46,9 +45,6 @@ pub fn name_of(path: &str) -> String {
     std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
 }
 
-/// How a picture's background is removed: 0 (not) to 100, and its colour (0xRRGGBB, or -1 = the colour of the
-/// picture's top left corner). See `theme::cut_background`.
-pub type Cut = (i32, i32);
 
 /// A picture file, decoded once, with its bitmaps for the current render target.
 pub struct Shared {
@@ -240,7 +236,7 @@ pub struct Layer {
     /// In percent, 10 to 150.
     pub bright: u8,
     pub shown: bool,
-    pub cut: Cut,
+    pub treat: Treat,
     /// The picture's own width and height, once known.
     shape: Cell<(f32, f32)>,
 }
