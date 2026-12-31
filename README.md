@@ -1,6 +1,9 @@
-# PotatoDeck
+# PotatoDeck - Voicemeeter Potato Theme
 
-A custom interface for **Voicemeeter Potato** that runs inside Voicemeeter itself.
+A free theme and custom skin for **Voicemeeter Potato**: your own backgrounds, GIFs, colours and knob shapes, in an
+interface that runs inside Voicemeeter itself.
+
+**Website:** [potatodeck.y5fmotion.com](https://potatodeck.y5fmotion.com/) - [العربية](https://potatodeck.y5fmotion.com/ar/)
 
 **Questions or problems?** Message me on Discord: `lxug`
 
@@ -16,7 +19,7 @@ Software; you need your own installed copy.
 
 ## Video
 
-[![PotatoDeck with different backgrounds, colours and fader shapes](docs/preview.webp)](https://github.com/nothblade/PotatoDeck/raw/main/docs/potatodeck-en.mp4)
+[![Voicemeeter Potato themes made with PotatoDeck: different backgrounds, colours and fader shapes](docs/preview.webp)](https://github.com/nothblade/PotatoDeck/raw/main/docs/potatodeck-en.mp4)
 
 Download the video (79 seconds, 9.5 MB): [English](https://github.com/nothblade/PotatoDeck/raw/main/docs/potatodeck-en.mp4) - [العربية](https://github.com/nothblade/PotatoDeck/raw/main/docs/potatodeck-ar.mp4)
 
@@ -36,7 +39,7 @@ No file of Voicemeeter is changed. Start Voicemeeter the normal way and you get 
 
 ## Install
 
-1. Download this repository (Code - Download ZIP) and unpack it anywhere.
+1. Download the PotatoDeck ZIP from the [latest release](https://github.com/nothblade/PotatoDeck/releases/latest) and unpack it anywhere.
 2. Run `install.bat`. It adds `PotatoDeck.exe` and its DLL to Voicemeeter's folder, with a Desktop and a Start menu shortcut.
    Windows asks for permission once, because that folder belongs to the administrator.
 3. Open **PotatoDeck**. It opens Voicemeeter with the interface in it. If Voicemeeter is already open with
