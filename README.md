@@ -19,9 +19,15 @@ Software; you need your own installed copy.
 
 ## Video
 
-[![Voicemeeter Potato themes made with PotatoDeck: different backgrounds, colours and fader shapes](docs/preview.webp)](https://github.com/nothblade/PotatoDeck/raw/main/docs/potatodeck-en.mp4)
+Click a picture to play the video.
 
-Download the video (79 seconds, 9.5 MB): [English](https://github.com/nothblade/PotatoDeck/raw/main/docs/potatodeck-en.mp4) - [العربية](https://github.com/nothblade/PotatoDeck/raw/main/docs/potatodeck-ar.mp4)
+**English**
+
+[![PotatoDeck video in English: Voicemeeter Potato themes, moving backgrounds, colours and knob shapes](docs/preview-en.webp)](https://github.com/nothblade/PotatoDeck/blob/main/docs/potatodeck-en.mp4)
+
+**Arabic**
+
+[![PotatoDeck video in Arabic: Voicemeeter Potato themes, moving backgrounds, colours and knob shapes](docs/preview-ar.webp)](https://github.com/nothblade/PotatoDeck/blob/main/docs/potatodeck-ar.mp4)
 
 ## How it works
 
