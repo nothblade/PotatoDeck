@@ -5,6 +5,8 @@ interface that runs inside Voicemeeter itself.
 
 **Website:** [potatodeck.y5fmotion.com](https://potatodeck.y5fmotion.com/) - [العربية](https://potatodeck.y5fmotion.com/ar/)
 
+**Ready-made themes:** [six free Voicemeeter Potato themes to download](https://potatodeck.y5fmotion.com/themes/)
+
 **Questions or problems?** Message me on Discord: `lxug`
 
 PotatoDeck draws its own copy of the Potato mixer over the original window - same layout, same buttons,
